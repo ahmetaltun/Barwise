@@ -1,0 +1,459 @@
+import Foundation
+
+/// A single actionable item rendered in the Barwise Bar or listed in Quick Keyboard Search.
+///
+/// Multi-item apps (e.g., `FakeItems` with 4 status icons) expand to one `BarwiseBarItem`
+/// per live `AXExtrasMenuBar` item while sharing the same bundle-level `VisibilityTarget` (`L-013`).
+public struct BarwiseBarItem: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String
+    public var target: VisibilityTarget
+    public var title: String
+    public var itemLabel: String?
+    public var subtitle: String
+    public var section: MenuBarSection
+    public var sfSymbolName: String?
+    public var bundleID: String?
+    public var pid: Int32?
+    public var axItemIndex: Int
+    public var siblingCount: Int
+    public var positionKey: String?
+    public var isShowWhileFrontmost: Bool
+
+    public init(
+        id: String,
+        target: VisibilityTarget,
+        title: String,
+        itemLabel: String? = nil,
+        subtitle: String,
+        section: MenuBarSection,
+        sfSymbolName: String? = nil,
+        bundleID: String? = nil,
+        pid: Int32? = nil,
+        axItemIndex: Int = 0,
+        siblingCount: Int = 1,
+        positionKey: String? = nil,
+        isShowWhileFrontmost: Bool = false
+    ) {
+        self.id = id
+        self.target = target
+        self.title = title
+        self.itemLabel = itemLabel
+        self.subtitle = subtitle
+        self.section = section
+        self.sfSymbolName = sfSymbolName
+        self.bundleID = bundleID
+        self.pid = pid
+        self.axItemIndex = axItemIndex
+        self.siblingCount = siblingCount
+        self.positionKey = positionKey
+        self.isShowWhileFrontmost = isShowWhileFrontmost
+    }
+
+    /// Tooltip / primary label combining app name and sub-item label when an app owns multiple icons.
+    public var fullDisplayName: String {
+        if let label = itemLabel, !label.isEmpty, label.lowercased() != title.lowercased() {
+            return "\(title) — \(label)"
+        }
+        return title
+    }
+
+    /// Short badge shown when `siblingCount > 1` so users can distinguish icons from the same app.
+    public var multiItemBadge: String? {
+        guard siblingCount > 1 else { return nil }
+        if let label = itemLabel, !label.isEmpty {
+            let words = label.split(separator: " ")
+            if let last = words.last, last.count <= 6 {
+                return String(last)
+            }
+            return String(label.prefix(6))
+        }
+        return "#\(axItemIndex + 1)"
+    }
+
+    /// Derives a crisp, human-readable item label from a `TrailingItemPreferredPositions` key
+    /// when an app (like Stats) leaves `AXTitle` and `AXDescription` blank.
+    public static func labelFromPositionKey(_ key: String?) -> String? {
+        guard let key, let range = key.range(of: "::") else { return nil }
+        let raw = String(key[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, !raw.lowercased().hasPrefix("item-") else { return nil }
+
+        // Strip common Stats/utility suffixes like "_mini", "_speed", "_bar", "Fake"
+        var cleaned = raw
+            .replacingOccurrences(of: "_mini", with: "")
+            .replacingOccurrences(of: "_speed", with: "")
+            .replacingOccurrences(of: "_bar", with: "")
+            .replacingOccurrences(of: "_label", with: "")
+            .replacingOccurrences(of: "_", with: " ")
+        if cleaned.hasPrefix("Fake") && cleaned.count > 4 {
+            cleaned = String(cleaned.dropFirst(4))
+        }
+        let lower = cleaned.lowercased()
+        switch lower {
+        case "network": return "Net"
+        case "sensors": return "Temp"
+        case "battery": return "Bat"
+        case "bluetooth": return "BT"
+        default:
+            return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+}
+
+/// Pure builder translating `VisibilityCoordinator` state + `AXExtrasMenuBar` items into
+/// deterministic `[BarwiseBarItem]` entries and Rust `SearchableItem` records.
+public enum BarwiseItemCatalog {
+    /// SF Symbol icons for manageable macOS 27 system controls (zero Screen Recording in v1).
+    public static func sfSymbol(for control: SystemControlId) -> String {
+        switch control {
+        case .wifi: return "wifi"
+        case .bluetooth: return "dot.radiowaves.left.and.right"
+        case .airDrop: return "airplayaudio"
+        case .focusModes: return "moon.fill"
+        case .screenMirroring: return "rectangle.on.rectangle"
+        case .display: return "sun.max.fill"
+        case .sound: return "speaker.wave.2.fill"
+        case .nowPlaying: return "play.circle.fill"
+        case .userSwitcher: return "person.crop.circle"
+        case .timer: return "timer"
+        case .timeMachine: return "clock.arrow.circlepath"
+        case .vpn: return "network.badge.shield.half.filled"
+        case .spotlight: return "magnifyingglass"
+        case .textInput: return "globe"
+        }
+    }
+
+    /// Search aliases for built-in system controls.
+    public static func searchKeywords(for control: SystemControlId) -> [String] {
+        switch control {
+        case .wifi: return ["wifi", "wireless", "network", "internet"]
+        case .bluetooth: return ["bluetooth", "bt", "headphones", "devices"]
+        case .airDrop: return ["airdrop", "share"]
+        case .focusModes: return ["focus", "dnd", "do not disturb", "notifications"]
+        case .screenMirroring: return ["mirror", "airplay", "screen", "display"]
+        case .display: return ["display", "brightness", "monitor", "screen"]
+        case .sound: return ["sound", "volume", "audio", "speaker"]
+        case .nowPlaying: return ["music", "media", "now playing", "audio"]
+        case .userSwitcher: return ["user", "account", "login", "fast user switching"]
+        case .timer: return ["timer", "clock", "countdown"]
+        case .timeMachine: return ["backup", "time machine"]
+        case .vpn: return ["vpn", "tunnel", "network"]
+        case .spotlight: return ["spotlight", "search", "finder"]
+        case .textInput: return ["keyboard", "input", "language", "layout"]
+        }
+    }
+
+    /// Builds the complete catalog of manageable apps (expanded per live AX status item)
+    /// and manageable system controls.
+    @MainActor
+    public static func buildAllItems(
+        visibility: VisibilityCoordinator,
+        accessibility: any AccessibilityClient,
+        appDisplayName: (String) -> String = defaultDisplayName(forBundleID:)
+    ) -> [BarwiseBarItem] {
+        let allAXItems = accessibility.allExtraMenuBarItems()
+        var axByBundleID: [String: [AXMenuBarItemInfo]] = [:]
+        for ax in allAXItems {
+            axByBundleID[ax.bundleID, default: []].append(ax)
+        }
+
+        // Index position keys per bundle ID so drag-out can locate the exact slot key.
+        var positionsByBundleID: [String: [PositionEntry]] = [:]
+        for pos in visibility.preferredPositions {
+            if let bundleID = VisibilityCoordinator.extractBundleID(fromPositionKey: pos.key) {
+                positionsByBundleID[bundleID, default: []].append(pos)
+            }
+        }
+
+        var items: [BarwiseBarItem] = []
+
+        // 1. Third-party tracked apps (excluding protected Barwise / system anchors)
+        var seenAppIDs = Set<String>()
+        for entry in visibility.discoveredApps {
+            guard let appID = entry.key.canonicalID,
+                  !visibility.core.isProtectedAppID(appID),
+                  seenAppIDs.insert(appID).inserted
+            else {
+                continue
+            }
+
+            let target = VisibilityTarget.app(id: appID)
+            let section = visibility.effectiveSection(for: target)
+            let frontmost = visibility.config.rules
+                .first(where: { $0.target == target })?.showWhileFrontmost ?? false
+            let displayTitle = appDisplayName(appID)
+
+            // Match AX items directly by appID or via LoginItem helper bundle IDs in menuItemLocations.
+            var matchingAX = axByBundleID[appID] ?? []
+            if matchingAX.isEmpty {
+                for loc in entry.menuItemLocations {
+                    if let helperID = loc.canonicalID, let helperAX = axByBundleID[helperID] {
+                        matchingAX.append(contentsOf: helperAX)
+                    }
+                }
+            }
+
+            let candidatePositions = positionsByBundleID[appID] ?? []
+
+            if matchingAX.isEmpty {
+                items.append(
+                    BarwiseBarItem(
+                        id: "app:\(appID)::fallback",
+                        target: target,
+                        title: displayTitle,
+                        itemLabel: nil,
+                        subtitle: appID,
+                        section: section,
+                        sfSymbolName: "app.dashed",
+                        bundleID: appID,
+                        pid: nil,
+                        axItemIndex: 0,
+                        siblingCount: 1,
+                        positionKey: candidatePositions.first?.key,
+                        isShowWhileFrontmost: frontmost
+                    )
+                )
+            } else {
+                let count = matchingAX.count
+                // Sort candidate positions descending (left-to-right on menu bar) to align with AX item order.
+                let sortedPositions = candidatePositions.sorted { $0.position > $1.position }
+                for (offset, ax) in matchingAX.enumerated() {
+                    let matchedPosKey = matchPositionKey(
+                        axItem: ax,
+                        offset: offset,
+                        candidates: sortedPositions
+                    )
+                    let resolvedLabel = ax.displayLabel
+                        ?? BarwiseBarItem.labelFromPositionKey(matchedPosKey)
+                    items.append(
+                        BarwiseBarItem(
+                            id: "app:\(appID)::\(offset)",
+                            target: target,
+                            title: displayTitle,
+                            itemLabel: resolvedLabel,
+                            subtitle: ax.bundleID,
+                            section: section,
+                            sfSymbolName: nil,
+                            bundleID: ax.bundleID,
+                            pid: ax.pid,
+                            axItemIndex: ax.itemIndex,
+                            siblingCount: count,
+                            positionKey: matchedPosKey,
+                            isShowWhileFrontmost: frontmost
+                        )
+                    )
+                }
+            }
+        }
+
+        // 2. Manageable System Controls (Wi-Fi, Bluetooth, Sound, Spotlight, etc.)
+        for descriptor in visibility.core.allSystemControls() {
+            let target = VisibilityTarget.systemControl(control: descriptor.id)
+            let section = visibility.effectiveSection(for: target)
+            items.append(
+                BarwiseBarItem(
+                    id: target.canonicalKey,
+                    target: target,
+                    title: descriptor.displayName,
+                    itemLabel: nil,
+                    subtitle: "System Control",
+                    section: section,
+                    sfSymbolName: sfSymbol(for: descriptor.id),
+                    bundleID: systemControlBundleID(for: descriptor.id),
+                    pid: nil,
+                    axItemIndex: 0,
+                    siblingCount: 1,
+                    positionKey: systemControlPositionKey(for: descriptor.id),
+                    isShowWhileFrontmost: false
+                )
+            )
+        }
+
+        let orderIndexByID = Dictionary(
+            uniqueKeysWithValues: visibility.config.barwiseBarOrder.enumerated().map { ($0.element, $0.offset) }
+        )
+        return items.sorted { lhs, rhs in
+            let lhsOrder = orderIndexByID[lhs.id]
+            let rhsOrder = orderIndexByID[rhs.id]
+            switch (lhsOrder, rhsOrder) {
+            case (let l?, let r?) where l != r:
+                return l < r
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                let lhsName = lhs.fullDisplayName.lowercased()
+                let rhsName = rhs.fullDisplayName.lowercased()
+                if lhsName != rhsName { return lhsName < rhsName }
+                return lhs.id < rhs.id
+            }
+        }
+    }
+
+    /// Resolves any menu bar `AXMenuBarItemInfo` (third-party app, Spotlight, Text Input, or
+    /// Control Center module) into its manageable `(VisibilityTarget, displayTitle)` pair,
+    /// returning `nil` for permanently protected anchors (Barwise, Clock, Control Center).
+    public static func resolveManageableTarget(
+        forAXItem axItem: AXMenuBarItemInfo,
+        isProtected: (String) -> Bool,
+        appDisplayName: (String) -> String = defaultDisplayName(forBundleID:)
+    ) -> (target: VisibilityTarget, title: String)? {
+        let bundle = axItem.bundleID
+        let combinedHints = [axItem.autosaveName, axItem.accessibilityDescription, axItem.title]
+            .compactMap { $0?.lowercased() }
+            .joined(separator: " ")
+
+        // 1. Spotlight (owned by Spotlight / campo / Control Center depending on macOS 27 build)
+        if bundle == "com.apple.Spotlight"
+            || bundle == "com.apple.campo"
+            || combinedHints.contains("spotlight")
+        {
+            return (.systemControl(control: .spotlight), "Spotlight")
+        }
+
+        // 2. Text Input / Input Sources
+        if bundle == "com.apple.TextInputMenuAgent"
+            || combinedHints.contains("text input")
+            || combinedHints.contains("input source")
+            || combinedHints.contains("keyboard")
+        {
+            return (.systemControl(control: .textInput), "Text Input")
+        }
+
+        // 3. Control Center / MenuBarAgent modules (Wi-Fi, Bluetooth, Sound, Focus, etc.) — protecting Clock & Control Center
+        if bundle == "com.apple.controlcenter"
+            || bundle == "com.apple.systemuiserver"
+            || bundle == "com.apple.MenuBarAgent"
+        {
+            if combinedHints.contains("clock")
+                || combinedHints.contains("bentobox")
+                || combinedHints.contains("control center")
+                || combinedHints.contains("controlcenter")
+            {
+                return nil
+            }
+            if let control = matchSystemControl(hints: combinedHints) {
+                return (.systemControl(control: control), controlDisplayName(for: control))
+            }
+            return nil
+        }
+
+        // 4. Third-party apps (excluding Barwise and any protected IDs)
+        guard !bundle.isEmpty, !isProtected(bundle) else { return nil }
+        return (.app(id: bundle), appDisplayName(bundle))
+    }
+
+    private static func matchSystemControl(hints: String) -> SystemControlId? {
+        if hints.contains("wi-fi") || hints.contains("wifi") { return .wifi }
+        if hints.contains("bluetooth") { return .bluetooth }
+        if hints.contains("airdrop") { return .airDrop }
+        if hints.contains("focus") || hints.contains("do not disturb") { return .focusModes }
+        if hints.contains("screen mirroring") || hints.contains("screenmirroring") || hints.contains("mirror") {
+            return .screenMirroring
+        }
+        if hints.contains("display") || hints.contains("brightness") { return .display }
+        if hints.contains("sound") || hints.contains("volume") { return .sound }
+        if hints.contains("now playing") || hints.contains("nowplaying") { return .nowPlaying }
+        if hints.contains("user") || hints.contains("account") { return .userSwitcher }
+        if hints.contains("timer") { return .timer }
+        if hints.contains("time machine") || hints.contains("timemachine") { return .timeMachine }
+        if hints.contains("vpn") { return .vpn }
+        return nil
+    }
+
+    private static func controlDisplayName(for control: SystemControlId) -> String {
+        switch control {
+        case .wifi: return "Wi-Fi"
+        case .bluetooth: return "Bluetooth"
+        case .airDrop: return "AirDrop"
+        case .focusModes: return "Focus"
+        case .screenMirroring: return "Screen Mirroring"
+        case .display: return "Display"
+        case .sound: return "Sound"
+        case .nowPlaying: return "Now Playing"
+        case .userSwitcher: return "Fast User Switching"
+        case .timer: return "Timer"
+        case .timeMachine: return "Time Machine"
+        case .vpn: return "VPN"
+        case .spotlight: return "Spotlight"
+        case .textInput: return "Text Input"
+        }
+    }
+
+    /// Converts catalog items into Rust `SearchableItem` records for `nucleo-matcher`.
+    public static func toSearchableItems(_ items: [BarwiseBarItem]) -> [SearchableItem] {
+        items.map { item in
+            var keywords: [String] = [sectionKeyword(item.section)]
+            if let label = item.itemLabel, !label.isEmpty {
+                keywords.append(label)
+            }
+            if case .systemControl(let control) = item.target {
+                keywords.append(contentsOf: searchKeywords(for: control))
+            }
+            return SearchableItem(
+                id: item.id,
+                target: item.target,
+                title: item.fullDisplayName,
+                subtitle: item.subtitle,
+                section: item.section,
+                keywords: keywords
+            )
+        }
+    }
+
+    public static func defaultDisplayName(forBundleID id: String) -> String {
+        if id.contains("/") {
+            let last = id.split(separator: "/").last.map(String.init) ?? id
+            return last.replacingOccurrences(of: ".app", with: "")
+        }
+        let components = id.split(separator: ".")
+        if let last = components.last, !last.isEmpty {
+            let raw = String(last)
+            return raw.prefix(1).uppercased() + raw.dropFirst()
+        }
+        return id
+    }
+
+    private static func matchPositionKey(
+        axItem: AXMenuBarItemInfo,
+        offset: Int,
+        candidates: [PositionEntry]
+    ) -> String? {
+        if let autosave = axItem.autosaveName,
+           let exact = candidates.first(where: { $0.key.hasSuffix("::\(autosave)") }) {
+            return exact.key
+        }
+        if let label = axItem.displayLabel?.lowercased(),
+           let fuzzy = candidates.first(where: { $0.key.lowercased().contains(label) }) {
+            return fuzzy.key
+        }
+        if offset < candidates.count {
+            return candidates[offset].key
+        }
+        return candidates.first?.key
+    }
+
+    private static func sectionKeyword(_ section: MenuBarSection) -> String {
+        switch section {
+        case .visible: return "visible"
+        case .hidden: return "hidden"
+        case .alwaysHidden: return "always hidden"
+        }
+    }
+
+    private static func systemControlBundleID(for control: SystemControlId) -> String {
+        switch control {
+        case .spotlight: return "com.apple.Spotlight"
+        case .textInput: return "com.apple.TextInputMenuAgent"
+        default: return "com.apple.controlcenter"
+        }
+    }
+
+    private static func systemControlPositionKey(for control: SystemControlId) -> String? {
+        switch control {
+        case .spotlight: return "status:com.apple.campo::Item-0"
+        case .textInput: return "status:com.apple.TextInputMenuAgent::Item-0"
+        default: return "module:\(control.stableKey)"
+        }
+    }
+}

@@ -26,6 +26,28 @@ final class Phase1InspectorModel: ObservableObject {
     @Published var lastErrorMessage: String?
     @Published var recoveryNotice: String?
 
+    // Phase 2 live settings & trigger controls
+    @Published var barwiseBarConfig: BarwiseBarConfig = BarwiseBarConfig(
+        position: .underIcon,
+        iconSizePt: 22,
+        itemSpacingPt: 8,
+        showLabels: false,
+        autoHide: .outsideClickOrEscape,
+        autoHideDelayMs: 400,
+        hoverAnchorToReveal: false,
+        hoverDelayMs: 200
+    )
+    @Published var emptySpaceTriggers: EmptySpaceTriggerConfig = EmptySpaceTriggerConfig(
+        clickEnabled: false,
+        hoverEnabled: false,
+        hoverDelayMs: 200
+    )
+    @Published var hotkeys: [HotkeyBinding] = []
+
+    var onOpenQuickSearch: (() -> Void)?
+    var onRebuildBoundsCache: (() -> Void)?
+    var onHotkeysChanged: (() -> Void)?
+
     private let visibility: VisibilityCoordinator
     private let presentation: PresentationCoordinator
     private let fileAccess: FileAccessManager
@@ -64,6 +86,9 @@ final class Phase1InspectorModel: ObservableObject {
         stallDetectedTargets = visibility.stallDetectedTargets
         lastErrorMessage = visibility.lastErrorMessage
         recoveryNotice = visibility.recoveryNotice
+        barwiseBarConfig = visibility.config.barwiseBar
+        emptySpaceTriggers = visibility.config.emptySpaceTriggers
+        hotkeys = visibility.config.hotkeys
     }
 
     func requestAccessibility() {
@@ -187,6 +212,83 @@ final class Phase1InspectorModel: ObservableObject {
         syncFromCoordinators()
     }
 
+    func updateBarwiseBar(_ transform: (inout BarwiseBarConfig) -> Void) {
+        var next = visibility.config.barwiseBar
+        transform(&next)
+        do {
+            try visibility.updateBarwiseBarConfig(next)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators()
+    }
+
+    func updateEmptySpaceTriggers(_ transform: (inout EmptySpaceTriggerConfig) -> Void) {
+        var next = visibility.config.emptySpaceTriggers
+        transform(&next)
+        do {
+            try visibility.updateEmptySpaceTriggers(next)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators()
+    }
+
+    func setHotkeyEnabled(_ action: HotkeyAction, enabled: Bool) {
+        guard var binding = visibility.config.hotkeys.first(where: { $0.action == action }) else {
+            return
+        }
+        binding.enabled = enabled
+        do {
+            try visibility.updateHotkey(binding)
+            lastErrorMessage = nil
+            onHotkeysChanged?()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators()
+    }
+
+    func setHotkeyPreset(_ action: HotkeyAction, preset: HotkeyPresetOption) {
+        let enabled = visibility.config.hotkeys.first(where: { $0.action == action })?.enabled ?? true
+        let binding = HotkeyBinding(
+            action: action,
+            keyCode: preset.keyCode,
+            modifiers: preset.modifiers,
+            enabled: enabled,
+            displayLabel: preset.label
+        )
+        do {
+            try visibility.updateHotkey(binding)
+            lastErrorMessage = nil
+            onHotkeysChanged?()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators()
+    }
+
+    func resetDefaultHotkeys() {
+        do {
+            try visibility.resetDefaultHotkeys()
+            lastErrorMessage = nil
+            onHotkeysChanged?()
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators()
+    }
+
+    func openQuickSearch() {
+        onOpenQuickSearch?()
+    }
+
+    func rebuildBoundsCache() {
+        onRebuildBoundsCache?()
+    }
+
     func nudgeSlotLeft(at index: Int) {
         // Ascending by position: index+1 is further LEFT (larger distance from right edge).
         guard index >= 0, index + 1 < preferredPositions.count else { return }
@@ -244,6 +346,10 @@ final class Phase1ControlWindowController {
         )
     }
 
+    var isVisible: Bool {
+        window?.isVisible ?? false
+    }
+
     func showOrFocus() {
         model.syncFromCoordinators()
 
@@ -256,8 +362,8 @@ final class Phase1ControlWindowController {
         let view = Phase1InspectorView(model: model)
         let hosting = NSHostingController(rootView: view)
         let win = NSWindow(contentViewController: hosting)
-        win.title = "Barwise — Phase 1 Engine Inspector (Build P1.5-r2)"
-        win.setContentSize(NSSize(width: 720, height: 580))
+        win.title = "Barwise — Engine & Phase 2 Inspector (Build P2.0-r8)"
+        win.setContentSize(NSSize(width: 780, height: 610))
         win.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         win.center()
         win.isReleasedWhenClosed = false
@@ -282,6 +388,7 @@ private struct Phase1InspectorView: View {
                 Text("System Controls").tag(1)
                 Text("Positions (\(model.preferredPositions.count))").tag(2)
                 Text("Rules & Journal").tag(3)
+                Text("Barwise Bar & Triggers").tag(4)
             }
             .pickerStyle(.segmented)
 
@@ -293,14 +400,16 @@ private struct Phase1InspectorView: View {
                     systemControlsTab
                 case 2:
                     positionsTab
-                default:
+                case 3:
                     rulesAndJournalTab
+                default:
+                    phase2BarAndTriggersTab
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .padding(16)
-        .frame(minWidth: 680, minHeight: 520)
+        .frame(minWidth: 740, minHeight: 540)
     }
 
     private var permissionsBar: some View {
@@ -350,11 +459,14 @@ private struct Phase1InspectorView: View {
                 Button(model.isManualPresentation ? "Presentation: ON" : "Presentation: OFF") {
                     model.togglePresentation()
                 }
-                Button(model.isInlineRevealed ? "Conceal Inline" : "Inline Expand") {
+                Button(model.isInlineRevealed ? "Conceal Revealed" : "Toggle Reveal") {
                     model.toggleInlineReveal(includeAlwaysHidden: false)
                 }
                 Button("Reveal + Always Hidden (⌥)") {
                     model.toggleInlineReveal(includeAlwaysHidden: true)
+                }
+                Button("Quick Search") {
+                    model.openQuickSearch()
                 }
                 Spacer()
                 Button("Restore All") {
@@ -550,5 +662,224 @@ private struct Phase1InspectorView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var phase2BarAndTriggersTab: some View {
+        Form {
+            SwiftUI.Section("Barwise Bar Floating Panel (2.1)") {
+                Picker(
+                    "Position (B4)",
+                    selection: Binding(
+                        get: { model.barwiseBarConfig.position },
+                        set: { newValue in model.updateBarwiseBar { $0.position = newValue } }
+                    )
+                ) {
+                    Text("Under Barwise Icon").tag(BarwiseBarPosition.underIcon)
+                    Text("Centered Under Notch").tag(BarwiseBarPosition.underNotch)
+                    Text("Right Edge").tag(BarwiseBarPosition.rightEdge)
+                    Text("At Cursor").tag(BarwiseBarPosition.atCursor)
+                }
+
+                Picker(
+                    "Auto-Hide Strategy (B3)",
+                    selection: Binding(
+                        get: { model.barwiseBarConfig.autoHide },
+                        set: { newValue in model.updateBarwiseBar { $0.autoHide = newValue } }
+                    )
+                ) {
+                    Text("Outside Click / Esc").tag(AutoHideStrategy.outsideClickOrEscape)
+                    Text("Pointer Leaves Panel").tag(AutoHideStrategy.pointerLeave)
+                    Text("Delayed Timer").tag(AutoHideStrategy.delayedTimer)
+                    Text("Manual Toggle Only").tag(AutoHideStrategy.manualToggle)
+                }
+
+                HStack {
+                    Text("Icon Size: \(model.barwiseBarConfig.iconSizePt) pt")
+                    Spacer()
+                    Slider(
+                        value: Binding(
+                            get: { Double(model.barwiseBarConfig.iconSizePt) },
+                            set: { val in model.updateBarwiseBar { $0.iconSizePt = UInt32(val.rounded()) } }
+                        ),
+                        in: 16...36,
+                        step: 2
+                    )
+                    .frame(width: 220)
+                }
+
+                HStack {
+                    Text("Item Spacing: \(model.barwiseBarConfig.itemSpacingPt) pt")
+                    Spacer()
+                    Slider(
+                        value: Binding(
+                            get: { Double(model.barwiseBarConfig.itemSpacingPt) },
+                            set: { val in model.updateBarwiseBar { $0.itemSpacingPt = UInt32(val.rounded()) } }
+                        ),
+                        in: 2...24,
+                        step: 2
+                    )
+                    .frame(width: 220)
+                }
+
+                Toggle(
+                    "Show App / Item Labels Under Icons",
+                    isOn: Binding(
+                        get: { model.barwiseBarConfig.showLabels },
+                        set: { val in model.updateBarwiseBar { $0.showLabels = val } }
+                    )
+                )
+
+                Toggle(
+                    "Hover Anchor Icon to Reveal",
+                    isOn: Binding(
+                        get: { model.barwiseBarConfig.hoverAnchorToReveal },
+                        set: { val in model.updateBarwiseBar { $0.hoverAnchorToReveal = val } }
+                    )
+                )
+
+                HStack {
+                    Text("Auto-Hide Delay: \(model.barwiseBarConfig.autoHideDelayMs) ms")
+                    Spacer()
+                    Slider(
+                        value: Binding(
+                            get: { Double(model.barwiseBarConfig.autoHideDelayMs) },
+                            set: { val in model.updateBarwiseBar { $0.autoHideDelayMs = UInt64(val.rounded()) } }
+                        ),
+                        in: 200...5000,
+                        step: 100
+                    )
+                    .frame(width: 220)
+                }
+            }
+
+            SwiftUI.Section("Empty Menu Bar Space Triggers (2.3 / B6 — Opt-In)") {
+                Toggle(
+                    "Click Empty Menu Bar Space to Reveal",
+                    isOn: Binding(
+                        get: { model.emptySpaceTriggers.clickEnabled },
+                        set: { val in model.updateEmptySpaceTriggers { $0.clickEnabled = val } }
+                    )
+                )
+
+                Toggle(
+                    "Hover Empty Menu Bar Space to Reveal",
+                    isOn: Binding(
+                        get: { model.emptySpaceTriggers.hoverEnabled },
+                        set: { val in model.updateEmptySpaceTriggers { $0.hoverEnabled = val } }
+                    )
+                )
+
+                HStack {
+                    Text("Empty-Space Hover Delay: \(model.emptySpaceTriggers.hoverDelayMs) ms")
+                    Spacer()
+                    Slider(
+                        value: Binding(
+                            get: { Double(model.emptySpaceTriggers.hoverDelayMs) },
+                            set: { val in model.updateEmptySpaceTriggers { $0.hoverDelayMs = UInt64(val.rounded()) } }
+                        ),
+                        in: 50...1000,
+                        step: 50
+                    )
+                    .frame(width: 220)
+                }
+
+                Button("Rebuild AX Bounds Cache") {
+                    model.rebuildBoundsCache()
+                }
+            }
+
+            SwiftUI.Section("Global Hotkeys (Carbon — Zero Input Monitoring)") {
+                ForEach(model.hotkeys, id: \.action) { binding in
+                    HStack {
+                        Toggle(
+                            hotkeyActionTitle(binding.action),
+                            isOn: Binding(
+                                get: { binding.enabled },
+                                set: { model.setHotkeyEnabled(binding.action, enabled: $0) }
+                            )
+                        )
+                        Spacer()
+                        Picker(
+                            "",
+                            selection: Binding(
+                                get: { binding.displayLabel },
+                                set: { newLabel in
+                                    if let preset = HotkeyPresetOption.presets(for: binding.action)
+                                        .first(where: { $0.label == newLabel })
+                                    {
+                                        model.setHotkeyPreset(binding.action, preset: preset)
+                                    }
+                                }
+                            )
+                        ) {
+                            let presets = HotkeyPresetOption.presets(for: binding.action)
+                            if !presets.contains(where: { $0.label == binding.displayLabel }) {
+                                Text(binding.displayLabel).tag(binding.displayLabel)
+                            }
+                            ForEach(presets, id: \.label) { preset in
+                                Text(preset.label).tag(preset.label)
+                            }
+                        }
+                        .frame(width: 110)
+                    }
+                }
+
+                Button("Reset Default Hotkeys (⌃⌥B, ⌃⌥⇧B, ⌃⌥⌘K, ⌃⌥P)") {
+                    model.resetDefaultHotkeys()
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func hotkeyActionTitle(_ action: HotkeyAction) -> String {
+        switch action {
+        case .toggleReveal: return "Toggle Barwise Bar / Reveal"
+        case .toggleRevealAlwaysHidden: return "Reveal + Always Hidden"
+        case .quickSearch: return "Open Quick Keyboard Search"
+        case .togglePresentationMode: return "Toggle Presentation Mode"
+        }
+    }
+}
+
+struct HotkeyPresetOption: Equatable, Hashable {
+    let label: String
+    let keyCode: UInt32
+    let modifiers: UInt32
+
+    static func presets(for action: HotkeyAction) -> [HotkeyPresetOption] {
+        let cmd: UInt32 = 1 << 0
+        let opt: UInt32 = 1 << 1
+        let ctrl: UInt32 = 1 << 2
+        let shift: UInt32 = 1 << 3
+
+        switch action {
+        case .quickSearch:
+            return [
+                HotkeyPresetOption(label: "⌃⌥⌘K", keyCode: 40, modifiers: ctrl | opt | cmd),
+                HotkeyPresetOption(label: "⌃⇧K", keyCode: 40, modifiers: ctrl | shift),
+                HotkeyPresetOption(label: "⌥⇧K", keyCode: 40, modifiers: opt | shift),
+                HotkeyPresetOption(label: "⌃⇧Space", keyCode: 49, modifiers: ctrl | shift),
+                HotkeyPresetOption(label: "⌃⌥Space", keyCode: 49, modifiers: ctrl | opt),
+            ]
+        case .toggleReveal:
+            return [
+                HotkeyPresetOption(label: "⌃⌥B", keyCode: 11, modifiers: ctrl | opt),
+                HotkeyPresetOption(label: "⌃⌥⌘B", keyCode: 11, modifiers: ctrl | opt | cmd),
+                HotkeyPresetOption(label: "⌃⇧B", keyCode: 11, modifiers: ctrl | shift),
+            ]
+        case .toggleRevealAlwaysHidden:
+            return [
+                HotkeyPresetOption(label: "⌃⌥⇧B", keyCode: 11, modifiers: ctrl | opt | shift),
+                HotkeyPresetOption(label: "⌃⌥⌘A", keyCode: 0, modifiers: ctrl | opt | cmd),
+                HotkeyPresetOption(label: "⌃⇧A", keyCode: 0, modifiers: ctrl | shift),
+            ]
+        case .togglePresentationMode:
+            return [
+                HotkeyPresetOption(label: "⌃⌥P", keyCode: 35, modifiers: ctrl | opt),
+                HotkeyPresetOption(label: "⌃⌥⌘P", keyCode: 35, modifiers: ctrl | opt | cmd),
+                HotkeyPresetOption(label: "⌃⇧P", keyCode: 35, modifiers: ctrl | shift),
+            ]
+        }
     }
 }

@@ -15,7 +15,10 @@ if [[ -f "$ROOT_DIR/local.env" ]]; then
   source "$ROOT_DIR/local.env"
 fi
 
-if [[ -n "${BARWISE_VM_SHARE_DIR:-}" ]]; then
+if [[ -n "${BARWISE_VM_SSH_USER:-}" && -n "${BARWISE_VM_SHARE_MOUNT:-}" ]]; then
+  echo "[deploy-vm] Direct UTM VM deployment via SSH + read-only shared folder (scripts/vm-run.sh deploy)"
+  exec "$ROOT_DIR/scripts/vm-run.sh" deploy
+elif [[ -n "${BARWISE_VM_SHARE_DIR:-}" ]]; then
   if [[ ! -d "$BARWISE_VM_SHARE_DIR" ]]; then
     echo "Error: BARWISE_VM_SHARE_DIR does not exist: $BARWISE_VM_SHARE_DIR" >&2
     exit 1
@@ -30,13 +33,13 @@ if [[ -n "${BARWISE_VM_SHARE_DIR:-}" ]]; then
   fi
   echo "[deploy-vm] Copied to $BARWISE_VM_SHARE_DIR/Barwise.app"
 elif [[ -n "${BARWISE_VM_SSH_TARGET:-}" ]]; then
-  echo "[deploy-vm] Syncing Barwise.app to VM via SSH: $BARWISE_VM_SSH_TARGET"
-  rsync -az --delete "$APP_BUNDLE/" "${BARWISE_VM_SSH_TARGET}:/Applications/Barwise.app/"
+  echo "[deploy-vm] Syncing Barwise.app to VM ~/Desktop via SSH: $BARWISE_VM_SSH_TARGET"
+  rsync -az --delete "$APP_BUNDLE/" "${BARWISE_VM_SSH_TARGET}:Desktop/Barwise.app/"
   if [[ -d "$FAKE_ITEMS_BUNDLE" ]]; then
-    rsync -az --delete "$FAKE_ITEMS_BUNDLE/" "${BARWISE_VM_SSH_TARGET}:/Applications/FakeItems.app/"
-    echo "[deploy-vm] Synced FakeItems.app directly to /Applications/FakeItems.app"
+    rsync -az --delete "$FAKE_ITEMS_BUNDLE/" "${BARWISE_VM_SSH_TARGET}:Desktop/FakeItems.app/"
+    echo "[deploy-vm] Synced FakeItems.app directly to ~/Desktop/FakeItems.app"
   fi
-  echo "[deploy-vm] Synced directly to /Applications/Barwise.app on $BARWISE_VM_SSH_TARGET"
+  echo "[deploy-vm] Synced directly to ~/Desktop/Barwise.app on $BARWISE_VM_SSH_TARGET"
 else
   TRANSFER_ZIP="$ROOT_DIR/build/Barwise-VM-Transfer.zip"
   rm -f "$TRANSFER_ZIP"

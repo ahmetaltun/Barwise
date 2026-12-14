@@ -257,7 +257,150 @@ pub struct DisplayRevealSetting {
     pub mode: RevealMode,
 }
 
-/// Schema-versioned Phase 1 layout and rule configuration persisted in Rust.
+/// Where the floating Barwise Bar panel anchors on the active display (`B4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
+pub enum BarwiseBarPosition {
+    UnderIcon,
+    UnderNotch,
+    RightEdge,
+    AtCursor,
+}
+
+/// How the floating Barwise Bar automatically conceals (`B3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
+pub enum AutoHideStrategy {
+    OutsideClickOrEscape,
+    PointerLeave,
+    DelayedTimer,
+    ManualToggle,
+}
+
+/// Barwise Bar visual density, positioning, hover, and auto-hide configuration (`2.1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct BarwiseBarConfig {
+    pub position: BarwiseBarPosition,
+    pub icon_size_pt: u32,
+    pub item_spacing_pt: u32,
+    pub show_labels: bool,
+    pub auto_hide: AutoHideStrategy,
+    pub auto_hide_delay_ms: u64,
+    pub hover_anchor_to_reveal: bool,
+    pub hover_delay_ms: u64,
+}
+
+impl Default for BarwiseBarConfig {
+    fn default() -> Self {
+        Self {
+            position: BarwiseBarPosition::UnderIcon,
+            icon_size_pt: 22,
+            item_spacing_pt: 8,
+            show_labels: false,
+            auto_hide: AutoHideStrategy::OutsideClickOrEscape,
+            auto_hide_delay_ms: 400,
+            hover_anchor_to_reveal: false,
+            hover_delay_ms: 200,
+        }
+    }
+}
+
+/// Independent opt-in Empty Menu Bar Space hover/click triggers (`B6` / `ADR-007`).
+///
+/// Both toggles default strictly to `false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct EmptySpaceTriggerConfig {
+    pub click_enabled: bool,
+    pub hover_enabled: bool,
+    pub hover_delay_ms: u64,
+}
+
+impl Default for EmptySpaceTriggerConfig {
+    fn default() -> Self {
+        Self {
+            click_enabled: false,
+            hover_enabled: false,
+            hover_delay_ms: 200,
+        }
+    }
+}
+
+/// Global Carbon hotkey actions supported in Phase 2 (`2.1`, `2.5`, `D3`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, uniffi::Enum,
+)]
+pub enum HotkeyAction {
+    ToggleReveal,
+    ToggleRevealAlwaysHidden,
+    QuickSearch,
+    TogglePresentationMode,
+}
+
+/// Carbon hotkey modifier bitmask constants (platform-independent representation).
+pub const HOTKEY_MOD_COMMAND: u32 = 1 << 0;
+pub const HOTKEY_MOD_OPTION: u32 = 1 << 1;
+pub const HOTKEY_MOD_CONTROL: u32 = 1 << 2;
+pub const HOTKEY_MOD_SHIFT: u32 = 1 << 3;
+
+/// One global hotkey binding persisted in config and registered via Carbon `RegisterEventHotKey`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct HotkeyBinding {
+    pub action: HotkeyAction,
+    pub key_code: u32,
+    pub modifiers: u32,
+    pub enabled: bool,
+    pub display_label: String,
+}
+
+/// Default conflict-free global hotkey bindings (`⌃⌥B`, `⌃⌥⇧B`, `⌃⌥⌘K`, `⌃⌥P`).
+#[uniffi::export]
+pub fn default_hotkey_bindings() -> Vec<HotkeyBinding> {
+    let ctrl_opt = HOTKEY_MOD_CONTROL | HOTKEY_MOD_OPTION;
+    let ctrl_opt_shift = ctrl_opt | HOTKEY_MOD_SHIFT;
+    let ctrl_opt_cmd = ctrl_opt | HOTKEY_MOD_COMMAND;
+    vec![
+        HotkeyBinding {
+            action: HotkeyAction::ToggleReveal,
+            key_code: 11, // kVK_ANSI_B
+            modifiers: ctrl_opt,
+            enabled: true,
+            display_label: "⌃⌥B".to_string(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::ToggleRevealAlwaysHidden,
+            key_code: 11, // kVK_ANSI_B
+            modifiers: ctrl_opt_shift,
+            enabled: true,
+            display_label: "⌃⌥⇧B".to_string(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::QuickSearch,
+            key_code: 40, // kVK_ANSI_K
+            modifiers: ctrl_opt_cmd,
+            enabled: true,
+            display_label: "⌃⌥⌘K".to_string(),
+        },
+        HotkeyBinding {
+            action: HotkeyAction::TogglePresentationMode,
+            key_code: 35, // kVK_ANSI_P
+            modifiers: ctrl_opt,
+            enabled: true,
+            display_label: "⌃⌥P".to_string(),
+        },
+    ]
+}
+
+/// Returns default [`BarwiseBarConfig`].
+#[uniffi::export]
+pub fn default_barwise_bar_config() -> BarwiseBarConfig {
+    BarwiseBarConfig::default()
+}
+
+/// Returns default [`EmptySpaceTriggerConfig`] (both opt-in triggers OFF).
+#[uniffi::export]
+pub fn default_empty_space_trigger_config() -> EmptySpaceTriggerConfig {
+    EmptySpaceTriggerConfig::default()
+}
+
+/// Schema-versioned layout and Phase 2 interaction configuration persisted in Rust.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct LayoutConfig {
     pub schema_version: u32,
@@ -267,6 +410,15 @@ pub struct LayoutConfig {
     pub rules: Vec<TargetRule>,
     pub auto_presentation_enabled: bool,
     pub auto_resync_on_stall: bool,
+    #[serde(default)]
+    pub barwise_bar: BarwiseBarConfig,
+    #[serde(default)]
+    pub empty_space_triggers: EmptySpaceTriggerConfig,
+    #[serde(default = "default_hotkey_bindings")]
+    pub hotkeys: Vec<HotkeyBinding>,
+    /// User-customized left-to-right ordering of item IDs inside the Barwise Bar.
+    #[serde(default)]
+    pub barwise_bar_order: Vec<String>,
 }
 
 impl Default for LayoutConfig {
@@ -279,6 +431,10 @@ impl Default for LayoutConfig {
             rules: Vec::new(),
             auto_presentation_enabled: false,
             auto_resync_on_stall: false,
+            barwise_bar: BarwiseBarConfig::default(),
+            empty_space_triggers: EmptySpaceTriggerConfig::default(),
+            hotkeys: default_hotkey_bindings(),
+            barwise_bar_order: Vec::new(),
         }
     }
 }
@@ -416,6 +572,8 @@ impl LayoutConfig {
                 });
             }
         }
+        validate_barwise_bar_config(&self.barwise_bar)?;
+        validate_empty_space_triggers(&self.empty_space_triggers)?;
         Ok(())
     }
 
@@ -423,7 +581,56 @@ impl LayoutConfig {
         self.rules.sort_by_key(|a| a.target.canonical_key());
         self.per_display_reveal_modes
             .sort_by(|a, b| a.display_id.cmp(&b.display_id));
+        self.hotkeys.sort_by_key(|h| h.action);
     }
+}
+
+fn validate_barwise_bar_config(cfg: &BarwiseBarConfig) -> Result<(), BarwiseError> {
+    if !(16..=36).contains(&cfg.icon_size_pt) {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "Barwise Bar icon_size_pt ({}) must be between 16 and 36 pt",
+                cfg.icon_size_pt
+            ),
+        });
+    }
+    if !(2..=24).contains(&cfg.item_spacing_pt) {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "Barwise Bar item_spacing_pt ({}) must be between 2 and 24 pt",
+                cfg.item_spacing_pt
+            ),
+        });
+    }
+    if !(100..=15_000).contains(&cfg.auto_hide_delay_ms) {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "Barwise Bar auto_hide_delay_ms ({}) must be between 100 and 15000 ms",
+                cfg.auto_hide_delay_ms
+            ),
+        });
+    }
+    if !(50..=2_000).contains(&cfg.hover_delay_ms) {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "Barwise Bar hover_delay_ms ({}) must be between 50 and 2000 ms",
+                cfg.hover_delay_ms
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_empty_space_triggers(cfg: &EmptySpaceTriggerConfig) -> Result<(), BarwiseError> {
+    if !(50..=2_000).contains(&cfg.hover_delay_ms) {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "Empty-space hover_delay_ms ({}) must be between 50 and 2000 ms",
+                cfg.hover_delay_ms
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn validate_target(target: &VisibilityTarget) -> Result<(), BarwiseError> {
@@ -473,6 +680,69 @@ pub fn layout_set_display_reveal_mode(
     mode: RevealMode,
 ) -> Result<LayoutConfig, BarwiseError> {
     config.set_display_reveal_mode(display_id, mode)?;
+    Ok(config)
+}
+
+/// Returns an updated [`LayoutConfig`] with validated Phase 2 Barwise Bar settings.
+#[uniffi::export]
+pub fn layout_update_barwise_bar(
+    mut config: LayoutConfig,
+    barwise_bar: BarwiseBarConfig,
+) -> Result<LayoutConfig, BarwiseError> {
+    validate_barwise_bar_config(&barwise_bar)?;
+    config.barwise_bar = barwise_bar;
+    Ok(config)
+}
+
+/// Returns an updated [`LayoutConfig`] with validated Empty Menu Bar Space trigger settings.
+#[uniffi::export]
+pub fn layout_update_empty_space_triggers(
+    mut config: LayoutConfig,
+    triggers: EmptySpaceTriggerConfig,
+) -> Result<LayoutConfig, BarwiseError> {
+    validate_empty_space_triggers(&triggers)?;
+    config.empty_space_triggers = triggers;
+    Ok(config)
+}
+
+/// Returns an updated [`LayoutConfig`] with one global hotkey binding updated or inserted.
+#[uniffi::export]
+pub fn layout_set_hotkey(
+    mut config: LayoutConfig,
+    binding: HotkeyBinding,
+) -> Result<LayoutConfig, BarwiseError> {
+    if binding.enabled && binding.modifiers == 0 {
+        return Err(BarwiseError::InvalidInput {
+            message: "enabled global hotkey must include at least one modifier key".to_string(),
+        });
+    }
+    if let Some(existing) = config
+        .hotkeys
+        .iter_mut()
+        .find(|h| h.action == binding.action)
+    {
+        *existing = binding;
+    } else {
+        config.hotkeys.push(binding);
+    }
+    config.sort_canonical();
+    Ok(config)
+}
+
+/// Returns an updated [`LayoutConfig`] with deduplicated custom Barwise Bar item order.
+#[uniffi::export]
+pub fn layout_set_barwise_bar_order(
+    mut config: LayoutConfig,
+    order: Vec<String>,
+) -> Result<LayoutConfig, BarwiseError> {
+    let mut deduped = Vec::with_capacity(order.len());
+    for id in order {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !deduped.iter().any(|existing| existing == trimmed) {
+            deduped.push(trimmed.to_string());
+        }
+    }
+    config.barwise_bar_order = deduped;
     Ok(config)
 }
 
@@ -693,5 +963,28 @@ mod tests {
         let err = load_layout_config(path.to_string_lossy().into_owned())
             .expect_err("future schema must fail");
         assert!(matches!(err, BarwiseError::StatePersistence { .. }));
+    }
+
+    #[test]
+    fn loads_phase1_layout_json_backward_compatibly_with_phase2_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("phase1-legacy.json");
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "new_app_default": "Visible",
+            "default_reveal_mode": "BarwiseBar",
+            "per_display_reveal_modes": [],
+            "rules": [],
+            "auto_presentation_enabled": false,
+            "auto_resync_on_stall": false
+        }"#;
+        fs::write(&path, legacy_json).expect("write");
+
+        let loaded = load_layout_config(path.to_string_lossy().into_owned()).expect("load");
+        assert_eq!(loaded.barwise_bar, BarwiseBarConfig::default());
+        assert_eq!(loaded.empty_space_triggers, EmptySpaceTriggerConfig::default());
+        assert!(!loaded.empty_space_triggers.click_enabled);
+        assert!(!loaded.empty_space_triggers.hover_enabled);
+        assert_eq!(loaded.hotkeys.len(), 4);
     }
 }

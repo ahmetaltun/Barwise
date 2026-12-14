@@ -4,7 +4,7 @@
 > - **Platform:** Apple Silicon (`arm64`) + **macOS 27 (Golden Gate)** only.
 > - **Hiding Backend:** Option A — macOS 27 System Switches (`group.com.apple.controlcenter.plist` + `com.apple.controlcenter` keys) + Layout Order (`com.apple.MenuBar.plist`) behind a swappable `VisibilityBackend` protocol, backed by a Rust atomic crash-recovery journal.
 > - **Section & Reveal Model:** **3-Section Unified Model** (`Visible` / `Hidden` / `Always Hidden`) + **per-display reveal mode** (`Barwise Bar` floating panel vs. `Inline Expand` on top bar; `⌥`-click or shortcut reveals `Always Hidden`).
-> - **Build & Test Loop:** Host compilation (`macOS 15.8.3`, `Xcode 26.3`, `Rust 1.99.1`) using **Pure SwiftPM + `scripts/bundle-app.sh`** → manual transfer from `build/Barwise.app` (with `local.env`-configurable `scripts/deploy-vm.sh` for future VirtioFS/SSH) → tested **only inside the macOS 27 UTM VM**.
+> - **Build & Test Loop:** Host compilation (`macOS 15.8.3`, `Xcode 26.3`, `Rust 1.99.1`) using **Pure SwiftPM + `scripts/bundle-app.sh`** → direct automated deploy & verification inside the active macOS 27 UTM VM via `scripts/deploy-vm.sh`, `scripts/vm-run.sh`, and `scripts/vm-verify.sh` (Dual-NIC `bridge100` SSH + read-only VirtioFS share → `~/Desktop`, zero host execution).
 > - **Visual Customization:** Per-display Liquid Glass / Core Animation overlay windows (Full, Rounded, Split/Paired pills, tint, gradients, borders, shadows, Light/Dark modes), **6 built-in curated presets + custom themes** (appearance-only, quick-switchable), and independent Barwise Bar theming.
 > - **v1 Privacy:** **Zero Screen Recording permission** (crisp app icons + SF Symbols in Barwise Bar & Quick Search).
 > - **Quality & Testing Gate:** **Fast 3-Tier Test Pyramid** (`scripts/test-all.sh`, target **< 5–8s** after every improvement): Rust unit + bounded `proptest` invariants + `clippy -D warnings`, Swift Testing with virtual-clock protocol mocks + UniFFI contract tests, plus `FakeItems` VM verification at milestones.
@@ -111,24 +111,24 @@
 
 **Goal:** Instant, flicker-free access to tucked-away items via Barwise Bar, empty-space triggers, direct two-way ⌘-drag, and fuzzy keyboard search.
 
-- [ ] **2.1 Non-Activating Barwise Bar (`SecondaryBarPanelController` + `BarwiseBarView`)**
+- [x] **2.1 Non-Activating Barwise Bar (`SecondaryBarPanelController` + `BarwiseBarView`)**
   - Borderless, non-activating Liquid Glass `NSPanel` at `.popUpMenu` level with multi-row wrapping, configurable icon size/spacing/tooltips, positioning (`Under Icon`, `Under Notch`, `Right Edge`, `At Cursor`), triggers (`Click`, `Hover` with delay, `Global Hotkey`), and auto-hide modes.
   - `⌥`-click / shortcut support to include `Always Hidden` items (`A3`).
-- [ ] **2.2 Seamless Item Invocation (`B5`)**
+- [x] **2.2 Seamless Item Invocation (`B5`)**
   - Primary: **AX Menu Mirroring** (`AXExtrasMenuBar` → `AXMenu` triggering `menuNeedsUpdate` → native `NSMenu` under clicked icon → `AXPress`, zero top-bar flicker).
   - Fallback: Transient reveal + HID-sourced click for popovers and `MenuBarExtra(.window)`, using Rust `barwise-core::geometry` to filter `< 4×4` pt / `< 0.05` opacity utility overlays and unwrap symmetric padded menu wrapper frames.
-- [ ] **2.3 Empty Menu Bar Space Hover & Click (`B6`)**
+- [x] **2.3 Empty Menu Bar Space Hover & Click (`B6`)**
   - Passive `CGEventTap` + cached AX bounds lookup (rebuilt on `AXLayoutChanged`, excluding app menus, status items, notch, and full-screen hidden bars) driven by the Rust hover/click latch.
   - Independent opt-in toggles (both OFF by default), routing to the display's reveal mode (`Barwise Bar` or `Inline Expand`).
-- [ ] **2.4 Two-Way ⌘-Drag Direct-to-Drawer (`A5`)**
+- [x] **2.4 Two-Way ⌘-Drag Direct-to-Drawer (`A5`)**
   - Drag-in: Global `⌘`-mouse-down monitor in menu bar → drop panel beneath anchor icon showing `Hidden` and `Always Hidden` pills → reads dragged item (with drag-image window fallback) → waits ~50ms after drop before flipping switch.
   - Drag-out: Custom pointer-tracked drag from Barwise Bar onto the menu bar (never `NSDraggingSession`, preventing Mission Control activation) with insertion marker → writes midpoint to `TrailingItemPreferredPositions` and switches item back on; plus right-click context menu.
-- [ ] **2.5 Quick Keyboard Search (`D1`)**
+- [x] **2.5 Quick Keyboard Search (`D1`)**
   - Rust `barwise-core::search` powered by `nucleo-matcher` (fuzzy matching across `Visible` + `Hidden` + `Always Hidden` with unit + benchmark tests).
   - Standalone compact Liquid Glass search palette (`SearchPaletteController`) triggered by global hotkey: live ranking, section badges, `↑`/`↓` + `Return` invokes real menu/popover, `Esc` dismisses.
-- [ ] **2.6 Host Tests & VM Verification**
+- [x] **2.6 Host Tests & VM Verification**
   - Virtual-clock Swift tests for `SecondaryBarCoordinator`, `HoverClickController`, `DragDropCoordinator`, `SearchCoordinator`; Rust unit + property tests for `geometry` and `search`.
-  - VM verification with `FakeItems` + real apps across static menus, dynamic menus, popovers, ⌘-drag in/out, empty-space triggers, and Quick Search.
+  - VM verification with `FakeItems` + real apps (`Stats`, `Rectangle`, `Spotlight`) across static menus, dynamic menus, popovers, ⌘-drag in/out, in-bar reorder, empty-space triggers, and Quick Search (`⌃⌥⌘K`).
 
 **Exit Criteria:** All interactions work smoothly with zero focus theft, zero Mission Control misfires, and `scripts/test-all.sh` green in < 5–8s.
 

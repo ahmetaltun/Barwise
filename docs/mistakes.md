@@ -168,3 +168,57 @@ A living registry of mistakes encountered during development and high-severity m
 - **Root Cause:** `cfprefsd` atomically rewrites plist files via temp-file + `rename()`, changing the file's inode. On the next `URL(resolvingBookmarkData:bookmarkDataIsStale:)`, macOS resolves the valid URL cleanly **but sets `stale = true`**. `FileAccessManager.resolveURL` checked `stale == false` and rejected the resolved URL instead of accepting and refreshing the bookmark.
 - **Fix:** Accept any resolved `url` matching `target.matches(url:)` even when `stale == true`, immediately regenerate and re-save fresh bookmark data from `url`, and retain the active security-scoped `URL` in memory for the session.
 - **Prevention Rule:** Never discard a resolved `URL` solely because `bookmarkDataIsStale == true`; always refresh the bookmark in place and keep active security-scoped URLs cached for the session.
+
+### M-017 — Synchronous multi-process `AXUIElement` scans and `CFPreferences` I/O on `@MainActor` froze the app for seconds
+- **Date:** 2026-12-14
+- **Source:** `[VM Test — macOS 27.2.1 (26B131)]`
+- **Area:** `Accessibility`
+- **Symptom:** Clicking Barwise's menu bar icon took several seconds to respond, with periodic multi-second UI freezes and unfreezes inside the macOS 27 VM.
+- **Root Cause:** `visibility.onStateDidChange` synchronously invoked `allExtraMenuBarItems()` three times back-to-back on `@MainActor` (`SecondaryBarCoordinator`, `HoverClickController`, `DragDropCoordinator`), iterating all ~100+ `NSWorkspace.shared.runningApplications` (including `.prohibited` background daemons) over Mach IPC with macOS's default 6-second `AXUIElement` timeout. Additionally, clicking the anchor icon in `.barwiseBar` mode unnecessarily ran synchronous `CFPreferencesAppSynchronize` plist I/O, and uncoalesced `AXLayoutChanged` bursts + unconditional `mouseMoved` main-actor tasks compounded main-thread saturation.
+- **Fix:** Moved `AXExtrasMenuBar` / `AXMenuBar` scanning onto a coalesced background `DispatchQueue` with a strict `0.15s` `AXUIElementSetMessagingTimeout`, filtered out non-UI `.prohibited` daemons unless tracked in `trackedApplications` / known system menu bar agents, served `< 0.05ms` lock-protected in-memory snapshots to `@MainActor`, fast-pathed `.barwiseBar` reveal/conceal events in `VisibilityCoordinator` to skip plist I/O, debounced `AXLayoutChanged` reconcile (`250ms`), and gated `CGEventTap` `.mouseMoved` forwarding so it has zero cost when hover/drag is inactive.
+- **Prevention Rule:** Never iterate `NSWorkspace.shared.runningApplications` with `AXUIElementCopyAttributeValue` synchronously on `@MainActor`; always scan off-main with a short explicit `AXUIElementSetMessagingTimeout`, coalesce bursts, and serve cached snapshots to UI coordinators.
+
+### M-018 — Assuming hidden macOS 27 apps drop `AXExtrasMenuBar` size to zero caused false-positive stall warnings
+- **Date:** 2026-12-14
+- **Source:** `[VM Test — macOS 27.2.1 (26B131)]`
+- **Area:** `Accessibility`
+- **Symptom:** After cleanly hiding `FakeItems` or `Stats` (`Patched trackedApplications: changed=1, notFound=0`), the Inspector repeatedly displayed `MenuBarAgent stall detected for: com.barwise.fakeitems, eu.exelban.Stats` and switched the menu bar icon to a warning triangle.
+- **Root Cause:** On macOS 27.2.1 (`26B131`), hidden apps' own `AXExtrasMenuBar` children still report their prior on-screen `(x, y, w×h)` frames even when `MenuBarAgent` stops drawing them (`L-017`). Checking `visibleExtraMenuBarItems()` therefore produced 100% false positives.
+- **Fix:** Disabled automatic AX-frame stall detection by default (`enableAXStallVerification = false`, retaining manual re-sync in Diagnostics) and filtered `isAllowed == false` apps out of `HoverClickController` and `DragDropCoordinator` visible-frame caches.
+- **Prevention Rule:** Never treat an app's `AXExtrasMenuBar` non-zero frame alone as proof that `MenuBarAgent` is currently drawing its icon on macOS 27; always cross-check against `trackedApplications` (`isAllowed`).
+
+### M-019 — Combining `.canJoinAllSpaces` and `.moveToActiveSpace` crashed Quick Search with `NSInvalidArgumentException`
+- **Date:** 2026-12-14
+- **Source:** `[VM Test — macOS 27.2.1 (26B131)]`
+- **Area:** `SecondaryBar`
+- **Symptom:** Pressing `⌃⌥⌘K` to open the Quick Keyboard Search palette immediately crashed Barwise on first creation.
+- **Root Cause:** `SearchPaletteController.ensurePanel()` set `collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .moveToActiveSpace]`, which AppKit forbids as mutually exclusive (`NSInvalidArgumentException`). Separately, `SearchCoordinator` used `Dictionary(uniqueKeysWithValues:)` which can trap if two processes share an `appID` + `itemIndex`.
+- **Fix:** Removed `.moveToActiveSpace` from `collectionBehavior`, switched `BarwiseItemCatalog` item IDs to use unique `offset`, and replaced `Dictionary(uniqueKeysWithValues:)` with `Dictionary(..., uniquingKeysWith:)`.
+- **Prevention Rule:** Never combine `.canJoinAllSpaces` and `.moveToActiveSpace` on any `NSWindow`/`NSPanel`, and never use `Dictionary(uniqueKeysWithValues:)` on runtime-discovered items in production code.
+
+### M-020 — `NSEvent.addLocalMonitorForEvents` never receives `Esc` while a non-activating `NSPanel` is visible
+- **Date:** 2026-12-14
+- **Source:** `[VM Test — macOS 27.2.1 (26B131)]`
+- **Area:** `SecondaryBar`
+- **Symptom:** Clicking outside hid the Barwise Bar, but pressing `Esc` did nothing.
+- **Root Cause:** Because Barwise Bar is a `.nonactivatingPanel` (`canBecomeKey = false`), the user's foreground app retains keyboard focus, so Barwise's local event monitor never receives `Esc`.
+- **Fix:** Dynamically register a temporary Carbon `RegisterEventHotKey(kVK_Escape, 0, ...)` ONLY while Barwise Bar or a drag session is active, and immediately unregister it on conceal.
+- **Prevention Rule:** Non-activating floating panels must use a transient global Carbon `kVK_Escape` hotkey (registered only while visible) rather than a local `NSEvent` monitor to support `Esc` dismissal without stealing focus or requiring Input Monitoring.
+
+### M-021 — Conflicting `.id(index)` inside `ForEach(..., id: \.element.id)` and re-entrant `setFrame` froze Quick Search row rendering
+- **Date:** 2026-12-14
+- **Source:** `[VM Test — macOS 27.2.1 (26B131)]`
+- **Area:** `SecondaryBar`
+- **Symptom:** Typing `"Rec"` in Quick Keyboard Search shrank the palette to 1 row (matching only `Rectangle`), yet displayed the stale previous row 0 (`FakeItems — FakeItems Dynamic Menu`) instead of `Rectangle`.
+- **Root Cause:** `SearchPaletteView` placed `.id(index)` on rows inside `ForEach(..., id: \.element.id)` inside a `LazyVStack`, overriding row identity to `0` so SwiftUI reused the old row 0 cell. Additionally, `TextField`'s binding setter synchronously called `setFrame` and `makeKeyAndOrderFront` mid-render on every keystroke.
+- **Fix:** Removed `.id(index)` (using `.id(match.id)` consistently with a plain `VStack`), switched `TextField` to `$model.query` + `.onChange`, moved panel height resizing to `DispatchQueue.main.async` without re-calling `makeKeyAndOrderFront` on every keystroke, and switched `nucleo-matcher` to `CaseMatching::Ignore`.
+- **Prevention Rule:** Never override `ForEach` identity with `.id(index)`, and never call `NSWindow.setFrame` or `makeKeyAndOrderFront` synchronously inside a SwiftUI `TextField` binding setter.
+
+### M-021 — Clean macOS 27 VM SSH scripts hit `python3` CLT stub, zsh `log` builtin, and transient `ndp` NUD states
+- **Date:** 2026-12-14
+- **Source:** `[VM Test — macOS 27.2.1 (26B131)]`
+- **Area:** `Build/VM`
+- **Symptom:** Early `scripts/vm-verify.sh` runs failed inside the macOS 27 VM with `zsh:log:1: too many arguments`, `xcode-select: note: No developer tools were found` on `python3`, and a mid-run `ndp -an` peer-discovery miss.
+- **Root Cause:** (1) Over SSH login `zsh`, bare `log` invokes zsh's `log` builtin instead of `/usr/bin/log`; (2) the clean macOS 27 VM has no Xcode Command Line Tools installed, so `/usr/bin/python3` is a stub that prompts to install CLT; (3) IPv6 Neighbor Unreachability Detection (NUD) briefly marks active peers `expired` while probing, and re-running `ndp -an` per sub-command dropped the target mid-suite.
+- **Fix:** Always invoke `/usr/bin/log`, parse JSON inside the VM using stock `/usr/bin/plutil -extract <key> raw -o -` (zero CLT needed), match `bridge100` peers by MAC presence (`$2 ~ /:/ && $4 != "permanent"`), and pin `BARWISE_VM_SSH_HOST` once per `vm-verify.sh` run.
+- **Prevention Rule:** VM-side SSH scripts must use only stock macOS binaries (`/usr/bin/log`, `/usr/bin/plutil`, `/usr/libexec/PlistBuddy`, `awk`, `grep`, `ditto`)—never `python3` or bare `log`—and cache the resolved `bridge100` IPv6 peer for the duration of a multi-step test run.

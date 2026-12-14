@@ -27,11 +27,18 @@ public final class VisibilityCoordinator {
     public private(set) var stallDetectedTargets: [String] = []
     public private(set) var lastErrorMessage: String?
     public private(set) var recoveryNotice: String?
+    public private(set) var transientRevealTarget: VisibilityTarget?
     public var activeDisplayID: String = "main"
+    /// Disabled by default on macOS 27.2.1 (`L-017` / `M-018`): hidden apps retain stale on-screen
+    /// `AXExtrasMenuBar` frames even after `MenuBarAgent` hides them visually.
+    public var enableAXStallVerification: Bool = false
 
     public var onStateDidChange: (() -> Void)?
+    public var onExternalLayoutChanged: (() -> Void)?
+    public var onVisibilityMutated: (() -> Void)?
 
     private var stallVerificationTask: Task<Void, Never>?
+    private var layoutDebounceTask: Task<Void, Never>?
     private var isStarted = false
 
     public init(
@@ -84,15 +91,16 @@ public final class VisibilityCoordinator {
         performLaunchCrashRecoveryIfNeeded()
 
         // 3. Observe MenuBarAgent AXLayoutChanged & PID restart (L-004)
+        // Coalesce rapid MenuBarAgent AXLayoutChanged bursts (M-017) so main thread never freezes.
         accessibility.startObservingMenuBarLayout(
             onLayoutChanged: { [weak self] in
                 Task { @MainActor [weak self] in
-                    self?.refreshAndReconcile()
+                    self?.scheduleCoalescedLayoutRefresh()
                 }
             },
             onMenuBarAgentRestarted: { [weak self] in
                 Task { @MainActor [weak self] in
-                    self?.refreshAndReconcile()
+                    self?.scheduleCoalescedLayoutRefresh()
                 }
             }
         )
@@ -104,8 +112,25 @@ public final class VisibilityCoordinator {
     public func handleCleanQuit() {
         stallVerificationTask?.cancel()
         stallVerificationTask = nil
+        layoutDebounceTask?.cancel()
+        layoutDebounceTask = nil
         accessibility.stopObservingMenuBarLayout()
         _ = restoreAllAndCloseJournal(pauseAfter: false)
+    }
+
+    private func scheduleCoalescedLayoutRefresh() {
+        layoutDebounceTask?.cancel()
+        layoutDebounceTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.clock.sleep(for: .milliseconds(250))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self.onExternalLayoutChanged?()
+            self.refreshAndReconcile()
+        }
     }
 
     private func performLaunchCrashRecoveryIfNeeded() {
@@ -157,6 +182,7 @@ public final class VisibilityCoordinator {
 
     public func dispatch(_ event: EngineEvent) {
         let wasPaused = engineState.isPaused
+        let previousState = engineState
         engineState = core.reduceEngineState(state: engineState, event: event, config: config)
 
         if !wasPaused && engineState.isPaused {
@@ -165,7 +191,26 @@ public final class VisibilityCoordinator {
             return
         }
 
+        // Fast path (M-017): When revealing/concealing the floating Barwise Bar (not Inline Expand),
+        // no macOS menu bar system switch changes — skip synchronous CFPreferences/plist I/O so
+        // clicking the anchor icon opens the floating bar instantaneously (< 5ms).
+        if activeDisplayRevealMode() == .barwiseBar && isRevealOnlyEvent(event) {
+            if engineState != previousState {
+                notifyChanged()
+            }
+            return
+        }
+
         refreshAndReconcile()
+    }
+
+    private func isRevealOnlyEvent(_ event: EngineEvent) -> Bool {
+        switch event {
+        case .clickReveal, .hotkeyReveal, .hoverReveal, .hoverLeave, .conceal:
+            return true
+        default:
+            return false
+        }
     }
 
     public func updateSection(target: VisibilityTarget, section: Section) throws {
@@ -222,6 +267,66 @@ public final class VisibilityCoordinator {
         notifyChanged()
     }
 
+    public func updateBarwiseBarConfig(_ barConfig: BarwiseBarConfig) throws {
+        let updated = try core.updateBarwiseBar(config: config, barwiseBar: barConfig)
+        try persistConfig(updated)
+        notifyChanged()
+    }
+
+    public func updateEmptySpaceTriggers(_ triggers: EmptySpaceTriggerConfig) throws {
+        let updated = try core.updateEmptySpaceTriggers(config: config, triggers: triggers)
+        try persistConfig(updated)
+        notifyChanged()
+    }
+
+    public func updateHotkey(_ binding: HotkeyBinding) throws {
+        let updated = try core.setHotkey(config: config, binding: binding)
+        try persistConfig(updated)
+        notifyChanged()
+    }
+
+    public func resetDefaultHotkeys() throws {
+        var updated = config
+        updated.hotkeys = core.defaultHotkeyBindings()
+        try persistConfig(updated)
+        notifyChanged()
+    }
+
+    public func updateBarwiseBarOrder(_ order: [String]) throws {
+        let updated = try core.setBarwiseBarOrder(config: config, order: order)
+        try persistConfig(updated)
+        notifyChanged()
+    }
+
+    /// Returns the effective section for `target`, honoring protected anchors and `newAppDefault`.
+    public func effectiveSection(for target: VisibilityTarget) -> MenuBarSection {
+        if case .app(let id) = target, core.isProtectedAppID(id) {
+            return .visible
+        }
+        if let rule = config.rules.first(where: { $0.target == target }) {
+            return rule.section
+        }
+        switch target {
+        case .app:
+            return config.newAppDefault == .hidden ? .hidden : .visible
+        case .systemControl:
+            return .visible
+        }
+    }
+
+    /// Temporarily reveals `target` on the top menu bar without changing its saved section rule (`B5`).
+    public func beginTransientReveal(for target: VisibilityTarget) {
+        transientRevealTarget = target
+        refreshAndReconcile()
+    }
+
+    /// Ends an active transient reveal and immediately reconciles visibility back to its saved section.
+    public func endTransientReveal(for target: VisibilityTarget) {
+        guard transientRevealTarget == target else { return }
+        transientRevealTarget = nil
+        refreshAndReconcile()
+    }
+
     public func activeDisplayRevealMode() -> RevealMode {
         config.perDisplayRevealModes
             .first(where: { $0.displayId == activeDisplayID })?.mode
@@ -269,12 +374,25 @@ public final class VisibilityCoordinator {
             targets.append(.systemControl(control: control))
         }
 
-        let decisions = core.computeDesiredVisibility(
+        let rawDecisions = core.computeDesiredVisibility(
             config: config,
             state: engineState,
             targets: targets,
             activeDisplayMode: activeDisplayRevealMode()
         )
+        let decisions = rawDecisions.map { decision -> TargetVisibilityDecision in
+            if let transient = transientRevealTarget,
+               decision.target == transient,
+               !engineState.isPaused
+            {
+                return TargetVisibilityDecision(
+                    target: decision.target,
+                    desiredVisible: true,
+                    reason: .inlineExpand
+                )
+            }
+            return decision
+        }
         lastDecisions = decisions
 
         if engineState.isPaused {
@@ -369,7 +487,11 @@ public final class VisibilityCoordinator {
             return
         }
 
-        if !newlyHiddenAppIDs.isEmpty {
+        if !appPatchesToApply.isEmpty || !systemHideActions.isEmpty || !systemRestoreActions.isEmpty {
+            onVisibilityMutated?()
+        }
+
+        if enableAXStallVerification && !newlyHiddenAppIDs.isEmpty {
             scheduleStallVerification(hiddenAppIDs: newlyHiddenAppIDs)
         } else if !stallDetectedTargets.isEmpty {
             // Re-verify immediately if we revealed items.

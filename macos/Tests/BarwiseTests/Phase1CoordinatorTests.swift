@@ -434,12 +434,12 @@ func frontmostAppDwellDebouncesWithVirtualClockInZeroRealTime() async throws {
     try visibility.updateShowWhileFrontmost(target: .app(id: "com.example.ide"), enabled: true)
     #expect(backend.isAppAllowed("com.example.ide") == false)
 
-    // Focus IDE -> starts 500ms dwell timer (alongside the 1500ms stall-verification waiter)
+    // Focus IDE -> starts 500ms dwell timer
     frontmost.handleFrontmostAppChanged("com.example.ide")
-    for _ in 0..<20 where clock.pendingWaiterCount < 2 {
+    for _ in 0..<20 where clock.pendingWaiterCount < 1 {
         await Task.yield()
     }
-    #expect(clock.pendingWaiterCount >= 2)
+    #expect(clock.pendingWaiterCount >= 1)
     #expect(backend.isAppAllowed("com.example.ide") == false)
 
     // Advance 499ms -> still hidden
@@ -605,6 +605,7 @@ func stallDetectionSurfacesWarningByDefaultAndRateLimitsOptInAutoResync() async 
         configPath: paths.configPath,
         journalPath: paths.journalPath
     )
+    visibility.enableAXStallVerification = true
     visibility.start()
     try visibility.updateSection(target: .app(id: "com.example.stalled"), section: .hidden)
 

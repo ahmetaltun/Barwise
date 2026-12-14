@@ -14,7 +14,10 @@ description: Enforces host safety and UTM macOS 27 VM testing boundaries for Bar
 3. **Host-allowed commands only:**
    - `cargo build`, `cargo test`, `cargo clippy`, `uniffi-bindgen`
    - `swift build`, `swift test` (pure non-UI test targets only)
-   - `scripts/build-rust.sh`, `scripts/bundle-app.sh`, `scripts/deploy-vm.sh` (transfer only)
-4. **Target hygiene:**
+   - `scripts/build-rust.sh`, `scripts/test-all.sh`, `scripts/bundle-app.sh`, `scripts/bundle-fake-items.sh`
+   - `scripts/deploy-vm.sh`, `scripts/vm-run.sh`, `scripts/vm-verify.sh` — these run **only** SSH commands inside the remote macOS 27 UTM VM (using the VM's read-only VirtioFS share `/Volumes/My Shared Files/Barwise` + `bridge100` IPv6 link-local SSH); they NEVER execute `Barwise.app` or touch menu bar state on the host.
+4. **Target hygiene & VM testing discipline:**
    - Build exclusively for Apple Silicon (`aarch64-apple-darwin` / `arm64`) targeting macOS 27 (`LSMinimumSystemVersion = 27.0`).
-   - Always bundle with a stable code-signing designated requirement (`identifier "com.barwise.app"` or configured Apple Development identity). Note: the user keeps and runs VM test bundles on `~/Desktop` (`~/Desktop/Barwise.app`, `~/Desktop/FakeItems.app`), NOT in `/Applications` — tailor all VM commands accordingly.
+   - Always bundle with a stable code-signing designated requirement (`identifier "com.barwise.app"` or configured Apple Development identity).
+   - Keep and run VM test bundles on `~/Desktop` (`~/Desktop/Barwise.app`, `~/Desktop/FakeItems.app`), NOT in `/Applications`.
+   - Run automated non-visual VM checks yourself via `./scripts/vm-verify.sh` and `./scripts/vm-run.sh`, and only ask the user for concise step-by-step checks when visual inspection or interactive GUI input (mouse/keyboard/TCC prompts) in the UTM window is required.

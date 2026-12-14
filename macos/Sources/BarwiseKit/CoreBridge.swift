@@ -3,6 +3,10 @@ import Foundation
 
 /// Disambiguated alias for Rust `Section` when importing `SwiftUI` (which also defines `Section`).
 public typealias MenuBarSection = BarwiseCoreBindings.Section
+/// Disambiguated aliases for Rust geometry primitives when importing `AppKit`/`CoreGraphics`.
+public typealias BarwisePoint = BarwiseCoreBindings.Point
+public typealias BarwiseSize = BarwiseCoreBindings.Size
+public typealias BarwiseRect = BarwiseCoreBindings.Rect
 
 /// Swift-side snapshot of the Rust core health report.
 public struct CoreHealthSnapshot: Equatable, Hashable, Sendable {
@@ -211,6 +215,140 @@ public struct CoreBridge: Sendable {
                 mode: mode
             )
         }
+    }
+
+    public func defaultBarwiseBarConfig() -> BarwiseBarConfig {
+        BarwiseCoreBindings.defaultBarwiseBarConfig()
+    }
+
+    public func defaultEmptySpaceTriggerConfig() -> EmptySpaceTriggerConfig {
+        BarwiseCoreBindings.defaultEmptySpaceTriggerConfig()
+    }
+
+    public func defaultHotkeyBindings() -> [HotkeyBinding] {
+        BarwiseCoreBindings.defaultHotkeyBindings()
+    }
+
+    public func updateBarwiseBar(
+        config: LayoutConfig,
+        barwiseBar: BarwiseBarConfig
+    ) throws -> LayoutConfig {
+        try mapError {
+            try BarwiseCoreBindings.layoutUpdateBarwiseBar(
+                config: config,
+                barwiseBar: barwiseBar
+            )
+        }
+    }
+
+    public func updateEmptySpaceTriggers(
+        config: LayoutConfig,
+        triggers: EmptySpaceTriggerConfig
+    ) throws -> LayoutConfig {
+        try mapError {
+            try BarwiseCoreBindings.layoutUpdateEmptySpaceTriggers(
+                config: config,
+                triggers: triggers
+            )
+        }
+    }
+
+    public func setHotkey(
+        config: LayoutConfig,
+        binding: HotkeyBinding
+    ) throws -> LayoutConfig {
+        try mapError {
+            try BarwiseCoreBindings.layoutSetHotkey(
+                config: config,
+                binding: binding
+            )
+        }
+    }
+
+    public func setBarwiseBarOrder(
+        config: LayoutConfig,
+        order: [String]
+    ) throws -> LayoutConfig {
+        try mapError {
+            try BarwiseCoreBindings.layoutSetBarwiseBarOrder(
+                config: config,
+                order: order
+            )
+        }
+    }
+
+    // MARK: - Geometry & Window Classification (2.1, 2.2, 2.3, 2.4)
+
+    public func isUtilityOverlayWindow(_ window: WindowSnapshot) -> Bool {
+        BarwiseCoreBindings.isUtilityOverlayWindow(window: window)
+    }
+
+    public func detectOpenPopoverWindows(
+        ownerPID: Int32,
+        windows: [WindowSnapshot],
+        menuBarBottomY: Double,
+        screenBounds: BarwiseRect
+    ) -> [ClassifiedPopoverWindow] {
+        BarwiseCoreBindings.detectOpenPopoverWindows(
+            ownerPid: ownerPID,
+            windows: windows,
+            menuBarBottomY: menuBarBottomY,
+            screenBounds: screenBounds
+        )
+    }
+
+    public func classifyMenuBarPoint(
+        point: BarwisePoint,
+        display: DisplayMenuBarGeometry,
+        appMenuFrames: [BarwiseRect],
+        statusItemFrames: [BarwiseRect]
+    ) -> EmptySpaceHitResult {
+        BarwiseCoreBindings.classifyMenuBarPoint(
+            point: point,
+            display: display,
+            appMenuFrames: appMenuFrames,
+            statusItemFrames: statusItemFrames
+        )
+    }
+
+    public func computeBarwiseBarFrame(
+        position: BarwiseBarPosition,
+        panelSize: BarwiseSize,
+        anchorFrame: BarwiseRect?,
+        cursorPoint: BarwisePoint?,
+        display: DisplayMenuBarGeometry,
+        topGap: Double = 6.0,
+        horizontalMargin: Double = 8.0
+    ) -> BarwiseRect {
+        BarwiseCoreBindings.computeBarwiseBarFrame(
+            position: position,
+            panelSize: panelSize,
+            anchorFrame: anchorFrame,
+            cursorPoint: cursorPoint,
+            display: display,
+            topGap: topGap,
+            horizontalMargin: horizontalMargin
+        )
+    }
+
+    public func computeDragInsertionSlot(
+        cursorX: Double,
+        visibleSlots: [MenuBarSlotFrame]
+    ) -> DragInsertionSlot? {
+        BarwiseCoreBindings.computeDragInsertionSlot(
+            cursorX: cursorX,
+            visibleSlots: visibleSlots
+        )
+    }
+
+    // MARK: - Quick Keyboard Search (2.5)
+
+    public func fuzzySearchItems(
+        query: String,
+        items: [SearchableItem],
+        limit: UInt32 = 25
+    ) -> [SearchMatch] {
+        BarwiseCoreBindings.fuzzySearchItems(query: query, items: items, limit: limit)
     }
 
     public func loadLayoutConfig(path: String) throws -> LayoutConfig {

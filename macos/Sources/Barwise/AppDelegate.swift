@@ -11,23 +11,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let accessibilityBridge = AccessibilityBridge()
     private let workspaceObserver = SystemWorkspaceObserver()
     private let presentationSignalProvider = SystemPresentationSignalProvider()
+    private let globalEventMonitor = GlobalEventTapMonitor()
+    private let hotkeyManager = CarbonHotkeyManager()
     private let signalHandler = TerminationSignalHandler()
 
     private let plistProbeController = PlistProbeController()
     private let overlayProbeController = OverlayProbeController()
 
+    private var screenProvider: ScreenGeometryProvider?
     private var visibilityCoordinator: VisibilityCoordinator?
     private var frontmostCoordinator: FrontmostAppCoordinator?
     private var presentationCoordinator: PresentationCoordinator?
+
+    private var secondaryBarCoordinator: SecondaryBarCoordinator?
+    private var itemInvocationCoordinator: ItemInvocationCoordinator?
+    private var hoverClickController: HoverClickController?
+    private var dragDropCoordinator: DragDropCoordinator?
+    private var searchCoordinator: SearchCoordinator?
+
+    private var secondaryBarPanelController: SecondaryBarPanelController?
+    private var dragDropOverlayController: DragDropOverlayController?
+    private var searchPaletteController: SearchPaletteController?
     private var controlWindowController: Phase1ControlWindowController?
+
     private var statusItem: NSStatusItem?
+    private var wasHoveringAnchorIcon = false
+    private var wasSearchPaletteVisible = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logger.info("Barwise launched (Phase 1 engine + diagnostics)")
+        logger.info("Barwise launched (Phase 2: Barwise Bar, AX Mirroring, ⌘-Drag & Quick Search)")
 
         let supportDir = Self.applicationSupportDirectory()
         let configPath = supportDir.appendingPathComponent("layout-state.json").path
         let journalPath = supportDir.appendingPathComponent("recovery-journal.json").path
+
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem = item
+        if let button = item.button {
+            button.action = #selector(statusItemClicked(_:))
+            button.target = self
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+
+        let screens = ScreenGeometryProvider(anchorFrameProvider: { [weak self] in
+            if Thread.isMainThread {
+                return MainActor.assumeIsolated { self?.currentAnchorFrameTopLeft() }
+            }
+            return DispatchQueue.main.sync {
+                MainActor.assumeIsolated { self?.currentAnchorFrameTopLeft() }
+            }
+        })
+        screenProvider = screens
 
         let backend = SystemSwitchVisibilityBackend(
             core: coreBridge,
@@ -50,6 +84,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             signalProvider: presentationSignalProvider,
             visibility: visibility
         )
+
+        let nameResolver: (String) -> String = { appID in
+            AppMetadataResolver.displayName(forAppID: appID)
+        }
+        let secondaryBar = SecondaryBarCoordinator(
+            visibility: visibility,
+            accessibility: accessibilityBridge,
+            screens: screens,
+            clock: SystemClock(),
+            appDisplayNameProvider: nameResolver
+        )
+        let invocation = ItemInvocationCoordinator(
+            visibility: visibility,
+            accessibility: accessibilityBridge,
+            windowList: screens,
+            screens: screens,
+            clock: SystemClock()
+        )
+        let hoverClick = HoverClickController(
+            visibility: visibility,
+            accessibility: accessibilityBridge,
+            screens: screens,
+            clock: SystemClock()
+        )
+        let dragDrop = DragDropCoordinator(
+            visibility: visibility,
+            accessibility: accessibilityBridge,
+            windowList: screens,
+            screens: screens,
+            clock: SystemClock(),
+            appDisplayNameProvider: nameResolver
+        )
+        let search = SearchCoordinator(
+            visibility: visibility,
+            accessibility: accessibilityBridge,
+            invocation: invocation,
+            appDisplayNameProvider: nameResolver
+        )
+
+        let barPanel = SecondaryBarPanelController(
+            coordinator: secondaryBar,
+            invocation: invocation,
+            visibility: visibility,
+            dragDrop: dragDrop
+        )
+        let dragOverlay = DragDropOverlayController(
+            coordinator: dragDrop,
+            screens: screens
+        )
+        let searchPalette = SearchPaletteController(
+            coordinator: search,
+            screens: screens
+        )
         let inspector = Phase1ControlWindowController(
             visibility: visibility,
             presentation: presentation,
@@ -60,24 +147,107 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         visibilityCoordinator = visibility
         frontmostCoordinator = frontmost
         presentationCoordinator = presentation
+        secondaryBarCoordinator = secondaryBar
+        itemInvocationCoordinator = invocation
+        hoverClickController = hoverClick
+        dragDropCoordinator = dragDrop
+        searchCoordinator = search
+        secondaryBarPanelController = barPanel
+        dragDropOverlayController = dragOverlay
+        searchPaletteController = searchPalette
         controlWindowController = inspector
 
+        // Wire reactive bridges cleanly
+        secondaryBar.onPresentationChanged = { [weak self] in
+            self?.secondaryBarPanelController?.syncPanel()
+            self?.syncEscapeDismissHotkey()
+        }
+        invocation.onPresentMirroredMenu = { [weak barPanel] barItem, entries, anchorPoint in
+            barPanel?.presentMirroredMenu(for: barItem, entries: entries, at: anchorPoint)
+        }
+        barPanel.onOpenManagementMenu = { [weak self] sourceView in
+            self?.presentManagementMenu(from: sourceView)
+        }
+        hoverClick.isPointerOverBarwiseBar = { [weak barPanel, weak screens] in
+            guard let barPanel, let screens else { return false }
+            return barPanel.containsTopLeftPoint(screens.currentMouseLocation())
+        }
+        dragDrop.barwiseBarFrameProvider = { [weak barPanel] in
+            barPanel?.currentTopLeftFrame
+        }
+        dragDrop.barwiseBarItemsProvider = { [weak secondaryBar] in
+            secondaryBar?.items ?? []
+        }
+        dragDrop.onDragStateChanged = { [weak self] in
+            self?.dragDropOverlayController?.syncOverlays()
+            self?.secondaryBarPanelController?.syncDragFeedback()
+            self?.updateMouseMovedTracking()
+            self?.syncEscapeDismissHotkey()
+        }
+        search.onStateChanged = { [weak self] in
+            guard let self else { return }
+            self.searchPaletteController?.syncPalette()
+            let nowVisible = self.searchCoordinator?.isVisible ?? false
+            if nowVisible && !self.wasSearchPaletteVisible {
+                self.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+            }
+            self.wasSearchPaletteVisible = nowVisible
+        }
+        inspector.model.onOpenQuickSearch = { [weak search] in
+            search?.open()
+        }
+        inspector.model.onRebuildBoundsCache = { [weak self] in
+            self?.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+        }
+        inspector.model.onHotkeysChanged = { [weak self] in
+            self?.registerConfiguredHotkeys()
+        }
+
+        // Background AX snapshot updates refresh UI & cached bounds instantaneously on @MainActor (M-017).
+        accessibilityBridge.setOnSnapshotUpdated { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.hoverClickController?.rebuildBoundsCache()
+                self.dragDropCoordinator?.rebuildVisibleItemCache()
+                if self.secondaryBarCoordinator?.isPanelVisible == true {
+                    self.secondaryBarCoordinator?.syncFromVisibility()
+                }
+                if self.searchCoordinator?.isVisible == true {
+                    self.searchCoordinator?.rebuildIndexAndSearch()
+                }
+            }
+        }
+
+        visibility.onExternalLayoutChanged = { [weak self] in
+            self?.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+        }
+
+        visibility.onVisibilityMutated = { [weak self] in
+            // Refresh background AX snapshot ~350ms after patching switches so the 1.5s stall check
+            // inspects fresh post-hide coordinates rather than stale pre-hide cache.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+            }
+        }
+
         visibility.onStateDidChange = { [weak self] in
-            self?.refreshStatusIcon()
-            self?.controlWindowController?.model.syncFromCoordinators()
+            guard let self else { return }
+            self.refreshStatusIcon()
+            self.syncPriorityBundleIDs()
+            self.secondaryBarCoordinator?.syncFromVisibility()
+            self.updateMouseMovedTracking()
+            if self.controlWindowController?.isVisible == true {
+                self.controlWindowController?.model.syncFromCoordinators()
+            }
+            if self.visibilityCoordinator?.transientRevealTarget != nil {
+                // During transient reveal, refresh background AX snapshot so the newly revealed frame is found fast.
+                self.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+            }
         }
 
         // Install SIGTERM/SIGINT clean-restore handlers before starting mutations (P1-12)
         signalHandler.install { [weak self] in
             self?.performCleanShutdown()
-        }
-
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem = item
-        if let button = item.button {
-            button.action = #selector(statusItemClicked(_:))
-            button.target = self
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
         overlayProbeController.onProbeActiveChange = { [weak self] _ in
@@ -87,6 +257,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         visibility.start()
         frontmost.start()
         presentation.start()
+        syncPriorityBundleIDs()
+        accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+        registerConfiguredHotkeys()
+        startGlobalPointerMonitoring()
+        updateMouseMovedTracking()
         refreshStatusIcon()
     }
 
@@ -96,11 +271,139 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func performCleanShutdown() {
+        hotkeyManager.unregisterAllHotkeys()
+        globalEventMonitor.stopMonitoring()
+        itemInvocationCoordinator?.cancelActiveTransientReveal()
+        secondaryBarCoordinator?.stop()
+        hoverClickController?.stop()
+        dragDropCoordinator?.cancelAllDrags()
+        secondaryBarPanelController?.closePanel()
+        dragDropOverlayController?.closeAll()
+        searchPaletteController?.closePalette()
         overlayProbeController.closeAllOverlays()
         presentationCoordinator?.stop()
         frontmostCoordinator?.stop()
         visibilityCoordinator?.handleCleanQuit()
     }
+
+    // MARK: - Global Hotkeys & Passive Pointer Monitoring
+
+    private func registerConfiguredHotkeys() {
+        guard let visibility = visibilityCoordinator else { return }
+        hotkeyManager.registerHotkeys(visibility.config.hotkeys) { [weak self] action in
+            Task { @MainActor [weak self] in
+                self?.handleHotkeyAction(action)
+            }
+        }
+    }
+
+    private func handleHotkeyAction(_ action: HotkeyAction) {
+        switch action {
+        case .toggleReveal:
+            visibilityCoordinator?.dispatch(.hotkeyReveal(includeAlwaysHidden: false))
+        case .toggleRevealAlwaysHidden:
+            visibilityCoordinator?.dispatch(.hotkeyReveal(includeAlwaysHidden: true))
+        case .quickSearch:
+            searchCoordinator?.toggle()
+        case .togglePresentationMode:
+            presentationCoordinator?.toggleManualPresentation()
+        }
+    }
+
+    private func startGlobalPointerMonitoring() {
+        globalEventMonitor.startMonitoring { [weak self] event in
+            Task { @MainActor [weak self] in
+                self?.handleGlobalPointerEvent(event)
+            }
+        }
+    }
+
+    private func syncPriorityBundleIDs() {
+        guard let visibility = visibilityCoordinator else { return }
+        var ids = Set<String>()
+        for entry in visibility.discoveredApps {
+            if let canonical = entry.key.canonicalID {
+                ids.insert(canonical)
+            }
+            for loc in entry.menuItemLocations {
+                if let helper = loc.canonicalID {
+                    ids.insert(helper)
+                }
+            }
+        }
+        accessibilityBridge.updatePriorityBundleIDs(ids)
+    }
+
+    private func updateMouseMovedTracking() {
+        let hoverEmpty = visibilityCoordinator?.config.emptySpaceTriggers.hoverEnabled ?? false
+        let hoverAnchor = visibilityCoordinator?.config.barwiseBar.hoverAnchorToReveal ?? false
+        let dragActive = (dragDropCoordinator?.dragInSession != nil)
+            || (dragDropCoordinator?.dragOutSession != nil)
+        globalEventMonitor.setTrackMouseMoved(hoverEmpty || hoverAnchor || dragActive)
+    }
+
+    private func syncEscapeDismissHotkey() {
+        let barOpen = secondaryBarCoordinator?.isPanelVisible ?? false
+        let dragActive = (dragDropCoordinator?.dragInSession != nil)
+            || (dragDropCoordinator?.dragOutSession != nil)
+        let shouldCaptureEscape = barOpen || dragActive
+
+        hotkeyManager.setEscapeDismissEnabled(shouldCaptureEscape) { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.dragDropCoordinator?.cancelAllDrags()
+                self?.secondaryBarCoordinator?.handleEscape()
+            }
+        }
+    }
+
+    private func handleGlobalPointerEvent(_ event: GlobalPointerEvent) {
+        hoverClickController?.handlePointerEvent(event)
+        dragDropCoordinator?.handleGlobalEvent(event)
+
+        switch event.kind {
+        case .mouseMoved:
+            if visibilityCoordinator?.config.barwiseBar.hoverAnchorToReveal == true,
+               let anchor = currentAnchorFrameTopLeft()
+            {
+                let insideAnchor = event.location.x >= anchor.x
+                    && event.location.x <= anchor.x + anchor.width
+                    && event.location.y >= anchor.y
+                    && event.location.y <= anchor.y + anchor.height
+                if insideAnchor != wasHoveringAnchorIcon {
+                    wasHoveringAnchorIcon = insideAnchor
+                    secondaryBarCoordinator?.handleAnchorHoverChanged(isHovering: insideAnchor)
+                }
+            }
+
+        case .leftMouseDown:
+            if let barPanel = secondaryBarPanelController, barPanel.isPanelVisible {
+                let overBar = barPanel.containsTopLeftPoint(event.location)
+                let overAnchor = currentAnchorFrameTopLeft().map { rect in
+                    event.location.x >= rect.x
+                        && event.location.x <= rect.x + rect.width
+                        && event.location.y >= rect.y
+                        && event.location.y <= rect.y + rect.height
+                } ?? false
+                if !overBar && !overAnchor {
+                    secondaryBarCoordinator?.handleOutsideClick()
+                }
+            }
+
+        case .escapePressed:
+            secondaryBarCoordinator?.handleEscape()
+            searchCoordinator?.dismiss()
+
+        case .leftMouseDragged, .leftMouseUp:
+            break
+        }
+    }
+
+    private func currentAnchorFrameTopLeft() -> BarwiseRect? {
+        guard let window = statusItem?.button?.window else { return nil }
+        return ScreenGeometryProvider.cocoaToTopLeft(window.frame)
+    }
+
+    // MARK: - Anchor Icon & Management Menu (Decision 1, M-007 Safe)
 
     private func refreshStatusIcon() {
         let isPresentation = presentationCoordinator?.isPresentationActive ?? false
@@ -126,17 +429,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        let currentEvent = NSApp.currentEvent
         let modifiers = NSEvent.modifierFlags
-        // Option-click when in Inline Expand mode toggles revealing Hidden + Always Hidden directly
-        if modifiers.contains(.option),
-           let visibility = visibilityCoordinator,
-           visibility.activeDisplayRevealMode() == .inlineExpand {
-            visibility.dispatch(.clickReveal(includeAlwaysHidden: true))
+        let isSecondaryClick =
+            currentEvent?.type == .rightMouseUp
+            || currentEvent?.type == .rightMouseDown
+            || modifiers.contains(.control)
+
+        // Decision 1: Right-click or Control-click opens the Barwise management menu.
+        if isSecondaryClick {
+            presentManagementMenu(from: sender)
             return
         }
 
+        // Decision 1: Left-click toggles reveal (Barwise Bar or Inline Expand per active display);
+        // Option+Left-click includes Always Hidden items.
+        let includeAlwaysHidden = modifiers.contains(.option)
+        visibilityCoordinator?.dispatch(.clickReveal(includeAlwaysHidden: includeAlwaysHidden))
+    }
+
+    private func presentManagementMenu(from sourceView: NSView?) {
         let menu = buildMenu()
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 2), in: sender)
+        if let button = statusItem?.button, sourceView == nil || sourceView === button {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 2), in: button)
+        } else {
+            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        }
     }
 
     private func buildMenu() -> NSMenu {
@@ -156,26 +474,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(header)
         menu.addItem(.separator())
 
+        let quickSearch = NSMenuItem(
+            title: "Quick Keyboard Search...",
+            action: #selector(openQuickSearch(_:)),
+            keyEquivalent: ""
+        )
+        quickSearch.target = self
+        menu.addItem(quickSearch)
+
         let openInspector = NSMenuItem(
-            title: "Open Phase 1 Engine Inspector...",
-            action: #selector(openPhase1Inspector(_:)),
+            title: "Open Barwise Inspector & Triggers...",
+            action: #selector(openInspectorWindow(_:)),
             keyEquivalent: ","
         )
         openInspector.target = self
         menu.addItem(openInspector)
 
         let isRevealed = visibilityCoordinator?.engineState.isRevealed ?? false
-        let toggleInline = NSMenuItem(
-            title: isRevealed ? "Conceal Revealed Items" : "Inline Expand Hidden Items",
-            action: #selector(toggleInlineExpand(_:)),
+        let revealModeLabel = (visibilityCoordinator?.activeDisplayRevealMode() == .inlineExpand)
+            ? "Inline Expand"
+            : "Barwise Bar"
+        let toggleReveal = NSMenuItem(
+            title: isRevealed ? "Conceal Revealed Items" : "Show \(revealModeLabel)",
+            action: #selector(toggleRevealAction(_:)),
             keyEquivalent: ""
         )
-        toggleInline.target = self
-        menu.addItem(toggleInline)
+        toggleReveal.target = self
+        menu.addItem(toggleReveal)
 
         let revealAlways = NSMenuItem(
-            title: "Inline Expand + Always Hidden (⌥)",
-            action: #selector(toggleInlineExpandAlwaysHidden(_:)),
+            title: "Reveal + Always Hidden (⌥)",
+            action: #selector(toggleRevealAlwaysHiddenAction(_:)),
             keyEquivalent: ""
         )
         revealAlways.target = self
@@ -223,7 +552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        // Diagnostics submenu preserving Phase 0 tools cleanly
+        // Diagnostics submenu preserving Phase 0/1 tools cleanly
         let diagItem = NSMenuItem(title: "Diagnostics", action: nil, keyEquivalent: "")
         let diagMenu = NSMenu(title: "Diagnostics")
 
@@ -299,15 +628,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - Actions
 
-    @objc private func openPhase1Inspector(_ sender: Any?) {
+    @objc private func openQuickSearch(_ sender: Any?) {
+        searchCoordinator?.open()
+    }
+
+    @objc private func openInspectorWindow(_ sender: Any?) {
         controlWindowController?.showOrFocus()
     }
 
-    @objc private func toggleInlineExpand(_ sender: Any?) {
+    @objc private func toggleRevealAction(_ sender: Any?) {
         visibilityCoordinator?.dispatch(.clickReveal(includeAlwaysHidden: false))
     }
 
-    @objc private func toggleInlineExpandAlwaysHidden(_ sender: Any?) {
+    @objc private func toggleRevealAlwaysHiddenAction(_ sender: Any?) {
         visibilityCoordinator?.dispatch(.clickReveal(includeAlwaysHidden: true))
     }
 
@@ -335,10 +668,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func requestAccessibility(_ sender: Any?) {
         let trusted = accessibilityBridge.isTrusted(prompt: true)
+        if trusted {
+            globalEventMonitor.refreshMonitorMode()
+            hoverClickController?.rebuildBoundsCache()
+            dragDropCoordinator?.rebuildVisibleItemCache()
+        }
         showAlert(
             title: "Accessibility Permission",
             message: trusted
-                ? "Accessibility is granted. Barwise can observe MenuBarAgent layout changes."
+                ? "Accessibility is granted. Barwise can observe MenuBarAgent, mirror hidden menus, and track empty-space / ⌘-drag interactions."
                 : "Accessibility is not granted yet. Enable Barwise in System Settings -> Privacy & Security -> Accessibility."
         )
     }

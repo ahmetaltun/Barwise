@@ -1,0 +1,863 @@
+import BarwiseKit
+import Foundation
+import Testing
+
+// MARK: - Phase 2 Host-Safe Mocks
+
+private final class P2MockVisibilityBackend: VisibilityBackend, @unchecked Sendable {
+    private let lock = NSLock()
+    private var trackedApps: [TrackedAppEntry]
+    private var positions: [PositionEntry]
+    private var systemControls: [SystemControlId: SystemControlBaseline]
+
+    init(
+        trackedApps: [TrackedAppEntry] = [],
+        positions: [PositionEntry] = [],
+        systemControls: [SystemControlId: SystemControlBaseline] = [:]
+    ) {
+        self.trackedApps = trackedApps
+        self.positions = positions
+        self.systemControls = systemControls
+    }
+
+    func isAppAllowed(_ id: String) -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return trackedApps.first(where: { $0.key.canonicalID == id })?.isAllowed
+    }
+
+    func position(for key: String) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        return positions.first(where: { $0.key == key })?.position
+    }
+
+    func readTrackedApplications() throws -> [TrackedAppEntry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return trackedApps
+    }
+
+    func applyTrackedAppPatches(_ patches: [TrackedAppPatch]) throws -> TrackedPatchResult {
+        lock.lock()
+        defer { lock.unlock() }
+        var changed: [String] = []
+        var unchanged: [String] = []
+        var notFound: [String] = []
+        for patch in patches {
+            if let idx = trackedApps.firstIndex(where: { $0.key.canonicalID == patch.targetId }) {
+                if trackedApps[idx].isAllowed != patch.isAllowed {
+                    trackedApps[idx].isAllowed = patch.isAllowed
+                    changed.append(patch.targetId)
+                } else {
+                    unchanged.append(patch.targetId)
+                }
+            } else {
+                notFound.append(patch.targetId)
+            }
+        }
+        return TrackedPatchResult(
+            patchedBytes: Data(),
+            changedKeys: changed,
+            unchangedKeys: unchanged,
+            notFoundTargets: notFound
+        )
+    }
+
+    func readPreferredPositions() throws -> [PositionEntry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return positions
+    }
+
+    func applyPreferredPositionPatches(_ patches: [PositionEntry]) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        for patch in patches {
+            if let idx = positions.firstIndex(where: { $0.key == patch.key }) {
+                positions[idx].position = patch.position
+            } else {
+                positions.append(patch)
+            }
+        }
+    }
+
+    func readSystemControlBaseline(_ control: SystemControlId) throws -> SystemControlBaseline {
+        lock.lock()
+        defer { lock.unlock() }
+        return systemControls[control] ?? .controlCenterInt(value: 18)
+    }
+
+    func setSystemControl(_ control: SystemControlId, visible: Bool) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        systemControls[control] = .controlCenterInt(value: visible ? 18 : 8)
+    }
+
+    func restoreSystemControl(_ action: SystemControlRestoreAction) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        systemControls[action.control] = action.baseline
+    }
+
+    func resyncMenuBarAgent() throws {}
+}
+
+private final class P2MockAccessibilityClient: AccessibilityClient, @unchecked Sendable {
+    private let lock = NSLock()
+    var visibleItems: [AXMenuBarItemInfo] = []
+    var allItems: [AXMenuBarItemInfo] = []
+    var directHitItem: AXMenuBarItemInfo?
+    var appMenuFrames: [BarwiseRect] = []
+    var mirroredMenus: [String: [MirroredMenuEntry]] = [:]
+    private(set) var pressedMenuPaths: [(String, Int, [Int])] = []
+    private(set) var sentHIDClicks: [BarwisePoint] = []
+
+    func isTrusted(prompt: Bool) -> Bool { true }
+
+    func visibleExtraMenuBarItems() -> [AXMenuBarItemInfo] {
+        lock.lock()
+        defer { lock.unlock() }
+        return visibleItems
+    }
+
+    func allExtraMenuBarItems() -> [AXMenuBarItemInfo] {
+        lock.lock()
+        defer { lock.unlock() }
+        return allItems
+    }
+
+    func extraMenuBarItem(at point: BarwisePoint) -> AXMenuBarItemInfo? {
+        lock.lock()
+        defer { lock.unlock() }
+        return directHitItem
+    }
+
+    func frontmostAppMenuFrames() -> [BarwiseRect] {
+        lock.lock()
+        defer { lock.unlock() }
+        return appMenuFrames
+    }
+
+    func readMirroredMenu(bundleID: String, pid: Int32, itemIndex: Int) -> [MirroredMenuEntry]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return mirroredMenus["\(bundleID)::\(itemIndex)"]
+    }
+
+    func pressMirroredMenuItem(bundleID: String, pid: Int32, itemIndex: Int, axPath: [Int]) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        pressedMenuPaths.append((bundleID, itemIndex, axPath))
+        return true
+    }
+
+    func sendHIDClick(at point: BarwisePoint) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        sentHIDClicks.append(point)
+        return true
+    }
+
+    func startObservingMenuBarLayout(
+        onLayoutChanged: @escaping @Sendable () -> Void,
+        onMenuBarAgentRestarted: @escaping @Sendable () -> Void
+    ) {}
+
+    func stopObservingMenuBarLayout() {}
+}
+
+private final class P2MockWindowList: WindowListProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var windows: [WindowSnapshot] = []
+
+    func setWindows(_ newWindows: [WindowSnapshot]) {
+        lock.lock()
+        windows = newWindows
+        lock.unlock()
+    }
+
+    func listWindows() -> [WindowSnapshot] {
+        lock.lock()
+        defer { lock.unlock() }
+        return windows
+    }
+}
+
+private final class P2MockScreens: ScreenProviding, @unchecked Sendable {
+    var display = DisplayMenuBarGeometry(
+        displayId: "main",
+        screenBounds: BarwiseRect(x: 0, y: 0, width: 1512, height: 982),
+        menuBarHeight: 30,
+        notchRect: BarwiseRect(x: 656, y: 0, width: 200, height: 30),
+        isFullscreenHidden: false
+    )
+    var anchorFrame: BarwiseRect? = BarwiseRect(x: 1320, y: 0, width: 28, height: 30)
+    var mouseLocation = BarwisePoint(x: 500, y: 15)
+
+    func activeDisplayGeometry() -> DisplayMenuBarGeometry { display }
+    func displayGeometry(containing point: BarwisePoint) -> DisplayMenuBarGeometry { display }
+    func anchorStatusItemFrame() -> BarwiseRect? { anchorFrame }
+    func currentMouseLocation() -> BarwisePoint { mouseLocation }
+}
+
+private func makeTempDir() throws -> URL {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("barwise-p2-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+}
+
+private func trackedEntry(_ bundleID: String, allowed: Bool = true) -> TrackedAppEntry {
+    TrackedAppEntry(
+        key: .bundle(bundleId: bundleID),
+        isAllowed: allowed,
+        location: nil,
+        menuItemLocations: [.bundle(bundleId: bundleID)]
+    )
+}
+
+@MainActor
+private func yieldTasks(_ count: Int = 8) async {
+    for _ in 0..<count {
+        await Task.yield()
+    }
+}
+
+// MARK: - Tests
+
+@Test("SecondaryBar expands multi-item hidden apps, respects Option-click AlwaysHidden, and honors PointerLeave auto-hide")
+@MainActor
+func secondaryBarMultiItemExpansionAndAutoHide() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend(trackedApps: [
+        trackedEntry("com.barwise.fakeitems", allowed: true),
+        trackedEntry("com.example.secret", allowed: true),
+    ])
+    let ax = P2MockAccessibilityClient()
+    ax.allItems = [
+        AXMenuBarItemInfo(bundleID: "com.barwise.fakeitems", pid: 400, title: "Static", itemIndex: 0, autosaveName: "FakeStatic", isVisibleOnBar: false),
+        AXMenuBarItemInfo(bundleID: "com.barwise.fakeitems", pid: 400, title: "Dynamic", itemIndex: 1, autosaveName: "FakeDynamic", isVisibleOnBar: false),
+        AXMenuBarItemInfo(bundleID: "com.barwise.fakeitems", pid: 400, title: "Popover", itemIndex: 2, autosaveName: "FakePopover", isVisibleOnBar: false),
+        AXMenuBarItemInfo(bundleID: "com.barwise.fakeitems", pid: 400, title: "Window", itemIndex: 3, autosaveName: "FakeWindow", isVisibleOnBar: false),
+        AXMenuBarItemInfo(bundleID: "com.example.secret", pid: 401, title: "Secret", itemIndex: 0, isVisibleOnBar: false),
+    ]
+    let screens = P2MockScreens()
+    let clock = MockClock()
+
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+    try visibility.updateSection(target: .app(id: "com.barwise.fakeitems"), section: .hidden)
+    try visibility.updateSection(target: .systemControl(control: .wifi), section: .hidden)
+    try visibility.updateSection(target: .app(id: "com.example.secret"), section: .alwaysHidden)
+
+    var barCfg = visibility.config.barwiseBar
+    barCfg.autoHide = .pointerLeave
+    barCfg.autoHideDelayMs = 400
+    try visibility.updateBarwiseBarConfig(barCfg)
+
+    let bar = SecondaryBarCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        screens: screens,
+        clock: clock
+    )
+
+    // Normal click reveal shows 4 FakeItems tiles + 1 Wi-Fi system tile (5 total), excluding AlwaysHidden.
+    visibility.dispatch(.clickReveal(includeAlwaysHidden: false))
+    bar.syncFromVisibility()
+    #expect(bar.isPanelVisible)
+    #expect(bar.items.count == 5)
+    #expect(bar.items.filter { $0.bundleID == "com.barwise.fakeitems" }.count == 4)
+    #expect(bar.items.first(where: { $0.bundleID == "com.barwise.fakeitems" })?.siblingCount == 4)
+    let hasWifiTile = bar.items.contains { item in
+        item.target == .systemControl(control: .wifi) && item.sfSymbolName == "wifi"
+    }
+    #expect(hasWifiTile)
+    #expect(bar.panelFrame != nil)
+
+    // Option-click reveal includes AlwaysHidden (6 total).
+    visibility.dispatch(.clickReveal(includeAlwaysHidden: true))
+    bar.syncFromVisibility()
+    #expect(bar.items.count == 6)
+    #expect(bar.items.contains(where: { $0.target == .app(id: "com.example.secret") }))
+
+    // Pointer leave auto-hides cleanly after 400ms on MockClock.
+    bar.handlePointerEnteredPanel()
+    bar.handlePointerExitedPanel()
+    await yieldTasks()
+    clock.advance(by: .milliseconds(350))
+    await yieldTasks()
+    #expect(visibility.engineState.isRevealed)
+
+    clock.advance(by: .milliseconds(100))
+    await yieldTasks()
+    #expect(!visibility.engineState.isRevealed)
+}
+
+@Test("ItemInvocationCoordinator mirrors AXMenu first and runs transient-reveal popover lifecycle on fallback")
+@MainActor
+func itemInvocationMirrorsMenuAndRunsTransientRevealFallback() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend(trackedApps: [
+        trackedEntry("com.barwise.fakeitems", allowed: true),
+    ])
+    let ax = P2MockAccessibilityClient()
+    ax.mirroredMenus["com.barwise.fakeitems::0"] = [
+        MirroredMenuEntry(title: "Trigger Static Action", axPath: [0]),
+    ]
+    let windows = P2MockWindowList()
+    let screens = P2MockScreens()
+    let clock = MockClock()
+
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+    try visibility.updateSection(target: .app(id: "com.barwise.fakeitems"), section: .hidden)
+    #expect(backend.isAppAllowed("com.barwise.fakeitems") == false)
+
+    let invocation = ItemInvocationCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        windowList: windows,
+        screens: screens,
+        clock: clock
+    )
+
+    var presentedEntries: [MirroredMenuEntry] = []
+    invocation.onPresentMirroredMenu = { _, entries, _ in
+        presentedEntries = entries
+    }
+
+    // 1. Primary path: AX Menu Mirroring (zero top-bar flicker, isAllowed stays false!)
+    visibility.dispatch(.clickReveal(includeAlwaysHidden: false))
+    let staticItem = BarwiseBarItem(
+        id: "app:com.barwise.fakeitems::0",
+        target: .app(id: "com.barwise.fakeitems"),
+        title: "FakeItems",
+        itemLabel: "Static",
+        subtitle: "com.barwise.fakeitems",
+        section: .hidden,
+        bundleID: "com.barwise.fakeitems",
+        pid: 900,
+        axItemIndex: 0
+    )
+    let res1 = invocation.invoke(item: staticItem, at: BarwisePoint(x: 1200, y: 60))
+    #expect(res1 == .mirroredMenuPresented(entryCount: 1))
+    #expect(presentedEntries.count == 1)
+    #expect(backend.isAppAllowed("com.barwise.fakeitems") == false)
+
+    // Selecting a mirrored entry sends AXPress and auto-conceals Barwise Bar.
+    #expect(invocation.selectMirroredMenuItem(item: staticItem, axPath: [0]))
+    #expect(ax.pressedMenuPaths.count == 1)
+    #expect(!visibility.engineState.isRevealed)
+
+    // 2. Fallback path: FakePopover (no AXMenu) -> transient reveal -> HID click -> popover watch -> re-hide
+    visibility.dispatch(.clickReveal(includeAlwaysHidden: false))
+    let popoverItem = BarwiseBarItem(
+        id: "app:com.barwise.fakeitems::2",
+        target: .app(id: "com.barwise.fakeitems"),
+        title: "FakeItems",
+        itemLabel: "Popover",
+        subtitle: "com.barwise.fakeitems",
+        section: .hidden,
+        bundleID: "com.barwise.fakeitems",
+        pid: 900,
+        axItemIndex: 2
+    )
+    let res2 = invocation.invoke(item: popoverItem, at: BarwisePoint(x: 1240, y: 60))
+    #expect(res2 == .transientRevealStarted(target: .app(id: "com.barwise.fakeitems")))
+    #expect(!visibility.engineState.isRevealed) // auto-concealed before popover opens
+    #expect(backend.isAppAllowed("com.barwise.fakeitems") == true) // transiently revealed!
+
+    // Simulate MenuBarAgent drawing the revealed item frame after 50ms.
+    ax.visibleItems = [
+        AXMenuBarItemInfo(
+            bundleID: "com.barwise.fakeitems",
+            pid: 900,
+            title: "Popover",
+            itemIndex: 2,
+            frame: BarwiseRect(x: 1260, y: 0, width: 24, height: 30),
+            isVisibleOnBar: true
+        )
+    ]
+    await yieldTasks()
+    clock.advance(by: .milliseconds(50))
+    await yieldTasks()
+
+    // HID click dispatched at center (1272, 15).
+    #expect(ax.sentHIDClicks.count == 1)
+    #expect(ax.sentHIDClicks[0] == BarwisePoint(x: 1272, y: 15))
+
+    // Simulate a tiny utility overlay (ignored by Rust geometry) + real popover window opening.
+    windows.setWindows([
+        WindowSnapshot(
+            windowId: 1,
+            ownerPid: 900,
+            layer: 101,
+            alpha: 0.01,
+            bounds: BarwiseRect(x: 10, y: 10, width: 2, height: 2),
+            isOnscreen: true
+        ),
+        WindowSnapshot(
+            windowId: 2,
+            ownerPid: 900,
+            layer: 25,
+            alpha: 1.0,
+            bounds: BarwiseRect(x: 1150, y: 34, width: 240, height: 140),
+            isOnscreen: true
+        ),
+    ])
+    clock.advance(by: .milliseconds(100))
+    await yieldTasks()
+    // Popover is open -> stays transiently visible!
+    #expect(backend.isAppAllowed("com.barwise.fakeitems") == true)
+
+    // Popover closes (only invisible 1x1 utility overlay remains) -> auto re-hides cleanly!
+    windows.setWindows([
+        WindowSnapshot(
+            windowId: 1,
+            ownerPid: 900,
+            layer: 101,
+            alpha: 0.01,
+            bounds: BarwiseRect(x: 10, y: 10, width: 1, height: 1),
+            isOnscreen: true
+        )
+    ])
+    clock.advance(by: .milliseconds(100))
+    await yieldTasks()
+    #expect(backend.isAppAllowed("com.barwise.fakeitems") == false)
+    #expect(invocation.activeTransientTarget == nil)
+}
+
+@Test("HoverClickController stays OFF by default, honors exclusions, and enforces Rust hover/click latch")
+@MainActor
+func hoverClickEmptySpaceTriggersAndLatch() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend()
+    let ax = P2MockAccessibilityClient()
+    ax.appMenuFrames = [BarwiseRect(x: 0, y: 0, width: 400, height: 30)]
+    ax.visibleItems = [
+        AXMenuBarItemInfo(
+            bundleID: "com.example.clock",
+            pid: 100,
+            frame: BarwiseRect(x: 1300, y: 0, width: 212, height: 30)
+        )
+    ]
+    let screens = P2MockScreens()
+    let clock = MockClock()
+
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+
+    let controller = HoverClickController(
+        visibility: visibility,
+        accessibility: ax,
+        screens: screens,
+        clock: clock
+    )
+    controller.rebuildBoundsCache()
+
+    // Default: both toggles OFF -> clicking empty space (500, 15) does nothing.
+    controller.handlePointerEvent(GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 500, y: 15)))
+    #expect(!visibility.engineState.isRevealed)
+
+    // Enable click + hover empty space.
+    try visibility.updateEmptySpaceTriggers(
+        EmptySpaceTriggerConfig(clickEnabled: true, hoverEnabled: true, hoverDelayMs: 200)
+    )
+
+    // Over app menu (200, 15) or notch (750, 15) -> ignored.
+    controller.handlePointerEvent(GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 200, y: 15)))
+    controller.handlePointerEvent(GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 750, y: 15)))
+    #expect(!visibility.engineState.isRevealed)
+
+    // Over empty space (500, 15) -> click reveals & latches hoverAllowed = false.
+    controller.handlePointerEvent(GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 500, y: 15)))
+    #expect(visibility.engineState.isRevealed)
+    #expect(!visibility.engineState.hoverAllowed)
+
+    // Conceal resets hoverAllowed = true; hover over empty space reveals after 200ms.
+    visibility.dispatch(.conceal)
+    #expect(visibility.engineState.hoverAllowed)
+
+    controller.handlePointerEvent(GlobalPointerEvent(kind: .mouseMoved, location: BarwisePoint(x: 500, y: 15)))
+    await yieldTasks()
+    clock.advance(by: .milliseconds(150))
+    await yieldTasks()
+    #expect(!visibility.engineState.isRevealed)
+
+    clock.advance(by: .milliseconds(60))
+    await yieldTasks()
+    #expect(visibility.engineState.isRevealed)
+    #expect(visibility.engineState.revealSource == .hover)
+
+    // Moving cursor out of menu bar band conceals hover reveal cleanly.
+    controller.handlePointerEvent(GlobalPointerEvent(kind: .mouseMoved, location: BarwisePoint(x: 500, y: 120)))
+    #expect(!visibility.engineState.isRevealed)
+}
+
+@Test("DragDropCoordinator supports ⌘-drag-in with 50ms settle and custom drag-out midpoint reorder")
+@MainActor
+func dragDropTwoWayInAndOut() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend(
+        trackedApps: [
+            trackedEntry("com.barwise.fakeitems", allowed: true),
+            trackedEntry("com.example.left", allowed: true),
+        ],
+        positions: [
+            PositionEntry(key: "module:Clock", position: 0.0),
+            PositionEntry(key: "status:com.example.left::Item-0", position: 100.0),
+            PositionEntry(key: "status:com.barwise.fakeitems::FakeStatic", position: 200.0),
+        ]
+    )
+    let ax = P2MockAccessibilityClient()
+    ax.visibleItems = [
+        AXMenuBarItemInfo(
+            bundleID: "com.barwise.fakeitems",
+            pid: 400,
+            title: "Static",
+            itemIndex: 0,
+            autosaveName: "FakeStatic",
+            frame: BarwiseRect(x: 1200, y: 0, width: 24, height: 30)
+        ),
+        AXMenuBarItemInfo(
+            bundleID: "com.barwise.fakeitems",
+            pid: 400,
+            title: "Dynamic",
+            itemIndex: 1,
+            autosaveName: "FakeDynamic",
+            frame: BarwiseRect(x: 1230, y: 0, width: 24, height: 30)
+        ),
+        AXMenuBarItemInfo(
+            bundleID: "com.example.left",
+            pid: 401,
+            itemIndex: 0,
+            autosaveName: "Item-0",
+            frame: BarwiseRect(x: 1320, y: 0, width: 24, height: 30)
+        ),
+    ]
+    let windows = P2MockWindowList()
+    let screens = P2MockScreens()
+    let clock = MockClock()
+
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+
+    let drag = DragDropCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        windowList: windows,
+        screens: screens,
+        clock: clock
+    )
+    drag.rebuildVisibleItemCache()
+    drag.hiddenPillFrame = BarwiseRect(x: 1180, y: 40, width: 120, height: 40)
+    drag.alwaysHiddenPillFrame = BarwiseRect(x: 1310, y: 40, width: 140, height: 40)
+
+    // 1. ⌘-Drag-In onto Always Hidden pill
+    drag.handleGlobalEvent(
+        GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 1210, y: 15), commandPressed: true)
+    )
+    #expect(drag.dragInSession?.badgeText == "Fakeitems · 2 icons")
+
+    drag.handleGlobalEvent(
+        GlobalPointerEvent(kind: .leftMouseDragged, location: BarwisePoint(x: 1350, y: 55), commandPressed: true)
+    )
+    #expect(drag.dragInSession?.hoveredDropSection == .alwaysHidden)
+
+    drag.handleGlobalEvent(
+        GlobalPointerEvent(kind: .leftMouseUp, location: BarwisePoint(x: 1350, y: 55), commandPressed: true)
+    )
+    // Must wait 50ms settle before flipping isAllowed (L-009)!
+    #expect(visibility.effectiveSection(for: .app(id: "com.barwise.fakeitems")) == .visible)
+    await yieldTasks()
+    clock.advance(by: .milliseconds(55))
+    await yieldTasks()
+    #expect(visibility.effectiveSection(for: .app(id: "com.barwise.fakeitems")) == .alwaysHidden)
+    #expect(backend.isAppAllowed("com.barwise.fakeitems") == false)
+
+    // 2. Custom Drag-Out back onto the top menu bar (between com.example.left and module:Clock)
+    ax.visibleItems = [
+        AXMenuBarItemInfo(
+            bundleID: "com.example.left",
+            pid: 401,
+            itemIndex: 0,
+            autosaveName: "Item-0",
+            frame: BarwiseRect(x: 1320, y: 0, width: 24, height: 30)
+        ),
+        AXMenuBarItemInfo(
+            bundleID: "module:Clock",
+            pid: 1,
+            itemIndex: 0,
+            frame: BarwiseRect(x: 1420, y: 0, width: 80, height: 30)
+        ),
+    ]
+    drag.rebuildVisibleItemCache()
+
+    let hiddenTile = BarwiseBarItem(
+        id: "app:com.barwise.fakeitems::0",
+        target: .app(id: "com.barwise.fakeitems"),
+        title: "FakeItems",
+        itemLabel: "Static",
+        subtitle: "com.barwise.fakeitems",
+        section: .alwaysHidden,
+        bundleID: "com.barwise.fakeitems",
+        pid: 400,
+        axItemIndex: 0,
+        siblingCount: 2,
+        positionKey: "status:com.barwise.fakeitems::FakeStatic"
+    )
+    drag.beginDragOut(item: hiddenTile, at: BarwisePoint(x: 1200, y: 70))
+    drag.updateDragOut(to: BarwisePoint(x: 1380, y: 15))
+    #expect(drag.dragOutSession?.insertionSlot != nil)
+
+    let dropped = drag.finishDragOut(at: BarwisePoint(x: 1380, y: 15))
+    #expect(dropped)
+    #expect(visibility.effectiveSection(for: .app(id: "com.barwise.fakeitems")) == .visible)
+    #expect(backend.isAppAllowed("com.barwise.fakeitems") == true)
+}
+
+@Test("SearchCoordinator ranks Hidden first on empty query, fuzzy-matches via nucleo-matcher, and supports ⌘1/⌘2/⌘3 section shortcuts")
+@MainActor
+func searchCoordinatorFuzzyRankingAndShortcuts() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend(trackedApps: [
+        trackedEntry("com.barwise.fakeitems", allowed: true),
+        trackedEntry("com.example.visibleapp", allowed: true),
+    ])
+    let ax = P2MockAccessibilityClient()
+    ax.allItems = [
+        AXMenuBarItemInfo(bundleID: "com.barwise.fakeitems", pid: 400, title: "Static Menu", itemIndex: 0, isVisibleOnBar: false),
+        AXMenuBarItemInfo(bundleID: "com.example.visibleapp", pid: 401, title: "Alpha Visible", itemIndex: 0, isVisibleOnBar: true),
+    ]
+    ax.mirroredMenus["com.barwise.fakeitems::0"] = [
+        MirroredMenuEntry(title: "Ping", axPath: [0]),
+    ]
+    let windows = P2MockWindowList()
+    let screens = P2MockScreens()
+    let clock = MockClock()
+
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+    try visibility.updateSection(target: .app(id: "com.barwise.fakeitems"), section: .hidden)
+
+    let invocation = ItemInvocationCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        windowList: windows,
+        screens: screens,
+        clock: clock
+    )
+    let search = SearchCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        invocation: invocation
+    )
+
+    search.open()
+    #expect(search.isVisible)
+    // Empty query puts Hidden items first!
+    #expect(search.matches.first?.section == .hidden)
+    #expect(search.matches.first?.target == .app(id: "com.barwise.fakeitems"))
+
+    // Fuzzy search for "wireless" finds Wi-Fi system control via keyword.
+    search.updateQuery("wireless")
+    #expect(search.matches.first?.target == .systemControl(control: .wifi))
+
+    // ⌘2 moves selected Wi-Fi to Hidden immediately.
+    #expect(search.moveSelected(to: .hidden))
+    #expect(visibility.effectiveSection(for: .systemControl(control: .wifi)) == .hidden)
+
+    // Fuzzy search for "Static" matches FakeItems and Return invokes + dismisses palette.
+    search.updateQuery("Static")
+    #expect(search.matches.first?.target == .app(id: "com.barwise.fakeitems"))
+    let result = search.invokeSelected(at: BarwisePoint(x: 700, y: 200))
+    #expect(result == .mirroredMenuPresented(entryCount: 1))
+    #expect(!search.isVisible)
+}
+
+@Test("BarwiseItemCatalog derives crisp labels from position keys and keeps Barwise Bar single-row")
+@MainActor
+func barwiseItemCatalogStatsLabelsAndSingleRowSizing() throws {
+    #expect(BarwiseBarItem.labelFromPositionKey("status:eu.exelban.Stats::CPU_mini") == "CPU")
+    #expect(BarwiseBarItem.labelFromPositionKey("status:eu.exelban.Stats::GPU_mini") == "GPU")
+    #expect(BarwiseBarItem.labelFromPositionKey("status:eu.exelban.Stats::RAM_mini") == "RAM")
+    #expect(BarwiseBarItem.labelFromPositionKey("status:eu.exelban.Stats::Disk_mini") == "Disk")
+    #expect(BarwiseBarItem.labelFromPositionKey("status:eu.exelban.Stats::Network_speed") == "Net")
+    #expect(BarwiseBarItem.labelFromPositionKey("status:com.barwise.fakeitems::FakeStatic") == "Static")
+    #expect(BarwiseBarItem.labelFromPositionKey("status:com.example.app::Item-0") == nil)
+
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let backend = P2MockVisibilityBackend()
+    let ax = P2MockAccessibilityClient()
+    let screens = P2MockScreens()
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: MockClock(),
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+    let bar = SecondaryBarCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        screens: screens,
+        clock: MockClock()
+    )
+
+    let sizeFor4 = bar.estimatedPanelSize(itemCount: 4)
+    let sizeFor12 = bar.estimatedPanelSize(itemCount: 12)
+    // Single-row height remains identical regardless of item count, while width grows horizontally.
+    #expect(sizeFor4.height == sizeFor12.height)
+    #expect(sizeFor12.width > sizeFor4.width)
+    #expect(sizeFor12.width <= screens.display.screenBounds.width - 32.0)
+}
+
+@Test("⌘-drag resolves Spotlight and Control Center Wi-Fi while protecting Clock, and in-bar drag reorders Barwise Bar")
+@MainActor
+func dragDropSystemControlsAndInBarReorder() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend(
+        trackedApps: [
+            trackedEntry("com.example.alpha", allowed: true),
+            trackedEntry("com.example.beta", allowed: true),
+        ],
+        systemControls: [
+            .spotlight: .spotlightHidden(value: false),
+            .wifi: .controlCenterInt(value: 18),
+        ]
+    )
+    let ax = P2MockAccessibilityClient()
+    ax.allItems = [
+        AXMenuBarItemInfo(bundleID: "com.example.alpha", pid: 501, title: "Alpha", itemIndex: 0),
+        AXMenuBarItemInfo(bundleID: "com.example.beta", pid: 502, title: "Beta", itemIndex: 0),
+    ]
+    let windows = P2MockWindowList()
+    let screens = P2MockScreens()
+    let clock = MockClock()
+
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+
+    let bar = SecondaryBarCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        screens: screens,
+        clock: clock
+    )
+    let drag = DragDropCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        windowList: windows,
+        screens: screens,
+        clock: clock
+    )
+    drag.hiddenPillFrame = BarwiseRect(x: 1180, y: 40, width: 120, height: 40)
+    drag.barwiseBarFrameProvider = { bar.panelFrame }
+    drag.barwiseBarItemsProvider = { bar.items }
+
+    // 1. ⌘-drag Spotlight via live AX hit-test -> hides .systemControl(.spotlight)
+    ax.directHitItem = AXMenuBarItemInfo(
+        bundleID: "com.apple.Spotlight",
+        pid: 200,
+        title: nil,
+        accessibilityDescription: "Spotlight",
+        frame: BarwiseRect(x: 1360, y: 0, width: 24, height: 30)
+    )
+    drag.handleGlobalEvent(
+        GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 1370, y: 15), commandPressed: true)
+    )
+    #expect(drag.dragInSession?.target == .systemControl(control: .spotlight))
+    #expect(drag.dragInSession?.title == "Spotlight")
+
+    drag.handleGlobalEvent(
+        GlobalPointerEvent(kind: .leftMouseUp, location: BarwisePoint(x: 1220, y: 55), commandPressed: true)
+    )
+    await yieldTasks()
+    clock.advance(by: .milliseconds(55))
+    await yieldTasks()
+    #expect(visibility.effectiveSection(for: .systemControl(control: .spotlight)) == .hidden)
+
+    // 2. ⌘-drag Clock (Control Center protected anchor) -> must NOT open drop session
+    ax.directHitItem = AXMenuBarItemInfo(
+        bundleID: "com.apple.controlcenter",
+        pid: 201,
+        accessibilityDescription: "Clock",
+        frame: BarwiseRect(x: 1440, y: 0, width: 70, height: 30)
+    )
+    drag.handleGlobalEvent(
+        GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 1470, y: 15), commandPressed: true)
+    )
+    #expect(drag.dragInSession == nil)
+
+    // 3. In-bar horizontal drag reorders items inside Barwise Bar and persists custom order
+    try visibility.updateSection(target: .app(id: "com.example.alpha"), section: .hidden)
+    try visibility.updateSection(target: .app(id: "com.example.beta"), section: .hidden)
+    visibility.dispatch(.clickReveal(includeAlwaysHidden: false))
+    bar.syncFromVisibility()
+    #expect(bar.items.count == 3) // Alpha, Beta, Spotlight
+    let firstItem = bar.items[0]
+    let lastItem = bar.items[2]
+    let frame = try #require(bar.panelFrame)
+
+    drag.beginDragOut(item: lastItem, at: BarwisePoint(x: frame.x + frame.width - 80, y: frame.y + 20))
+    drag.updateDragOut(to: BarwisePoint(x: frame.x + 14, y: frame.y + 20))
+    #expect(drag.dragOutSession?.inBarTargetIndex == 0)
+
+    let reordered = drag.finishDragOut(at: BarwisePoint(x: frame.x + 14, y: frame.y + 20))
+    #expect(reordered)
+    bar.syncFromVisibility()
+    #expect(bar.items.first?.id == lastItem.id)
+    #expect(bar.items[1].id == firstItem.id)
+}

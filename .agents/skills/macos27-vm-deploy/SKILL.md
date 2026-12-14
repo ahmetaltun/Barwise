@@ -1,46 +1,60 @@
 ---
 name: macos27-vm-deploy
 description: >-
-  Package and stably sign Barwise.app on the host machine and prepare it for testing
-  inside the macOS 27 UTM Virtual Machine without ever executing the app on the host.
-  Use this skill whenever preparing a build for VM verification or debugging VM signing/TCC issues.
+  Build and stably sign Barwise.app on the host machine, then deploy and run
+  automated runtime verification directly inside the macOS 27 UTM Virtual Machine
+  over SSH + read-only VirtioFS share without ever executing the app on the host.
+  Use this skill whenever preparing a build for VM verification or debugging VM signing/TCC/runtime issues.
 ---
 
-# macOS 27 UTM VM Packaging & Deployment Skill
+# macOS 27 UTM VM Packaging, Direct Deploy & Verification Skill
 
-Use this runbook whenever producing a `Barwise.app` bundle for the user to test in their macOS 27 UTM VM.
+Use this runbook whenever producing a `Barwise.app` bundle and testing it inside the macOS 27 UTM VM.
 
 ## Critical Safety Rule
 
 **NEVER run `open build/Barwise.app` or execute the compiled app binary on the host machine.**
+On the host machine, ONLY run builds, unit tests, and packaging scripts. All runtime actions execute strictly inside the macOS 27 UTM VM via `scripts/vm-run.sh` / `scripts/vm-verify.sh`.
 
 ## Steps
 
-1. **Verify Rust core & Swift host builds are green:**
+1. **Verify Rust core & Swift host builds and unit tests are green (host only):**
    ```bash
-   ./scripts/build-rust.sh
-   cd macos && swift test --arch arm64 && cd ..
+   ./scripts/test-all.sh
    ```
-2. **Assemble and stably sign `build/Barwise.app`:**
+2. **Assemble and stably sign `build/Barwise.app` and `build/FakeItems.app` (host only):**
    ```bash
    ./scripts/bundle-app.sh
+   ./scripts/bundle-fake-items.sh
    ```
    Confirm the bundle contains:
-   - `build/Barwise.app/Contents/MacOS/Barwise` (`arm64` Mach-O binary, verified with `file`)
+   - `build/Barwise.app/Contents/MacOS/Barwise` (`arm64` Mach-O binary)
    - `build/Barwise.app/Contents/Info.plist` (`CFBundleIdentifier = com.barwise.app`, `LSUIElement = true`, `LSMinimumSystemVersion = 27.0`)
-   - Stable designated requirement (`designated => identifier "com.barwise.app"` or configured local signing identity), verified via:
-     ```bash
-     codesign --verify --deep --strict build/Barwise.app
-     codesign -d -r - build/Barwise.app
-     ```
-3. **Transfer to the macOS 27 UTM VM:**
-   - Run `./scripts/deploy-vm.sh` (or manual transfer to `~/Desktop` inside the VM).
-   - **User VM testing workflow preference:** The user keeps and runs test builds directly on `~/Desktop` inside the VM (`~/Desktop/Barwise.app` and `~/Desktop/FakeItems.app`), NOT in `/Applications`. Always tailor all VM commands to `~/Desktop/...` (note `L-013`: running from `~/Desktop` records `adhocBinary` in `menuItemLocations` and `status:Barwise::Item-0` in `TrailingItemPreferredPositions`, which Barwise handles cleanly).
-4. **Provide a concise VM Verification Checklist to the user:**
-   - List exact behaviors to test in the VM (e.g., menu bar anchor icon, `NSOpenPanel` 2-file grant, hiding/revealing, Barwise Bar toggle, overlay layering).
-   - Provide the exact macOS unified log command for diagnostics if anything fails:
-     ```bash
-     log show --last 5m --info --predicate 'subsystem == "com.barwise.app"'
-     ```
+   - Stable designated requirement (`identifier "com.barwise.app"` or configured Apple Development identity)
+3. **Deploy and run the automated VM verification suite (executes strictly inside the macOS 27 VM):**
+   ```bash
+   ./scripts/vm-verify.sh
+   ```
+   This uses `local.env` (`BARWISE_VM_SSH_USER`, `BARWISE_VM_SSH_KEY`, `BARWISE_VM_BRIDGE_IF`, `BARWISE_VM_SHARE_MOUNT`) to:
+   - Auto-discover the VM over `bridge100` IPv6 link-local (`ndp -an`)
+   - Copy `Barwise.app` and `FakeItems.app` from `/Volumes/My Shared Files/Barwise/build/` onto `~/Desktop/` inside the VM (matching user preference `L-014`)
+   - Verify `codesign --verify --deep --strict` and `Info.plist` inside the VM
+   - Launch both apps in the active VM GUI session and assert startup Unified Logs (`AXLayoutChanged`, 4 hotkeys, `CGEventTap`, zero errors)
+   - Verify `layout-state.json` and `recovery-journal.json` integrity
+   - Test live `MenuBarAgent` restart recovery, `SIGTERM` clean-quit restoration, and `SIGKILL` (`kill -9`) WAL crash recovery
+   - Leave both apps cleanly running in the VM for visual inspection
+
+   For targeted follow-up debugging inside the VM:
+   ```bash
+   ./scripts/vm-run.sh deploy       # Fast redeploy + launch + startup logs
+   ./scripts/vm-run.sh logs 2m      # Fetch com.barwise.app Unified Logs (uses /usr/bin/log)
+   ./scripts/vm-run.sh status       # VM OS, PIDs, ~/Desktop bundle info
+   ./scripts/vm-run.sh exec "<cmd>" # Run a diagnostic command inside the VM
+   ```
+   *(Note: Over SSH login `zsh`, bare `log` invokes zsh's builtin — always use `/usr/bin/log`.)*
+
+4. **Provide a concise step-by-step visual/interactive checklist to the user:**
+   - Only ask the user to perform checks that genuinely require eyes, mouse, or keyboard in the UTM window (e.g., Liquid Glass visual appearance, clicking Barwise Bar, AX Menu Mirroring popups, ⌘-dragging items, Quick Keyboard Search `⌃⌥⌘K`, first-time TCC dialogs).
+   - After the user completes interactive checks, inspect fresh VM logs via `./scripts/vm-run.sh logs 2m` directly instead of asking them to copy-paste logs.
 5. **Capture results after VM testing:**
-   - Activate the `continuous-learning` skill to record verified behaviors in `docs/learnings.md` and any bugs in `docs/mistakes.md`.
+   - Activate the `continuous-learning` skill to record verified behaviors in `docs/learnings.md` (`[Verified in VM — macOS 27.2.1 (26B131)]`), any bugs in `docs/mistakes.md`, and update `docs/roadmap.md`.

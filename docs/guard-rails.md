@@ -8,7 +8,7 @@ Hard technical, operational, and quality boundaries for all work in this reposit
 
 1. **Never execute `Barwise.app` on the host machine.**
    - Do **not** run `open Barwise.app`, `swift run Barwise`, or launch the compiled macOS binary on the host (`macOS 15.8.3`).
-   - Allowed on host: `cargo build`, `cargo test`, `cargo clippy`, `swift build`, `swift test` (pure non-UI/unit test targets only), `uniffi-bindgen`, packaging scripts (`scripts/bundle-app.sh`), and static checks.
+   - Allowed on host: `cargo build`, `cargo test`, `cargo clippy`, `swift build`, `swift test` (pure non-UI/unit test targets only), `uniffi-bindgen`, packaging scripts (`scripts/bundle-app.sh`, `scripts/bundle-fake-items.sh`), static checks, and remote VM controllers (`scripts/deploy-vm.sh`, `scripts/vm-run.sh`, `scripts/vm-verify.sh`) whose runtime actions execute strictly inside the macOS 27 UTM VM over SSH.
 2. **Never touch host macOS menu bar files or daemons.**
    - Never read, write, or synchronize the host's `~/Library/Group Containers/group.com.apple.controlcenter/...` or `com.apple.MenuBar.plist`.
    - Never kill/restart `MenuBarAgent` or send synthetic HID/Accessibility events on the host.

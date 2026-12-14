@@ -43,10 +43,10 @@ A curated log of technical facts, architecture insights, and verified macOS 27 U
 
 ### L-003 — Hidden apps still expose live `AXExtrasMenuBar` menus
 - **Date:** 2026-12-14
-- **Confidence:** `[Research]`
+- **Confidence:** `[Verified in VM — macOS 27.2.1 (26B131)]`
 - **Area:** `Accessibility`
-- **Finding:** Even when an app's `isAllowed` switch is `false`, querying its `AXExtrasMenuBar` via Accessibility still exposes its `AXMenu` hierarchy, triggers `menuNeedsUpdate`, and accepts `AXPress` on menu items—except for custom popovers (never drawn since launch) and SwiftUI `MenuBarExtra(.window)`, which require a real HID-sourced click on a temporarily visible item.
-- **Impact on Barwise:** Enables flicker-free **AX Menu Mirroring** directly under the clicked icon in the Barwise Bar, with an automatic transient-reveal fallback for popovers and window-style `MenuBarExtra`s.
+- **Finding:** Even when an app's `isAllowed` switch is `false` (confirmed on `Rectangle` and `FakeItems` on macOS 27.2.1 `26B131`), querying its `AXExtrasMenuBar` via Accessibility still exposes its live `AXMenu` hierarchy, triggers `menuNeedsUpdate`, and accepts `AXPress` on menu items with zero top-bar flicker—except for custom popovers and SwiftUI `MenuBarExtra(.window)`, which use the transient-reveal HID click fallback.
+- **Impact on Barwise:** Empirically proves flicker-free **AX Menu Mirroring** directly under the clicked Barwise Bar tile or Quick Search row on macOS 27.2.1.
 
 ### L-004 — `MenuBarAgent` emits `AXLayoutChanged` on its application element
 - **Date:** 2026-12-14
@@ -96,10 +96,10 @@ A curated log of technical facts, architecture insights, and verified macOS 27 U
 
 ### L-010 — `nucleo-matcher` provides ultra-fast, lightweight Rust fuzzy search
 - **Date:** 2026-12-14
-- **Confidence:** `[Research]`
+- **Confidence:** `[Verified in VM — macOS 27.2.1 (26B131)]`
 - **Area:** `Search`
-- **Finding:** `nucleo-matcher` (from Helix editor) is a mature, zero-bloat Rust fuzzy matching crate that outperforms `fzf`/`skim` and ranks hundreds of menu bar items in sub-millisecond time locally.
-- **Impact on Barwise:** Used in `barwise-core::search` to power Quick Keyboard Search (`D1`) with fast host tests and zero external runtime overhead.
+- **Finding:** `nucleo-matcher` (`0.3.1`, `CaseMatching::Ignore`) ranks hundreds of menu bar items in sub-millisecond time locally and pairs cleanly with UniFFI match-index highlights in `SearchPaletteController` (`⌃⌥⌘K`).
+- **Impact on Barwise:** Verified end-to-end in `barwise-core::search` powering Quick Keyboard Search (`D1`) with zero external runtime overhead.
 
 ### L-011 — SwiftPM `.macOS(.v15)` + `BarwiseKit` keeps host `swift test` native on macOS 15.8.3
 - **Date:** 2026-12-14
@@ -146,3 +146,27 @@ A curated log of technical facts, architecture insights, and verified macOS 27 U
 - **Area:** `MenuBar`
 - **Finding:** On macOS 27.2.1 (`26B131`), patching `trackedApplications` via `barwise-core::plist_store` + `CFPreferencesSetAppValue` + `CFPreferencesAppSynchronize` hides and reveals `FakeItems` (all 4 icons) and other apps **immediately on its own without restarting `MenuBarAgent`**. System controls (`com.apple.controlcenter` / Spotlight / TextInput), cursor-free midpoint reordering (`TrailingItemPreferredPositions`), Show While Frontmost (500ms dwell), Inline Expand (`⌥`-click Always Hidden), Presentation Mode, Clean Quit restoration, and `kill -9` WAL crash recovery all verified visually with Clock → Notification Center and Focus intact. Using `panel.allowedContentTypes = [.propertyList]` and clearing `NSNavLastRootDirectory` eliminated Powerbox greyed-out `.plist` selection bugs across back-to-back pickers.
 - **Impact on Barwise:** Phase 1 core architecture (ADR-001, ADR-006, ADR-010) is empirically proven on macOS 27.2.1, unblocking Phase 2 (`Barwise Bar`, AX Menu Mirroring, ⌘-Drag, Quick Search).
+
+### L-017 — Hidden apps retain stale on-screen `AXExtrasMenuBar` frames on macOS 27.2.1
+- **Date:** 2026-12-14
+- **Confidence:** `[Verified in VM — macOS 27.2.1 (26B131)]`
+- **Area:** `Accessibility`
+- **Finding:** Even after `MenuBarAgent` visually hides an app via `trackedApplications` (`isAllowed = false`), querying that app's own `AXExtrasMenuBar` `AXMenuBarItem` children still returns their previous on-screen `AXPosition` and `AXSize` (e.g., `com.barwise.fakeitems#0=(749,3,33x24)`, `eu.exelban.Stats#0=(906,3,57x24)`).
+- **Impact on Barwise:** (1) `AXExtrasMenuBar` geometry cannot be used as a `MenuBarAgent` stall detector (disabled by default; manual re-sync stays in Diagnostics). (2) `HoverClickController` (empty-space bounds cache) and `DragDropCoordinator` (visible menu bar drag slots) must filter out apps whose `isAllowed == false` in `trackedApplications` so hidden apps' stale AX frames do not occupy empty menu bar space.
+
+### L-018 — Phase 2 VM verification summary (macOS 27.2.1 Build 26B131)
+- **Date:** 2026-12-14
+- **Confidence:** `[Verified in VM — macOS 27.2.1 (26B131)]`
+- **Area:** `SecondaryBar`
+- **Finding:** Verified end-to-end inside the macOS 27.2.1 VM across `FakeItems`, `Stats`, `Rectangle`, and `Spotlight`:
+  1. Single-row Liquid Glass Barwise Bar opens instantaneously once AX scans run off-main (`0.15s` timeout, background snapshot cache) and `.barwiseBar` clicks fast-path past `CFPreferences` I/O (`M-017`).
+  2. Transient Carbon `kVK_Escape` registration while Barwise Bar is open enables zero-focus-theft `Esc` dismissal (`M-020`), and Carbon global hotkeys (`⌃⌥B`, `⌃⌥⇧B`, `⌃⌥⌘K`, `⌃⌥P`) work with zero Input Monitoring permission (`⌃⌥K` conflicted with window tiling apps like Rectangle).
+  3. Live `AXUIElementCopyElementAtPosition` resolves system controls (`Spotlight`, Control Center modules) during `⌘`-drag-in, custom pointer tracking handles both in-bar reordering (`barwise_bar_order`) and drag-out midpoint restoration without triggering Mission Control, and Quick Keyboard Search (`nucleo-matcher`) invokes hidden apps' native menus via zero-flicker AX Menu Mirroring.
+- **Impact on Barwise:** Phase 2 (`2.1`–`2.6`) is empirically verified on macOS 27.2.1, unblocking Phase 3 (Menu Bar Visual Customization, 6 Presets & `.barwise.json` Export/Import).
+
+### L-018 — Direct host-to-VM deploy & testing via Dual-NIC SSH (`bridge100` IPv6 link-local) + Read-Only VirtioFS Share
+- **Date:** 2026-12-14
+- **Confidence:** `[Verified in VM — macOS 27.2.1 (26B131)]`
+- **Area:** `Build/VM`
+- **Finding:** Giving the macOS 27 UTM VM two NICs (NIC 1 = Bridged for internet, NIC 2 = Shared/Host-Only on `bridge100`) paired with the read-only VirtioFS shared folder (`/Volumes/My Shared Files/Barwise`) and passwordless SSH (`~/.ssh/barwise_vm_ed25519`) enables full host-driven VM deployment, GUI app launch (`open ~/Desktop/Barwise.app`), and live Unified Log collection with zero network file copies. Key quirks verified empirically: (1) Host-to-bridged-guest traffic over Wi-Fi (`en0`) times out, while `bridge100` IPv6 link-local (`fe80::...%bridge100`, auto-discovered via `ndp -an`) works reliably even when host VPN/Firewall blocks IPv4 `bootpd` DHCP; (2) Over SSH login `zsh`, bare `log` invokes zsh's `log` builtin (`zsh:log:1: too many arguments`)—always call `/usr/bin/log`.
+- **Impact on Barwise:** `scripts/vm-run.sh` (`deploy`, `logs`, `status`, `restart`, `quit`, `crash`, `exec`), `scripts/vm-verify.sh` (16-check automated runtime suite covering codesign, launch, AX/hotkey/CGEventTap logs, JSON state, live `MenuBarAgent` restart recovery, `SIGTERM` clean quit, and `SIGKILL` WAL crash recovery — verified 16/16 green in 18s), and `scripts/deploy-vm.sh` now automate the entire build → VM `~/Desktop` deploy → runtime verification loop directly from the host.

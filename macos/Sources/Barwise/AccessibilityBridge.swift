@@ -4,14 +4,30 @@ import BarwiseKit
 import Foundation
 import os
 
-/// Thin macOS 27 Accessibility (`AXUIElement`) adapter (`L-003`, `L-004`):
+/// Thin macOS 27 Accessibility (`AXUIElement`) adapter (`L-003`, `L-004`, `M-017`):
 /// - Checks/prompts Accessibility permission (`AXIsProcessTrustedWithOptions`).
 /// - Subscribes to `kAXLayoutChangedNotification` on `MenuBarAgent`'s application element.
 /// - Watches `MenuBarAgent`'s PID with `DispatchSourceProcess` to reattach after restarts.
-/// - Queries running apps' `AXExtrasMenuBar` items for stall detection & discovery.
+/// - Runs multi-app `AXExtrasMenuBar` + `AXMenuBar` scans **strictly off the main thread**
+///   on a coalesced background queue with a 150ms per-app messaging timeout (`M-017`) and
+///   serves instant in-memory snapshots to `@MainActor` coordinators.
 final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
     private let logger = Logger(subsystem: "com.barwise.app", category: "accessibility")
     private let lock = NSLock()
+    private let scanQueue = DispatchQueue(label: "com.barwise.app.ax-scan", qos: .userInitiated)
+
+    /// Strict per-process AX IPC timeout so slow/unresponsive processes never freeze Barwise (`M-017`).
+    private static let scanMessagingTimeoutSeconds: Float = 0.15
+    private static let menuMirrorTimeoutSeconds: Float = 0.50
+
+    /// Known non-regular system processes that own menu bar extras.
+    private static let knownSystemMenuBarBundles: Set<String> = [
+        "com.apple.controlcenter",
+        "com.apple.Spotlight",
+        "com.apple.campo",
+        "com.apple.TextInputMenuAgent",
+        "com.apple.systemuiserver",
+    ]
 
     private var axObserver: AXObserver?
     private var observedMenuBarAgentPID: pid_t?
@@ -20,6 +36,76 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
     private var onLayoutChangedCallback: (@Sendable () -> Void)?
     private var onRestartedCallback: (@Sendable () -> Void)?
     private var isObserving = false
+
+    // In-memory snapshot cache (read instantaneously on @MainActor in < 0.05ms)
+    private var cachedAllExtraItems: [AXMenuBarItemInfo] = []
+    private var cachedFrontmostMenuFrames: [BarwiseRect] = []
+    private var priorityBundleIDs: Set<String> = []
+    private var isScanInFlight = false
+    private var pendingScanRequested = false
+    private var onSnapshotUpdatedCallback: (@Sendable () -> Void)?
+
+    /// Registers a callback invoked on the main queue whenever a background AX scan finishes.
+    func setOnSnapshotUpdated(_ callback: (@Sendable () -> Void)?) {
+        lock.lock()
+        onSnapshotUpdatedCallback = callback
+        lock.unlock()
+    }
+
+    /// Updates the set of tracked/helper bundle IDs (from `trackedApplications`) so background
+    /// AX scans include LoginItem helpers even when their `activationPolicy == .prohibited`.
+    func updatePriorityBundleIDs(_ bundleIDs: Set<String>) {
+        lock.lock()
+        priorityBundleIDs = bundleIDs
+        lock.unlock()
+    }
+
+    /// Schedules a coalesced background AX snapshot refresh (never blocks `@MainActor`).
+    func scheduleBackgroundSnapshotRefresh() {
+        lock.lock()
+        if isScanInFlight {
+            pendingScanRequested = true
+            lock.unlock()
+            return
+        }
+        isScanInFlight = true
+        pendingScanRequested = false
+        let priorities = priorityBundleIDs
+        lock.unlock()
+
+        scanQueue.async { [weak self] in
+            self?.performBackgroundScan(priorityBundles: priorities)
+        }
+    }
+
+    private func performBackgroundScan(priorityBundles: Set<String>) {
+        let (allItems, appMenuFrames) = scanExtraMenuBarItemsOffMain(priorityBundles: priorityBundles)
+
+        lock.lock()
+        cachedAllExtraItems = allItems
+        cachedFrontmostMenuFrames = appMenuFrames
+        let shouldRescan = pendingScanRequested
+        if shouldRescan {
+            pendingScanRequested = false
+        } else {
+            isScanInFlight = false
+        }
+        let nextPriorities = priorityBundleIDs
+        let updatedCallback = onSnapshotUpdatedCallback
+        lock.unlock()
+
+        if let updatedCallback {
+            DispatchQueue.main.async {
+                updatedCallback()
+            }
+        }
+
+        if shouldRescan {
+            scanQueue.async { [weak self] in
+                self?.performBackgroundScan(priorityBundles: nextPriorities)
+            }
+        }
+    }
 
     func isTrusted(prompt: Bool) -> Bool {
         let trusted: Bool
@@ -30,6 +116,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
             trusted = AXIsProcessTrusted()
         }
         if trusted {
+            scheduleBackgroundSnapshotRefresh()
             DispatchQueue.main.async { [weak self] in
                 self?.attachIfObservingAndDetachedOnMain()
             }
@@ -37,70 +124,162 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         return trusted
     }
 
+    /// Instantaneous (< 0.05ms) read from the background-maintained AX snapshot cache.
     func visibleExtraMenuBarItems() -> [AXMenuBarItemInfo] {
-        guard AXIsProcessTrusted() else {
-            return []
+        allExtraMenuBarItems().filter(\.isVisibleOnBar)
+    }
+
+    /// Instantaneous (< 0.05ms) read from the background-maintained AX snapshot cache.
+    func allExtraMenuBarItems() -> [AXMenuBarItemInfo] {
+        lock.lock()
+        let snapshot = cachedAllExtraItems
+        lock.unlock()
+        return snapshot
+    }
+
+    /// Live `AXUIElementCopyElementAtPosition` hit-test at top-left screen coordinates (`2.4`),
+    /// resolving third-party apps, Spotlight, Text Input, and Control Center system items.
+    func extraMenuBarItem(at point: BarwisePoint) -> AXMenuBarItemInfo? {
+        guard AXIsProcessTrusted() else { return nil }
+
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, Self.scanMessagingTimeoutSeconds)
+
+        var elementRef: AXUIElement?
+        let err = AXUIElementCopyElementAtPosition(
+            systemWide,
+            Float(point.x),
+            Float(point.y),
+            &elementRef
+        )
+        guard err == .success, var element = elementRef else {
+            return nil
         }
 
-        var results: [AXMenuBarItemInfo] = []
-        for app in NSWorkspace.shared.runningApplications {
-            guard !app.isTerminated, let bundleID = app.bundleIdentifier else {
-                continue
+        // Walk up at most 3 levels to reach the enclosing AXMenuBarItem if we hit a child glyph/label.
+        for _ in 0..<3 {
+            let role = readAXString(element, attribute: kAXRoleAttribute as CFString) ?? ""
+            if role == (kAXMenuBarItemRole as String) {
+                break
             }
-            let pid = app.processIdentifier
-            let appElement = AXUIElementCreateApplication(pid)
+            var parentRef: CFTypeRef?
+            let pErr = AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &parentRef)
+            guard pErr == .success, let parentRef, CFGetTypeID(parentRef) == AXUIElementGetTypeID() else {
+                break
+            }
+            element = unsafeDowncast(parentRef, to: AXUIElement.self)
+        }
 
-            var extrasRef: CFTypeRef?
-            let err = AXUIElementCopyAttributeValue(
-                appElement,
-                "AXExtrasMenuBar" as CFString,
-                &extrasRef
-            )
-            guard err == .success, let extrasRef else { continue }
-            guard CFGetTypeID(extrasRef) == AXUIElementGetTypeID() else { continue }
-            let extrasBar = unsafeDowncast(extrasRef, to: AXUIElement.self)
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success, pid > 0 else {
+            return nil
+        }
+        let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+        let title = readAXString(element, attribute: kAXTitleAttribute as CFString)
+            ?? readAXString(element, attribute: kAXValueAttribute as CFString)
+        let desc = readAXString(element, attribute: kAXDescriptionAttribute as CFString)
+            ?? readAXString(element, attribute: kAXHelpAttribute as CFString)
+        let identifier = readAXString(element, attribute: kAXIdentifierAttribute as CFString)
+        let frame = readAXFrame(of: element)
 
+        return AXMenuBarItemInfo(
+            bundleID: bundleID,
+            pid: pid,
+            title: title,
+            itemIndex: 0,
+            autosaveName: identifier,
+            accessibilityDescription: desc,
+            frame: frame,
+            isVisibleOnBar: true
+        )
+    }
+
+    /// Instantaneous (< 0.05ms) read from the background-maintained AX snapshot cache.
+    func frontmostAppMenuFrames() -> [BarwiseRect] {
+        lock.lock()
+        let frames = cachedFrontmostMenuFrames
+        lock.unlock()
+        return frames
+    }
+
+    func readMirroredMenu(bundleID: String, pid: Int32, itemIndex: Int) -> [MirroredMenuEntry]? {
+        guard AXIsProcessTrusted(), pid > 0 else { return nil }
+        guard let itemElement = extraMenuBarItemElement(
+            pid: pid,
+            itemIndex: itemIndex,
+            timeoutSeconds: Self.menuMirrorTimeoutSeconds
+        ) else {
+            return nil
+        }
+
+        guard let menuElement = locateAXMenu(forStatusItem: itemElement) else {
+            return nil
+        }
+
+        let entries = readAXMenuEntries(menuElement: menuElement, pathPrefix: [], depth: 0)
+        return entries.isEmpty ? nil : entries
+    }
+
+    func pressMirroredMenuItem(bundleID: String, pid: Int32, itemIndex: Int, axPath: [Int]) -> Bool {
+        guard AXIsProcessTrusted(), pid > 0, !axPath.isEmpty else { return false }
+        guard let itemElement = extraMenuBarItemElement(
+            pid: pid,
+            itemIndex: itemIndex,
+            timeoutSeconds: Self.menuMirrorTimeoutSeconds
+        ),
+              let rootMenu = locateAXMenu(forStatusItem: itemElement)
+        else {
+            return false
+        }
+
+        var currentMenu = rootMenu
+        for (stepIdx, childIndex) in axPath.enumerated() {
             var childrenRef: CFTypeRef?
-            let childErr = AXUIElementCopyAttributeValue(
-                extrasBar,
-                kAXChildrenAttribute as CFString,
-                &childrenRef
-            )
-            guard childErr == .success, let children = childrenRef as? [AXUIElement] else {
-                continue
+            let err = AXUIElementCopyAttributeValue(currentMenu, kAXChildrenAttribute as CFString, &childrenRef)
+            guard err == .success,
+                  let children = childrenRef as? [AXUIElement],
+                  children.indices.contains(childIndex)
+            else {
+                return false
             }
-
-            for child in children {
-                var sizeValue: CFTypeRef?
-                let sizeErr = AXUIElementCopyAttributeValue(
-                    child,
-                    kAXSizeAttribute as CFString,
-                    &sizeValue
-                )
-                var size = CGSize.zero
-                if sizeErr == .success,
-                   let sizeValue,
-                   CFGetTypeID(sizeValue) == AXValueGetTypeID() {
-                    let axVal = unsafeDowncast(sizeValue, to: AXValue.self)
-                    AXValueGetValue(axVal, .cgSize, &size)
-                }
-
-                // Items hidden via trackedApplications typically report zero width or disappear
-                // from the active rendered bar; only report drawn items with positive geometry.
-                guard size.width > 0 && size.height > 0 else { continue }
-
-                var titleRef: CFTypeRef?
-                let titleErr = AXUIElementCopyAttributeValue(
-                    child,
-                    kAXTitleAttribute as CFString,
-                    &titleRef
-                )
-                let title = (titleErr == .success) ? (titleRef as? String) : nil
-
-                results.append(AXMenuBarItemInfo(bundleID: bundleID, pid: pid, title: title))
+            let targetItem = children[childIndex]
+            if stepIdx == axPath.count - 1 {
+                let pressErr = AXUIElementPerformAction(targetItem, kAXPressAction as CFString)
+                return pressErr == .success
             }
+            guard let submenu = locateSubmenu(ofMenuItem: targetItem) else {
+                return false
+            }
+            currentMenu = submenu
         }
-        return results
+        return false
+    }
+
+    func sendHIDClick(at point: BarwisePoint) -> Bool {
+        guard let source = CGEventSource(stateID: .hidSystemState) else {
+            return false
+        }
+        let cgPoint = CGPoint(x: point.x, y: point.y)
+        guard let down = CGEvent(
+            mouseEventSource: source,
+            mouseType: .leftMouseDown,
+            mouseCursorPosition: cgPoint,
+            mouseButton: .left
+        ),
+              let up = CGEvent(
+                mouseEventSource: source,
+                mouseType: .leftMouseUp,
+                mouseCursorPosition: cgPoint,
+                mouseButton: .left
+              )
+        else {
+            return false
+        }
+        down.setIntegerValueField(.mouseEventClickState, value: 1)
+        up.setIntegerValueField(.mouseEventClickState, value: 1)
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
     }
 
     func startObservingMenuBarLayout(
@@ -113,6 +292,8 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         isObserving = true
         lock.unlock()
 
+        scheduleBackgroundSnapshotRefresh()
+
         DispatchQueue.main.async { [weak self] in
             self?.attachToMenuBarAgentOnMain()
         }
@@ -123,11 +304,260 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         isObserving = false
         onLayoutChangedCallback = nil
         onRestartedCallback = nil
+        onSnapshotUpdatedCallback = nil
         lock.unlock()
 
         DispatchQueue.main.async { [weak self] in
             self?.detachOnMain()
         }
+    }
+
+    // MARK: - Background AX Scan (Off-Main, Bounded Timeout, Smart Process Filter)
+
+    private func scanExtraMenuBarItemsOffMain(
+        priorityBundles: Set<String>
+    ) -> ([AXMenuBarItemInfo], [BarwiseRect]) {
+        guard AXIsProcessTrusted() else {
+            return ([], [])
+        }
+
+        let candidates: [(bundleID: String, pid: pid_t)] = NSWorkspace.shared.runningApplications.compactMap { app in
+            guard !app.isTerminated, let bundleID = app.bundleIdentifier else {
+                return nil
+            }
+            // Skip Barwise itself and non-UI prohibited background daemons unless explicitly tracked
+            // in trackedApplications / menuItemLocations or known system menu bar agents.
+            if bundleID == "com.barwise.app" {
+                return nil
+            }
+            let isCandidate =
+                app.activationPolicy != .prohibited
+                || priorityBundles.contains(bundleID)
+                || Self.knownSystemMenuBarBundles.contains(bundleID)
+            guard isCandidate else { return nil }
+            return (bundleID, app.processIdentifier)
+        }
+
+        var results: [AXMenuBarItemInfo] = []
+        for candidate in candidates {
+            let children = extraMenuBarChildren(
+                forPID: candidate.pid,
+                timeoutSeconds: Self.scanMessagingTimeoutSeconds
+            )
+            guard !children.isEmpty else { continue }
+
+            for (index, child) in children.enumerated() {
+                let frame = readAXFrame(of: child)
+                // On macOS 27, hidden AXExtrasMenuBar items can still report positive AXSize at
+                // (0, 0) or off-screen coordinates; require an actual on-screen menu bar position
+                // (x > 20 avoids the Apple menu sentinel at (0, 0), y in top menu bar band).
+                let isVisible: Bool
+                if let frame {
+                    isVisible = frame.width > 0
+                        && frame.height > 0
+                        && frame.x > 20.0
+                        && frame.y >= -2.0
+                        && frame.y <= 60.0
+                } else {
+                    isVisible = false
+                }
+                let title = readAXString(child, attribute: kAXTitleAttribute as CFString)
+                    ?? readAXString(child, attribute: kAXValueAttribute as CFString)
+                let desc = readAXString(child, attribute: kAXDescriptionAttribute as CFString)
+                    ?? readAXString(child, attribute: kAXHelpAttribute as CFString)
+                let identifier = readAXString(child, attribute: kAXIdentifierAttribute as CFString)
+
+                results.append(
+                    AXMenuBarItemInfo(
+                        bundleID: candidate.bundleID,
+                        pid: candidate.pid,
+                        title: title,
+                        itemIndex: index,
+                        autosaveName: identifier,
+                        accessibilityDescription: desc,
+                        frame: isVisible ? frame : nil,
+                        isVisibleOnBar: isVisible
+                    )
+                )
+            }
+        }
+
+        let appMenuFrames = scanFrontmostAppMenuFramesOffMain()
+        return (results, appMenuFrames)
+    }
+
+    private func scanFrontmostAppMenuFramesOffMain() -> [BarwiseRect] {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication else {
+            return []
+        }
+        let appElement = AXUIElementCreateApplication(frontmost.processIdentifier)
+        AXUIElementSetMessagingTimeout(appElement, Self.scanMessagingTimeoutSeconds)
+
+        var menuBarRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &menuBarRef)
+        guard err == .success, let menuBarRef, CFGetTypeID(menuBarRef) == AXUIElementGetTypeID() else {
+            return []
+        }
+        let menuBar = unsafeDowncast(menuBarRef, to: AXUIElement.self)
+        var childrenRef: CFTypeRef?
+        let childErr = AXUIElementCopyAttributeValue(menuBar, kAXChildrenAttribute as CFString, &childrenRef)
+        guard childErr == .success, let children = childrenRef as? [AXUIElement] else {
+            return []
+        }
+        return children.compactMap { child -> BarwiseRect? in
+            guard let frame = readAXFrame(of: child), frame.width > 0, frame.height > 0 else {
+                return nil
+            }
+            return frame
+        }
+    }
+
+    // MARK: - AX Mirroring & Geometry Helpers
+
+    private func extraMenuBarChildren(forPID pid: pid_t, timeoutSeconds: Float) -> [AXUIElement] {
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, timeoutSeconds)
+
+        var extrasRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(appElement, "AXExtrasMenuBar" as CFString, &extrasRef)
+        guard err == .success, let extrasRef, CFGetTypeID(extrasRef) == AXUIElementGetTypeID() else {
+            return []
+        }
+        let extrasBar = unsafeDowncast(extrasRef, to: AXUIElement.self)
+        var childrenRef: CFTypeRef?
+        let childErr = AXUIElementCopyAttributeValue(extrasBar, kAXChildrenAttribute as CFString, &childrenRef)
+        guard childErr == .success, let children = childrenRef as? [AXUIElement] else {
+            return []
+        }
+        return children
+    }
+
+    private func extraMenuBarItemElement(
+        pid: pid_t,
+        itemIndex: Int,
+        timeoutSeconds: Float
+    ) -> AXUIElement? {
+        let children = extraMenuBarChildren(forPID: pid, timeoutSeconds: timeoutSeconds)
+        guard children.indices.contains(itemIndex) else { return nil }
+        return children[itemIndex]
+    }
+
+    private func locateAXMenu(forStatusItem item: AXUIElement) -> AXUIElement? {
+        var childrenRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &childrenRef)
+        if err == .success, let children = childrenRef as? [AXUIElement] {
+            for child in children {
+                if readAXString(child, attribute: kAXRoleAttribute as CFString) == (kAXMenuRole as String) {
+                    return child
+                }
+            }
+        }
+        return nil
+    }
+
+    private func locateSubmenu(ofMenuItem item: AXUIElement) -> AXUIElement? {
+        var childrenRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &childrenRef)
+        guard err == .success, let children = childrenRef as? [AXUIElement] else { return nil }
+        return children.first {
+            readAXString($0, attribute: kAXRoleAttribute as CFString) == (kAXMenuRole as String)
+        }
+    }
+
+    private func readAXMenuEntries(
+        menuElement: AXUIElement,
+        pathPrefix: [Int],
+        depth: Int
+    ) -> [MirroredMenuEntry] {
+        guard depth < 4 else { return [] }
+        var childrenRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(menuElement, kAXChildrenAttribute as CFString, &childrenRef)
+        guard err == .success, let children = childrenRef as? [AXUIElement] else {
+            return []
+        }
+
+        var entries: [MirroredMenuEntry] = []
+        for (idx, child) in children.enumerated() {
+            let role = readAXString(child, attribute: kAXRoleAttribute as CFString) ?? ""
+            let title = readAXString(child, attribute: kAXTitleAttribute as CFString) ?? ""
+            let markChar = readAXString(child, attribute: kAXMenuItemMarkCharAttribute as CFString)
+            let isEnabled = readAXBool(child, attribute: kAXEnabledAttribute as CFString) ?? true
+            let path = pathPrefix + [idx]
+
+            let isSeparator = role == "AXSeparator" || (title.isEmpty && !isEnabled)
+            if isSeparator {
+                entries.append(
+                    MirroredMenuEntry(
+                        title: "",
+                        isEnabled: false,
+                        isSeparator: true,
+                        axPath: path
+                    )
+                )
+                continue
+            }
+
+            var subEntries: [MirroredMenuEntry] = []
+            if let submenu = locateSubmenu(ofMenuItem: child) {
+                subEntries = readAXMenuEntries(menuElement: submenu, pathPrefix: path, depth: depth + 1)
+            }
+
+            entries.append(
+                MirroredMenuEntry(
+                    title: title,
+                    isEnabled: isEnabled,
+                    isSeparator: false,
+                    markChar: markChar,
+                    children: subEntries,
+                    axPath: path
+                )
+            )
+        }
+        return entries
+    }
+
+    private func readAXFrame(of element: AXUIElement) -> BarwiseRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        let posErr = AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef)
+        let sizeErr = AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef)
+        guard posErr == .success, sizeErr == .success,
+              let posRef, let sizeRef,
+              CFGetTypeID(posRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID()
+        else {
+            return nil
+        }
+
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        let posVal = unsafeDowncast(posRef, to: AXValue.self)
+        let sizeVal = unsafeDowncast(sizeRef, to: AXValue.self)
+        guard AXValueGetValue(posVal, .cgPoint, &point),
+              AXValueGetValue(sizeVal, .cgSize, &size)
+        else {
+            return nil
+        }
+        return BarwiseRect(
+            x: Double(point.x),
+            y: Double(point.y),
+            width: Double(size.width),
+            height: Double(size.height)
+        )
+    }
+
+    private func readAXString(_ element: AXUIElement, attribute: CFString) -> String? {
+        var ref: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, attribute, &ref)
+        guard err == .success else { return nil }
+        return ref as? String
+    }
+
+    private func readAXBool(_ element: AXUIElement, attribute: CFString) -> Bool? {
+        var ref: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, attribute, &ref)
+        guard err == .success else { return nil }
+        return ref as? Bool
     }
 
     // MARK: - Main-RunLoop AXObserver & PID Watcher
@@ -158,7 +588,6 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
             return
         }
 
-        // Already attached to this live MenuBarAgent PID; avoid redundant detach/reattach churn.
         if axObserver != nil && observedMenuBarAgentPID == pid {
             return
         }
@@ -193,6 +622,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         axObserver = observer
         observedMenuBarAgentPID = pid
         watchMenuBarAgentExit(pid: pid)
+        scheduleBackgroundSnapshotRefresh()
         logger.info("Attached AXLayoutChanged observer to MenuBarAgent (PID \(pid, privacy: .public))")
     }
 
@@ -268,6 +698,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
     }
 
     fileprivate func handleAXLayoutChanged() {
+        scheduleBackgroundSnapshotRefresh()
         lock.lock()
         let callback = onLayoutChangedCallback
         lock.unlock()

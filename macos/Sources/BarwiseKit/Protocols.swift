@@ -48,11 +48,68 @@ public struct AXMenuBarItemInfo: Equatable, Hashable, Sendable {
     public var bundleID: String
     public var pid: Int32
     public var title: String?
+    public var itemIndex: Int
+    public var autosaveName: String?
+    public var accessibilityDescription: String?
+    public var frame: BarwiseRect?
+    public var isVisibleOnBar: Bool
 
-    public init(bundleID: String, pid: Int32, title: String? = nil) {
+    public init(
+        bundleID: String,
+        pid: Int32,
+        title: String? = nil,
+        itemIndex: Int = 0,
+        autosaveName: String? = nil,
+        accessibilityDescription: String? = nil,
+        frame: BarwiseRect? = nil,
+        isVisibleOnBar: Bool = true
+    ) {
         self.bundleID = bundleID
         self.pid = pid
         self.title = title
+        self.itemIndex = itemIndex
+        self.autosaveName = autosaveName
+        self.accessibilityDescription = accessibilityDescription
+        self.frame = frame
+        self.isVisibleOnBar = isVisibleOnBar
+    }
+
+    /// Best human-readable label for this individual status item (used for multi-item badges & tooltips).
+    public var displayLabel: String? {
+        for candidate in [title, accessibilityDescription, autosaveName] {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return nil
+    }
+}
+
+/// Snapshot of a single mirrored `AXMenuItem` entry (supports nested submenus, `2.2` / `B5`).
+public struct MirroredMenuEntry: Equatable, Hashable, Sendable {
+    public var title: String
+    public var isEnabled: Bool
+    public var isSeparator: Bool
+    public var markChar: String?
+    public var children: [MirroredMenuEntry]
+    /// Zero-based index path through `AXMenu` -> `AXMenuItem` children used to invoke `AXPress`.
+    public var axPath: [Int]
+
+    public init(
+        title: String,
+        isEnabled: Bool = true,
+        isSeparator: Bool = false,
+        markChar: String? = nil,
+        children: [MirroredMenuEntry] = [],
+        axPath: [Int]
+    ) {
+        self.title = title
+        self.isEnabled = isEnabled
+        self.isSeparator = isSeparator
+        self.markChar = markChar
+        self.children = children
+        self.axPath = axPath
     }
 }
 
@@ -65,6 +122,96 @@ public protocol AccessibilityClient: Sendable {
         onMenuBarAgentRestarted: @escaping @Sendable () -> Void
     )
     func stopObservingMenuBarLayout()
+
+    // Phase 2 extensions (with safe defaults so Phase 1 mocks stay non-breaking)
+    func allExtraMenuBarItems() -> [AXMenuBarItemInfo]
+    func extraMenuBarItem(at point: BarwisePoint) -> AXMenuBarItemInfo?
+    func frontmostAppMenuFrames() -> [BarwiseRect]
+    func readMirroredMenu(bundleID: String, pid: Int32, itemIndex: Int) -> [MirroredMenuEntry]?
+    func pressMirroredMenuItem(bundleID: String, pid: Int32, itemIndex: Int, axPath: [Int]) -> Bool
+    func sendHIDClick(at point: BarwisePoint) -> Bool
+}
+
+public extension AccessibilityClient {
+    func allExtraMenuBarItems() -> [AXMenuBarItemInfo] {
+        visibleExtraMenuBarItems()
+    }
+
+    func extraMenuBarItem(at point: BarwisePoint) -> AXMenuBarItemInfo? {
+        nil
+    }
+
+    func frontmostAppMenuFrames() -> [BarwiseRect] {
+        []
+    }
+
+    func readMirroredMenu(bundleID: String, pid: Int32, itemIndex: Int) -> [MirroredMenuEntry]? {
+        nil
+    }
+
+    func pressMirroredMenuItem(bundleID: String, pid: Int32, itemIndex: Int, axPath: [Int]) -> Bool {
+        false
+    }
+
+    func sendHIDClick(at point: BarwisePoint) -> Bool {
+        false
+    }
+}
+
+/// Protocol wrapping `CGWindowListCopyWindowInfo` for popover detection (`2.2`) and drag fallback (`2.4`).
+public protocol WindowListProviding: Sendable {
+    func listWindows() -> [WindowSnapshot]
+}
+
+/// Protocol wrapping `NSScreen` and Barwise anchor frame geometry in top-left display coordinates.
+public protocol ScreenProviding: Sendable {
+    func activeDisplayGeometry() -> DisplayMenuBarGeometry
+    func displayGeometry(containing point: BarwisePoint) -> DisplayMenuBarGeometry
+    func anchorStatusItemFrame() -> BarwiseRect?
+    func currentMouseLocation() -> BarwisePoint
+}
+
+/// Passive pointer/key events delivered from `CGEventTap` for empty-space triggers (`2.3`) & ⌘-drag (`2.4`).
+public enum GlobalEventKind: Equatable, Hashable, Sendable {
+    case mouseMoved
+    case leftMouseDown
+    case leftMouseDragged
+    case leftMouseUp
+    case escapePressed
+}
+
+public struct GlobalPointerEvent: Equatable, Sendable {
+    public var kind: GlobalEventKind
+    public var location: BarwisePoint
+    public var commandPressed: Bool
+    public var optionPressed: Bool
+
+    public init(
+        kind: GlobalEventKind,
+        location: BarwisePoint,
+        commandPressed: Bool = false,
+        optionPressed: Bool = false
+    ) {
+        self.kind = kind
+        self.location = location
+        self.commandPressed = commandPressed
+        self.optionPressed = optionPressed
+    }
+}
+
+/// Protocol wrapping passive `CGEventTap` monitoring (`B6`, `A5`).
+public protocol GlobalEventMonitoring: Sendable {
+    func startMonitoring(onEvent: @escaping @Sendable (GlobalPointerEvent) -> Void)
+    func stopMonitoring()
+}
+
+/// Protocol wrapping Carbon `RegisterEventHotKey` global shortcuts (zero Input Monitoring permission).
+public protocol HotkeyRegistering: Sendable {
+    func registerHotkeys(
+        _ bindings: [HotkeyBinding],
+        onTriggered: @escaping @Sendable (HotkeyAction) -> Void
+    )
+    func unregisterAllHotkeys()
 }
 
 /// Protocol wrapping `NSWorkspace` frontmost app and lifecycle notifications.
