@@ -70,7 +70,8 @@ final class ScreenGeometryProvider: ScreenProviding, WindowListProviding, @unche
             let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) })
                 ?? NSScreen.main
                 ?? NSScreen.screens.first
-            return Self.geometry(for: screen)
+            let onscreen = Self.listOnScreenWindows()
+            return Self.geometry(for: screen, onscreenWindows: onscreen)
         }
     }
 
@@ -80,7 +81,19 @@ final class ScreenGeometryProvider: ScreenProviding, WindowListProviding, @unche
             let screen = NSScreen.screens.first(where: { NSMouseInRect(cocoaPoint, $0.frame, false) })
                 ?? NSScreen.main
                 ?? NSScreen.screens.first
-            return Self.geometry(for: screen)
+            let onscreen = Self.listOnScreenWindows()
+            return Self.geometry(for: screen, onscreenWindows: onscreen)
+        }
+    }
+
+    func allDisplayGeometries() -> [DisplayMenuBarGeometry] {
+        runOnMainSync {
+            let onscreen = Self.listOnScreenWindows()
+            let screens = NSScreen.screens
+            if screens.isEmpty {
+                return [Self.geometry(for: nil, onscreenWindows: onscreen)]
+            }
+            return screens.map { Self.geometry(for: $0, onscreenWindows: onscreen) }
         }
     }
 
@@ -97,7 +110,15 @@ final class ScreenGeometryProvider: ScreenProviding, WindowListProviding, @unche
     // MARK: - WindowListProviding
 
     func listWindows() -> [WindowSnapshot] {
-        guard let rawList = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+        Self.collectWindowSnapshots(options: [.optionAll])
+    }
+
+    private static func listOnScreenWindows() -> [WindowSnapshot] {
+        collectWindowSnapshots(options: [.optionOnScreenOnly])
+    }
+
+    private static func collectWindowSnapshots(options: CGWindowListOption) -> [WindowSnapshot] {
+        guard let rawList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
 
@@ -140,7 +161,10 @@ final class ScreenGeometryProvider: ScreenProviding, WindowListProviding, @unche
     // MARK: - Display Geometry Extraction
 
     @MainActor
-    private static func geometry(for screen: NSScreen?) -> DisplayMenuBarGeometry {
+    private static func geometry(
+        for screen: NSScreen?,
+        onscreenWindows: [WindowSnapshot]
+    ) -> DisplayMenuBarGeometry {
         guard let screen else {
             return DisplayMenuBarGeometry(
                 displayId: "main",
@@ -160,8 +184,18 @@ final class ScreenGeometryProvider: ScreenProviding, WindowListProviding, @unche
 
         let topLeftBounds = cocoaToTopLeft(screen.frame)
         let rawMenuHeight = Double(max(0, screen.frame.maxY - screen.visibleFrame.maxY))
-        let isFullscreenHidden = rawMenuHeight < 2.0
-        let effectiveMenuBarHeight = isFullscreenHidden ? 30.0 : rawMenuHeight
+        let dockPID = NSRunningApplication
+            .runningApplications(withBundleIdentifier: "com.apple.dock")
+            .first?.processIdentifier ?? -1
+        let barwisePID = ProcessInfo.processInfo.processIdentifier
+        let cgFullscreenOrHidden = CoreBridge().isDisplayFullscreenOrMenuHidden(
+            displayBounds: topLeftBounds,
+            onscreenWindows: onscreenWindows,
+            barwisePID: barwisePID,
+            dockPID: dockPID
+        )
+        let isFullscreenHidden = (rawMenuHeight < 2.0) || cgFullscreenOrHidden
+        let effectiveMenuBarHeight = rawMenuHeight < 2.0 ? 30.0 : rawMenuHeight
 
         var notchRect: BarwiseRect?
         if screen.safeAreaInsets.top > 0,

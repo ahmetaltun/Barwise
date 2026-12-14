@@ -75,6 +75,22 @@ pub enum BarwiseError {
         /// Explanatory message describing what failed during config load/save.
         message: String,
     },
+    /// A persisted or imported file uses an unsupported schema version.
+    #[error("unsupported schema version {found} (supported: {supported}): {message}")]
+    SchemaVersionUnsupported {
+        /// Schema version found in the file.
+        found: u32,
+        /// Highest schema version supported by this build of Barwise.
+        supported: u32,
+        /// Explanatory message guiding the user.
+        message: String,
+    },
+    /// Importing or validating a `.barwise.json` configuration bundle failed.
+    #[error("config import error: {message}")]
+    ConfigImport {
+        /// Explanatory message describing why the import was rejected.
+        message: String,
+    },
     /// An internal error occurred inside the core.
     ///
     /// The input may have been valid; this indicates a bug or an

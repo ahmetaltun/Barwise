@@ -222,3 +222,21 @@ A living registry of mistakes encountered during development and high-severity m
 - **Root Cause:** (1) Over SSH login `zsh`, bare `log` invokes zsh's `log` builtin instead of `/usr/bin/log`; (2) the clean macOS 27 VM has no Xcode Command Line Tools installed, so `/usr/bin/python3` is a stub that prompts to install CLT; (3) IPv6 Neighbor Unreachability Detection (NUD) briefly marks active peers `expired` while probing, and re-running `ndp -an` per sub-command dropped the target mid-suite.
 - **Fix:** Always invoke `/usr/bin/log`, parse JSON inside the VM using stock `/usr/bin/plutil -extract <key> raw -o -` (zero CLT needed), match `bridge100` peers by MAC presence (`$2 ~ /:/ && $4 != "permanent"`), and pin `BARWISE_VM_SSH_HOST` once per `vm-verify.sh` run.
 - **Prevention Rule:** VM-side SSH scripts must use only stock macOS binaries (`/usr/bin/log`, `/usr/bin/plutil`, `/usr/libexec/PlistBuddy`, `awk`, `grep`, `ditto`)—never `python3` or bare `log`—and cache the resolved `bridge100` IPv6 peer for the duration of a multi-step test run.
+
+### M-022 — `NSScreen.visibleFrame` does not reflect native Full-Screen Spaces on macOS 27
+- **Date:** 2026-12-14
+- **Source:** `[VM Test — macOS 27.2.1 (26B131)]`
+- **Area:** `Overlay`
+- **Symptom:** Entering native Full-Screen in Safari left Barwise's `Split Pills` overlay visible on top of Safari's full-screen toolbar.
+- **Root Cause:** `ScreenGeometryProvider` checked only `screen.frame.maxY - screen.visibleFrame.maxY < 2.0`, which still reserves the desktop menu bar band (`30–31pt`) inside native macOS Full-Screen Spaces; additionally, `activeSpaceDidChangeNotification` fires at the start of macOS's ~500ms Space zoom animation before `Window Server` finishes hiding its `layer = 24` menu bar window.
+- **Fix:** Added `barwise-core::geometry::is_display_fullscreen_or_menu_hidden` checking on-screen `CGWindowListCopyWindowInfo([.optionOnScreenOnly])` for full-screen `layer = 0` app windows and absence of `Window Server`'s `layer = 24` menu bar window (excluding Barwise's own PID and `Dock`), paired with a coalesced `550ms` `BarwiseClock` settle recompute on Space/frontmost-app transitions.
+- **Prevention Rule:** Never rely solely on `NSScreen.visibleFrame` for full-screen menu bar detection; always evaluate on-screen `CGWindowList` (excluding Barwise's own PID) and re-check after Space transition animations settle.
+
+### M-023 — macOS `reduceTransparency = 1` paints an opaque `Window Server` `layer = 24` bar covering custom overlays
+- **Date:** 2026-12-14
+- **Source:** `[VM Test — macOS 27.2.1 (26B131)]`
+- **Area:** `Overlay`
+- **Symptom:** Selecting `Split Pills` or other menu bar presets showed no visual change on the Desktop menu bar (even though the overlay was active and became visible the instant Safari hid the menu bar).
+- **Root Cause:** The macOS 27 VM had `com.apple.universalaccess` `reduceTransparency = 1` enabled. Because macOS 27 composites both the menu bar background and glyphs in a single `Window Server` `layer = 24` surface (`L-006`), enabling Reduce Transparency (or "Show menu bar background") fills `layer = 24` opaquely and covers any `layer <= 24` backdrop behind it.
+- **Fix:** Updated the `Reduce Transparency` advisory in `AppearanceSettingsView` and added an actionable warning item directly inside the right-click **Menu Bar Theme** submenu with 1-click links to macOS Display Accessibility and Menu Bar System Settings (without mutating user accessibility settings silently).
+- **Prevention Rule:** Surface a clear, actionable Reduce Transparency / opaque menu bar warning both in Settings and in the Theme submenu whenever `accessibilityDisplayShouldReduceTransparency` is `true`, rather than elevating overlays above `layer = 24` (which dims menu bar icons).

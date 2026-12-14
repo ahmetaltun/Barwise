@@ -33,6 +33,7 @@ final class SecondaryBarViewModel: ObservableObject {
     @Published var inBarDropIndex: Int?
     @Published var draggingItemID: String?
     @Published var needsHorizontalScroll: Bool = false
+    @Published var resolvedTheme: ResolvedBarwiseBarStyle?
 
     var onInvokeItem: ((BarwiseBarItem, BarwisePoint, Bool) -> Void)?
     var onMoveSection: ((BarwiseBarItem, MenuBarSection) -> Void)?
@@ -162,6 +163,10 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
 
     func closePanel() {
         panel?.orderOut(nil)
+    }
+
+    func applyResolvedTheme(_ resolved: ResolvedBarwiseBarStyle) {
+        viewModel.resolvedTheme = resolved
     }
 
     /// Presents a native `NSMenu` mirrored from `AXMenu` right underneath `anchorPoint` (`2.2` / `B5`).
@@ -306,10 +311,30 @@ private struct BarwiseBarView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .barwiseLiquidGlassBackground(cornerRadius: 14)
+        .background {
+            if let resolved = model.resolvedTheme, !resolved.useNativeLiquidGlass {
+                MenuBarPillSurface(
+                    fill: resolved.style.fill,
+                    shape: .rounded,
+                    cornerRadius: CGFloat(resolved.style.cornerRadiusPt),
+                    borderWidth: CGFloat(resolved.style.borderWidthPt),
+                    borderColor: resolved.style.borderColor.swiftUIColor,
+                    shadowRadius: 0,
+                    shadowOpacity: 0
+                )
+            } else {
+                barwiseNativeGlassBackdrop
+            }
+        }
         .onHover { hovering in
             model.onPointerHoverChanged?(hovering)
         }
+    }
+
+    @ViewBuilder
+    private var barwiseNativeGlassBackdrop: some View {
+        Color.clear
+            .barwiseLiquidGlassBackground(cornerRadius: 14)
     }
 
     private func tileRow(cfg: BarwiseBarConfig, spacing: CGFloat, tileWidth: CGFloat) -> some View {

@@ -14,6 +14,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let globalEventMonitor = GlobalEventTapMonitor()
     private let hotkeyManager = CarbonHotkeyManager()
     private let signalHandler = TerminationSignalHandler()
+    private let appearanceObserver = SystemAppearanceObserver()
 
     private let plistProbeController = PlistProbeController()
     private let overlayProbeController = OverlayProbeController()
@@ -22,6 +23,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var visibilityCoordinator: VisibilityCoordinator?
     private var frontmostCoordinator: FrontmostAppCoordinator?
     private var presentationCoordinator: PresentationCoordinator?
+    private var overlayCoordinator: OverlayCoordinator?
 
     private var secondaryBarCoordinator: SecondaryBarCoordinator?
     private var itemInvocationCoordinator: ItemInvocationCoordinator?
@@ -32,18 +34,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var secondaryBarPanelController: SecondaryBarPanelController?
     private var dragDropOverlayController: DragDropOverlayController?
     private var searchPaletteController: SearchPaletteController?
-    private var controlWindowController: Phase1ControlWindowController?
+    private var menuBarOverlayController: MenuBarOverlayController?
+    private var settingsWindowController: BarwiseSettingsWindowController?
 
     private var statusItem: NSStatusItem?
     private var wasHoveringAnchorIcon = false
     private var wasSearchPaletteVisible = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logger.info("Barwise launched (Phase 2: Barwise Bar, AX Mirroring, ⌘-Drag & Quick Search)")
+        logger.info("Barwise launched (Phase 3: Menu Bar Styling, Presets, Barwise Bar Theming & Settings)")
 
         let supportDir = Self.applicationSupportDirectory()
         let configPath = supportDir.appendingPathComponent("layout-state.json").path
         let journalPath = supportDir.appendingPathComponent("recovery-journal.json").path
+        let appearancePath = supportDir.appendingPathComponent("appearance-state.json").path
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = item
@@ -83,6 +87,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let presentation = PresentationCoordinator(
             signalProvider: presentationSignalProvider,
             visibility: visibility
+        )
+        let overlay = OverlayCoordinator(
+            core: coreBridge,
+            visibility: visibility,
+            accessibility: accessibilityBridge,
+            screens: screens,
+            appearanceObserver: appearanceObserver,
+            appearancePath: appearancePath
         )
 
         let nameResolver: (String) -> String = { appID in
@@ -137,9 +149,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             coordinator: search,
             screens: screens
         )
-        let inspector = Phase1ControlWindowController(
+        let menuBarOverlays = MenuBarOverlayController(coordinator: overlay)
+        let settingsWindow = BarwiseSettingsWindowController(
             visibility: visibility,
             presentation: presentation,
+            overlay: overlay,
             fileAccess: fileAccessManager,
             accessibility: accessibilityBridge
         )
@@ -147,6 +161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         visibilityCoordinator = visibility
         frontmostCoordinator = frontmost
         presentationCoordinator = presentation
+        overlayCoordinator = overlay
         secondaryBarCoordinator = secondaryBar
         itemInvocationCoordinator = invocation
         hoverClickController = hoverClick
@@ -155,7 +170,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         secondaryBarPanelController = barPanel
         dragDropOverlayController = dragOverlay
         searchPaletteController = searchPalette
-        controlWindowController = inspector
+        menuBarOverlayController = menuBarOverlays
+        settingsWindowController = settingsWindow
 
         // Wire reactive bridges cleanly
         secondaryBar.onPresentationChanged = { [weak self] in
@@ -193,14 +209,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.wasSearchPaletteVisible = nowVisible
         }
-        inspector.model.onOpenQuickSearch = { [weak search] in
+        settingsWindow.model.onOpenQuickSearch = { [weak search] in
             search?.open()
         }
-        inspector.model.onRebuildBoundsCache = { [weak self] in
+        settingsWindow.model.onRebuildBoundsCache = { [weak self] in
             self?.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
         }
-        inspector.model.onHotkeysChanged = { [weak self] in
+        settingsWindow.model.onHotkeysChanged = { [weak self] in
             self?.registerConfiguredHotkeys()
+        }
+        settingsWindow.model.onOpenOverlayProbeHUD = { [weak self] in
+            self?.overlayProbeController.toggleHUD()
+        }
+        settingsWindow.model.onExportSanitizedPlists = { [weak self] in
+            self?.plistProbeController.runProbe()
+        }
+        settingsWindow.model.onRunUniFFIRoundTrip = { [weak self] in
+            self?.runRoundTripCheck(nil)
+        }
+        settingsWindow.model.onCopyLogCommand = { [weak self] in
+            self?.copyLogCommand(nil)
+        }
+
+        overlay.onOverlaysChanged = { [weak menuBarOverlays] in
+            menuBarOverlays?.syncOverlays()
+        }
+        overlay.onBarwiseBarThemeChanged = { [weak barPanel, weak overlay] in
+            guard let overlay else { return }
+            barPanel?.applyResolvedTheme(overlay.resolvedBarwiseBarStyle)
+        }
+        overlay.onAppearanceStateChanged = { [weak self] in
+            if self?.settingsWindowController?.isVisible == true {
+                self?.settingsWindowController?.model.syncFromCoordinators()
+            }
+        }
+        frontmost.onFrontmostAppChanged = { [weak self] _ in
+            guard let self else { return }
+            if self.overlayCoordinator?.config.menuBarStylingEnabled == true {
+                // Re-evaluate full-screen space state and refresh AX menu frames for Split Pills.
+                self.overlayCoordinator?.scheduleSpaceTransitionRecompute()
+                if self.overlayCoordinator?.activeMenuBarStyle.shape == .split {
+                    self.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+                }
+            }
         }
 
         // Background AX snapshot updates refresh UI & cached bounds instantaneously on @MainActor (M-017).
@@ -214,6 +265,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
                 if self.searchCoordinator?.isVisible == true {
                     self.searchCoordinator?.rebuildIndexAndSearch()
+                }
+                if self.overlayCoordinator?.config.menuBarStylingEnabled == true,
+                   self.overlayCoordinator?.activeMenuBarStyle.shape == .split
+                {
+                    self.overlayCoordinator?.recompute()
                 }
             }
         }
@@ -235,9 +291,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.refreshStatusIcon()
             self.syncPriorityBundleIDs()
             self.secondaryBarCoordinator?.syncFromVisibility()
+            self.overlayCoordinator?.recompute()
             self.updateMouseMovedTracking()
-            if self.controlWindowController?.isVisible == true {
-                self.controlWindowController?.model.syncFromCoordinators()
+            if self.settingsWindowController?.isVisible == true {
+                self.settingsWindowController?.model.syncFromCoordinators()
             }
             if self.visibilityCoordinator?.transientRevealTarget != nil {
                 // During transient reveal, refresh background AX snapshot so the newly revealed frame is found fast.
@@ -257,6 +314,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         visibility.start()
         frontmost.start()
         presentation.start()
+        overlay.start()
+        barPanel.applyResolvedTheme(overlay.resolvedBarwiseBarStyle)
         syncPriorityBundleIDs()
         accessibilityBridge.scheduleBackgroundSnapshotRefresh()
         registerConfiguredHotkeys()
@@ -280,6 +339,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         secondaryBarPanelController?.closePanel()
         dragDropOverlayController?.closeAll()
         searchPaletteController?.closePalette()
+        menuBarOverlayController?.closeAllOverlays()
+        overlayCoordinator?.stop()
         overlayProbeController.closeAllOverlays()
         presentationCoordinator?.stop()
         frontmostCoordinator?.stop()
@@ -482,13 +543,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quickSearch.target = self
         menu.addItem(quickSearch)
 
-        let openInspector = NSMenuItem(
-            title: "Open Barwise Inspector & Triggers...",
-            action: #selector(openInspectorWindow(_:)),
+        let openSettings = NSMenuItem(
+            title: "Barwise Settings...",
+            action: #selector(openSettingsWindow(_:)),
             keyEquivalent: ","
         )
-        openInspector.target = self
-        menu.addItem(openInspector)
+        openSettings.target = self
+        menu.addItem(openSettings)
+
+        // Compact 1-click Theme Preset switcher (C6 / 3.2)
+        let themeItem = NSMenuItem(title: "Menu Bar Theme", action: nil, keyEquivalent: "")
+        let themeMenu = NSMenu(title: "Menu Bar Theme")
+
+        let stylingEnabled = overlayCoordinator?.config.menuBarStylingEnabled ?? false
+        let activeThemeID = overlayCoordinator?.config.activeThemeId
+
+        if overlayCoordinator?.isReduceTransparencyEnabled == true {
+            let warnItem = NSMenuItem(
+                title: "⚠ Reduce Transparency is ON (hides overlays)",
+                action: #selector(openDisplayAccessibilitySettings(_:)),
+                keyEquivalent: ""
+            )
+            warnItem.target = self
+            themeMenu.addItem(warnItem)
+            themeMenu.addItem(.separator())
+        }
+
+        let offItem = NSMenuItem(
+            title: "Off (Native macOS)",
+            action: #selector(disableMenuBarTheme(_:)),
+            keyEquivalent: ""
+        )
+        offItem.state = stylingEnabled ? .off : .on
+        offItem.target = self
+        themeMenu.addItem(offItem)
+        themeMenu.addItem(.separator())
+
+        if let presets = overlayCoordinator?.builtinPresets {
+            for preset in presets {
+                let item = NSMenuItem(
+                    title: preset.name,
+                    action: #selector(selectThemePreset(_:)),
+                    keyEquivalent: ""
+                )
+                item.representedObject = preset.id
+                item.state = (stylingEnabled && activeThemeID == preset.id) ? .on : .off
+                item.target = self
+                themeMenu.addItem(item)
+            }
+        }
+
+        if let customThemes = overlayCoordinator?.config.customThemes, !customThemes.isEmpty {
+            themeMenu.addItem(.separator())
+            for custom in customThemes {
+                let item = NSMenuItem(
+                    title: custom.name,
+                    action: #selector(selectThemePreset(_:)),
+                    keyEquivalent: ""
+                )
+                item.representedObject = custom.id
+                item.state = (stylingEnabled && activeThemeID == custom.id) ? .on : .off
+                item.target = self
+                themeMenu.addItem(item)
+            }
+        }
+
+        themeMenu.addItem(.separator())
+        let customizeItem = NSMenuItem(
+            title: "Customize Appearance...",
+            action: #selector(openAppearanceSettings(_:)),
+            keyEquivalent: ""
+        )
+        customizeItem.target = self
+        themeMenu.addItem(customizeItem)
+
+        themeItem.submenu = themeMenu
+        menu.addItem(themeItem)
 
         let isRevealed = visibilityCoordinator?.engineState.isRevealed ?? false
         let revealModeLabel = (visibilityCoordinator?.activeDisplayRevealMode() == .inlineExpand)
@@ -632,8 +762,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         searchCoordinator?.open()
     }
 
-    @objc private func openInspectorWindow(_ sender: Any?) {
-        controlWindowController?.showOrFocus()
+    @objc private func openSettingsWindow(_ sender: Any?) {
+        settingsWindowController?.showOrFocus()
+    }
+
+    @objc private func openAppearanceSettings(_ sender: Any?) {
+        settingsWindowController?.showOrFocus(tab: .appearance)
+    }
+
+    @objc private func openDisplayAccessibilitySettings(_ sender: Any?) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?Seeing_Display") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func disableMenuBarTheme(_ sender: Any?) {
+        try? overlayCoordinator?.setStylingEnabled(false)
+    }
+
+    @objc private func selectThemePreset(_ sender: NSMenuItem) {
+        guard let themeID = sender.representedObject as? String else { return }
+        try? overlayCoordinator?.selectTheme(id: themeID, enableStyling: true)
     }
 
     @objc private func toggleRevealAction(_ sender: Any?) {

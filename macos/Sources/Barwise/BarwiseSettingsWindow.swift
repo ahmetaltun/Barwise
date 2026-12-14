@@ -1,11 +1,44 @@
 import AppKit
 import BarwiseKit
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// Observable SwiftUI bridge over `VisibilityCoordinator` & `PresentationCoordinator`
-/// for the compact Phase 1 Engine Inspector window (Decision 6).
+/// Sidebar navigation tabs for the native macOS Barwise Settings window.
+enum BarwiseSettingsTab: String, CaseIterable, Identifiable, Hashable {
+    case generalAndBackup
+    case menuBarLayout
+    case barwiseBarAndTriggers
+    case appearance
+    case diagnostics
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .generalAndBackup: return "General & Backup"
+        case .menuBarLayout: return "Menu Bar Layout"
+        case .barwiseBarAndTriggers: return "Barwise Bar & Triggers"
+        case .appearance: return "Appearance"
+        case .diagnostics: return "Diagnostics"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .generalAndBackup: return "gearshape"
+        case .menuBarLayout: return "menubar.rectangle"
+        case .barwiseBarAndTriggers: return "rectangle.dock"
+        case .appearance: return "paintbrush"
+        case .diagnostics: return "wrench.and.screwdriver"
+        }
+    }
+}
+
+/// Observable SwiftUI bridge over `VisibilityCoordinator`, `PresentationCoordinator`,
+/// and `OverlayCoordinator` powering the vertical-sidebar Barwise Settings window.
 @MainActor
-final class Phase1InspectorModel: ObservableObject {
+final class BarwiseSettingsModel: ObservableObject {
+    @Published var selectedTab: BarwiseSettingsTab = .appearance
     @Published var isAccessibilityTrusted = false
     @Published var hasControlCenterGrant = false
     @Published var hasMenuBarLayoutGrant = false
@@ -25,6 +58,7 @@ final class Phase1InspectorModel: ObservableObject {
     @Published var stallDetectedTargets: [String] = []
     @Published var lastErrorMessage: String?
     @Published var recoveryNotice: String?
+    @Published var backupNotice: String?
 
     // Phase 2 live settings & trigger controls
     @Published var barwiseBarConfig: BarwiseBarConfig = BarwiseBarConfig(
@@ -44,26 +78,43 @@ final class Phase1InspectorModel: ObservableObject {
     )
     @Published var hotkeys: [HotkeyBinding] = []
 
+    // Phase 3 appearance & overlay diagnostics
+    @Published var appearanceConfig: AppearanceConfig
+    @Published var builtinPresets: [MenuBarTheme] = []
+    @Published var isSystemDarkMode: Bool = false
+    @Published var isReduceTransparencyEnabled: Bool = false
+    @Published var activeThemeDisplayName: String = "Off (Native macOS)"
+    @Published var activeOverlaySummary: String = "0 active overlays"
+
     var onOpenQuickSearch: (() -> Void)?
     var onRebuildBoundsCache: (() -> Void)?
     var onHotkeysChanged: (() -> Void)?
+    var onOpenOverlayProbeHUD: (() -> Void)?
+    var onExportSanitizedPlists: (() -> Void)?
+    var onRunUniFFIRoundTrip: (() -> Void)?
+    var onCopyLogCommand: (() -> Void)?
 
     private let visibility: VisibilityCoordinator
     private let presentation: PresentationCoordinator
+    private let overlay: OverlayCoordinator
     private let fileAccess: FileAccessManager
     private let accessibility: AccessibilityBridge
 
     init(
         visibility: VisibilityCoordinator,
         presentation: PresentationCoordinator,
+        overlay: OverlayCoordinator,
         fileAccess: FileAccessManager,
         accessibility: AccessibilityBridge
     ) {
         self.visibility = visibility
         self.presentation = presentation
+        self.overlay = overlay
         self.fileAccess = fileAccess
         self.accessibility = accessibility
         self.systemControls = visibility.core.allSystemControls()
+        self.appearanceConfig = overlay.config
+        self.builtinPresets = overlay.builtinPresets
         syncFromCoordinators()
     }
 
@@ -84,12 +135,24 @@ final class Phase1InspectorModel: ObservableObject {
         preferredPositions = visibility.preferredPositions.sorted { $0.position < $1.position }
         journalSnapshot = visibility.journalSnapshot
         stallDetectedTargets = visibility.stallDetectedTargets
-        lastErrorMessage = visibility.lastErrorMessage
+        lastErrorMessage = overlay.lastErrorMessage ?? visibility.lastErrorMessage
         recoveryNotice = visibility.recoveryNotice
+        backupNotice = overlay.lastBackupNotice
         barwiseBarConfig = visibility.config.barwiseBar
         emptySpaceTriggers = visibility.config.emptySpaceTriggers
         hotkeys = visibility.config.hotkeys
+
+        appearanceConfig = overlay.config
+        builtinPresets = overlay.builtinPresets
+        isSystemDarkMode = overlay.isDarkMode
+        isReduceTransparencyEnabled = overlay.isReduceTransparencyEnabled
+        activeThemeDisplayName = overlay.activeThemeDisplayName()
+
+        let visibleOverlays = overlay.renderPlans.filter(\.isVisible).count
+        activeOverlaySummary = "\(visibleOverlays) / \(overlay.renderPlans.count) display(s) styled — \(activeThemeDisplayName)"
     }
+
+    // MARK: - Permissions & Core Actions
 
     func requestAccessibility() {
         _ = accessibility.isTrusted(prompt: true)
@@ -110,8 +173,11 @@ final class Phase1InspectorModel: ObservableObject {
 
     func refresh() {
         visibility.refreshAndReconcile()
+        overlay.recompute()
         syncFromCoordinators()
     }
+
+    // MARK: - Layout & Rules
 
     func section(for target: VisibilityTarget) -> MenuBarSection {
         if let rule = visibility.config.rules.first(where: { $0.target == target }) {
@@ -136,6 +202,7 @@ final class Phase1InspectorModel: ObservableObject {
     func setSection(_ section: MenuBarSection, for target: VisibilityTarget) {
         do {
             try visibility.updateSection(target: target, section: section)
+            lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
@@ -145,6 +212,7 @@ final class Phase1InspectorModel: ObservableObject {
     func setShowWhileFrontmost(_ enabled: Bool, for target: VisibilityTarget) {
         do {
             try visibility.updateShowWhileFrontmost(target: target, enabled: enabled)
+            lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
@@ -154,6 +222,7 @@ final class Phase1InspectorModel: ObservableObject {
     func setNewAppDefault(_ rule: NewAppDefault) {
         do {
             try visibility.updateNewAppDefault(rule)
+            lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
@@ -163,25 +232,17 @@ final class Phase1InspectorModel: ObservableObject {
     func setMainRevealMode(_ mode: RevealMode) {
         do {
             try visibility.updateDisplayRevealMode(displayID: visibility.activeDisplayID, mode: mode)
+            lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
         syncFromCoordinators()
     }
 
-    func togglePaused() {
-        visibility.dispatch(.setPaused(paused: !visibility.engineState.isPaused))
-        syncFromCoordinators()
-    }
-
-    func togglePresentation() {
-        presentation.toggleManualPresentation()
-        syncFromCoordinators()
-    }
-
     func setAutoPresentation(_ enabled: Bool) {
         do {
             try presentation.setAutoPresentationEnabled(enabled)
+            lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
@@ -191,9 +252,21 @@ final class Phase1InspectorModel: ObservableObject {
     func setAutoResync(_ enabled: Bool) {
         do {
             try visibility.updateAutoResyncOnStall(enabled)
+            lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
+        syncFromCoordinators()
+    }
+
+    func togglePresentation() {
+        presentation.toggleManualPresentation()
+        syncFromCoordinators()
+    }
+
+    func togglePaused() {
+        visibility.dispatch(.setPaused(paused: !visibility.engineState.isPaused))
+        overlay.recompute()
         syncFromCoordinators()
     }
 
@@ -204,6 +277,7 @@ final class Phase1InspectorModel: ObservableObject {
 
     func restoreAll() {
         _ = visibility.restoreAllAndCloseJournal(pauseAfter: true)
+        overlay.recompute()
         syncFromCoordinators()
     }
 
@@ -212,9 +286,11 @@ final class Phase1InspectorModel: ObservableObject {
         syncFromCoordinators()
     }
 
-    func updateBarwiseBar(_ transform: (inout BarwiseBarConfig) -> Void) {
+    // MARK: - Phase 2 Barwise Bar & Triggers
+
+    func updateBarwiseBar(_ mutate: (inout BarwiseBarConfig) -> Void) {
         var next = visibility.config.barwiseBar
-        transform(&next)
+        mutate(&next)
         do {
             try visibility.updateBarwiseBarConfig(next)
             lastErrorMessage = nil
@@ -224,9 +300,9 @@ final class Phase1InspectorModel: ObservableObject {
         syncFromCoordinators()
     }
 
-    func updateEmptySpaceTriggers(_ transform: (inout EmptySpaceTriggerConfig) -> Void) {
+    func updateEmptySpaceTriggers(_ mutate: (inout EmptySpaceTriggerConfig) -> Void) {
         var next = visibility.config.emptySpaceTriggers
-        transform(&next)
+        mutate(&next)
         do {
             try visibility.updateEmptySpaceTriggers(next)
             lastErrorMessage = nil
@@ -281,16 +357,10 @@ final class Phase1InspectorModel: ObservableObject {
         syncFromCoordinators()
     }
 
-    func openQuickSearch() {
-        onOpenQuickSearch?()
-    }
-
-    func rebuildBoundsCache() {
-        onRebuildBoundsCache?()
-    }
+    func openQuickSearch() { onOpenQuickSearch?() }
+    func rebuildBoundsCache() { onRebuildBoundsCache?() }
 
     func nudgeSlotLeft(at index: Int) {
-        // Ascending by position: index+1 is further LEFT (larger distance from right edge).
         guard index >= 0, index + 1 < preferredPositions.count else { return }
         let moved = preferredPositions[index].key
         let rightNeighbor = preferredPositions[index + 1].key
@@ -301,6 +371,7 @@ final class Phase1InspectorModel: ObservableObject {
                 rightNeighbor: rightNeighbor,
                 leftNeighbor: leftNeighbor
             )
+            lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
@@ -308,7 +379,6 @@ final class Phase1InspectorModel: ObservableObject {
     }
 
     func nudgeSlotRight(at index: Int) {
-        // Ascending by position: index-1 is further RIGHT (smaller distance from right edge).
         guard index > 0, index < preferredPositions.count else { return }
         let moved = preferredPositions[index].key
         let leftNeighbor = preferredPositions[index - 1].key
@@ -319,6 +389,128 @@ final class Phase1InspectorModel: ObservableObject {
                 rightNeighbor: rightNeighbor,
                 leftNeighbor: leftNeighbor
             )
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators()
+    }
+
+    // MARK: - Phase 3 Appearance & Backup (.barwise.json)
+
+    func setMenuBarStylingEnabled(_ enabled: Bool) {
+        do {
+            try overlay.setStylingEnabled(enabled)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators()
+    }
+
+    func selectTheme(id: String) {
+        do {
+            try overlay.selectTheme(id: id, enableStyling: true)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators()
+    }
+
+    func styleForEditing(darkMode: Bool) -> MenuBarStyle {
+        overlay.styleForEditing(darkMode: darkMode)
+    }
+
+    func contrastForEditing(darkMode: Bool) -> ContrastEvaluation {
+        overlay.contrastForEditing(darkMode: darkMode)
+    }
+
+    func relativeLuminance(_ style: MenuBarStyle) -> Double {
+        let eval = overlay.core.evaluateMenuBarContrast(style: style, isDarkMode: isSystemDarkMode)
+        return overlay.core.relativeLuminance(eval.effectiveBackground)
+    }
+
+    func updateActiveStyle(darkMode: Bool, style: MenuBarStyle) {
+        do {
+            try overlay.updateActiveStyle(forDarkMode: darkMode, style: style)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators()
+    }
+
+    func saveCurrentAsCustomTheme(name: String) {
+        do {
+            try overlay.saveCurrentAsCustomTheme(name: name)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators()
+    }
+
+    func deleteCustomTheme(id: String) {
+        do {
+            try overlay.deleteCustomTheme(id: id)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators()
+    }
+
+    func updateBarwiseBarTheme(mode: BarwiseBarThemeMode, customTheme: CustomBarwiseBarTheme) {
+        do {
+            try overlay.updateBarwiseBarTheme(mode: mode, customTheme: customTheme)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators()
+    }
+
+    func exportConfigBundleInteractive() {
+        do {
+            let json = try overlay.exportBundleJSON()
+            let panel = NSSavePanel()
+            panel.title = "Export Barwise Configuration"
+            panel.message = "Save layout rules, triggers, presets, and custom themes as a schema-versioned .barwise.json file."
+            panel.nameFieldStringValue = "Barwise-Backup.barwise.json"
+            panel.allowedContentTypes = [.json]
+            panel.canCreateDirectories = true
+
+            NSApp.activate()
+            guard panel.runModal() == .OK, let destination = panel.url else { return }
+            try json.write(to: destination, atomically: true, encoding: .utf8)
+            backupNotice = "Exported backup to \(destination.lastPathComponent)."
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+    }
+
+    func importConfigBundleInteractive(mode: ImportMode) {
+        let panel = NSOpenPanel()
+        panel.title = mode == .fullConfig ? "Import Full Barwise Config" : "Import Barwise Themes Only"
+        panel.message = mode == .fullConfig
+            ? "Select a .barwise.json file to restore layout rules, triggers, and appearance themes."
+            : "Select a .barwise.json file to import appearance settings and custom themes without changing your layout rules."
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+
+        NSApp.activate()
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let payload = try String(contentsOf: url, encoding: .utf8)
+            let result = try overlay.importBundleJSON(payload, mode: mode)
+            if mode == .fullConfig {
+                onHotkeysChanged?()
+            }
+            backupNotice = result.summary
+            lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
@@ -326,21 +518,23 @@ final class Phase1InspectorModel: ObservableObject {
     }
 }
 
-/// Hosts the compact SwiftUI Phase 1 Engine Inspector window for VM verification (1.5).
+/// Hosts the native macOS vertical-sidebar Barwise Settings window.
 @MainActor
-final class Phase1ControlWindowController {
+final class BarwiseSettingsWindowController {
     private var window: NSWindow?
-    let model: Phase1InspectorModel
+    let model: BarwiseSettingsModel
 
     init(
         visibility: VisibilityCoordinator,
         presentation: PresentationCoordinator,
+        overlay: OverlayCoordinator,
         fileAccess: FileAccessManager,
         accessibility: AccessibilityBridge
     ) {
-        self.model = Phase1InspectorModel(
+        self.model = BarwiseSettingsModel(
             visibility: visibility,
             presentation: presentation,
+            overlay: overlay,
             fileAccess: fileAccess,
             accessibility: accessibility
         )
@@ -350,7 +544,10 @@ final class Phase1ControlWindowController {
         window?.isVisible ?? false
     }
 
-    func showOrFocus() {
+    func showOrFocus(tab: BarwiseSettingsTab? = nil) {
+        if let tab {
+            model.selectedTab = tab
+        }
         model.syncFromCoordinators()
 
         if let existing = window {
@@ -359,11 +556,12 @@ final class Phase1ControlWindowController {
             return
         }
 
-        let view = Phase1InspectorView(model: model)
+        let view = BarwiseSettingsRootView(model: model)
         let hosting = NSHostingController(rootView: view)
         let win = NSWindow(contentViewController: hosting)
-        win.title = "Barwise — Engine & Phase 2 Inspector (Build P2.0-r8)"
-        win.setContentSize(NSSize(width: 780, height: 610))
+        win.title = "Barwise Settings"
+        win.setContentSize(NSSize(width: 880, height: 640))
+        win.minSize = NSSize(width: 760, height: 540)
         win.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         win.center()
         win.isReleasedWhenClosed = false
@@ -374,107 +572,77 @@ final class Phase1ControlWindowController {
     }
 }
 
-private struct Phase1InspectorView: View {
-    @ObservedObject var model: Phase1InspectorModel
-    @State private var selectedTab = 0
+// MARK: - Vertical-Sidebar Settings View
+
+private struct BarwiseSettingsRootView: View {
+    @ObservedObject var model: BarwiseSettingsModel
+    @State private var layoutSubTab: Int = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            permissionsBar
-            statusBanner
+        HStack(spacing: 0) {
+            sidebarRail
+            Divider()
+            detailPane
+        }
+        .frame(minWidth: 760, minHeight: 540)
+    }
 
-            Picker("", selection: $selectedTab) {
-                Text("Apps (\(model.discoveredApps.count))").tag(0)
-                Text("System Controls").tag(1)
-                Text("Positions (\(model.preferredPositions.count))").tag(2)
-                Text("Rules & Journal").tag(3)
-                Text("Barwise Bar & Triggers").tag(4)
+    private var sidebarRail: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "menubar.rectangle")
+                    .font(.title3)
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Barwise")
+                        .font(.headline)
+                    Text(model.isPaused ? "Paused" : (model.isPresentationActive ? "Presentation" : "Active"))
+                        .font(.caption2)
+                        .foregroundStyle(model.isPaused ? .orange : .secondary)
+                }
             }
-            .pickerStyle(.segmented)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 14)
+
+            List(BarwiseSettingsTab.allCases, selection: $model.selectedTab) { tab in
+                Label(tab.title, systemImage: tab.symbolName)
+                    .tag(tab)
+                    .padding(.vertical, 3)
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+        }
+        .frame(width: 215)
+        .background(.regularMaterial)
+    }
+
+    private var detailPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if model.lastErrorMessage != nil || model.recoveryNotice != nil || model.backupNotice != nil || !model.stallDetectedTargets.isEmpty {
+                noticesHeader
+                Divider()
+            }
 
             Group {
-                switch selectedTab {
-                case 0:
-                    appsTab
-                case 1:
-                    systemControlsTab
-                case 2:
-                    positionsTab
-                case 3:
-                    rulesAndJournalTab
-                default:
-                    phase2BarAndTriggersTab
+                switch model.selectedTab {
+                case .generalAndBackup:
+                    generalAndBackupTab
+                case .menuBarLayout:
+                    menuBarLayoutTab
+                case .barwiseBarAndTriggers:
+                    barwiseBarAndTriggersTab
+                case .appearance:
+                    AppearanceSettingsView(model: model)
+                case .diagnostics:
+                    diagnosticsTab
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(16)
-        .frame(minWidth: 740, minHeight: 540)
     }
 
-    private var permissionsBar: some View {
-        HStack(spacing: 10) {
-            permissionPill(title: "Accessibility", granted: model.isAccessibilityTrusted) {
-                model.requestAccessibility()
-            }
-            permissionPill(title: "controlcenter.plist", granted: model.hasControlCenterGrant) {
-                model.grantSpecificPlist(.controlCenter)
-            }
-            permissionPill(title: "MenuBar.plist", granted: model.hasMenuBarLayoutGrant) {
-                model.grantSpecificPlist(.menuBarLayout)
-            }
-
-            Spacer()
-
-            if !model.hasControlCenterGrant || !model.hasMenuBarLayoutGrant {
-                Button("Grant Missing") { model.grantPlistAccess() }
-            }
-            Button("Refresh") { model.refresh() }
-        }
-    }
-
-    private func permissionPill(title: String, granted: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                    .foregroundStyle(granted ? .green : .orange)
-                Text(title)
-                    .font(.caption)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(.quaternary.opacity(0.5), in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .help("Click to grant or re-grant \(title)")
-    }
-
-    @ViewBuilder
-    private var statusBanner: some View {
+    private var noticesHeader: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Button(model.isPaused ? "Resume Barwise" : "Pause Barwise") {
-                    model.togglePaused()
-                }
-                Button(model.isManualPresentation ? "Presentation: ON" : "Presentation: OFF") {
-                    model.togglePresentation()
-                }
-                Button(model.isInlineRevealed ? "Conceal Revealed" : "Toggle Reveal") {
-                    model.toggleInlineReveal(includeAlwaysHidden: false)
-                }
-                Button("Reveal + Always Hidden (⌥)") {
-                    model.toggleInlineReveal(includeAlwaysHidden: true)
-                }
-                Button("Quick Search") {
-                    model.openQuickSearch()
-                }
-                Spacer()
-                Button("Restore All") {
-                    model.restoreAll()
-                }
-                .tint(.red)
-            }
-
             if !model.stallDetectedTargets.isEmpty {
                 HStack {
                     Image(systemName: "exclamationmark.octagon.fill")
@@ -484,25 +652,154 @@ private struct Phase1InspectorView: View {
                     Spacer()
                     Button("Re-sync Menu Bar") { model.resyncMenuBar() }
                 }
-                .padding(8)
-                .background(.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
             }
-
+            if let backup = model.backupNotice {
+                HStack {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text(backup)
+                        .font(.caption)
+                }
+            }
             if let notice = model.recoveryNotice {
                 Text("Recovery: \(notice)")
                     .font(.caption)
                     .foregroundStyle(.blue)
             }
-
             if let err = model.lastErrorMessage {
                 Text("Error: \(err)")
                     .font(.caption)
                     .foregroundStyle(.red)
             }
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(Color.secondary.opacity(0.06))
     }
 
-    private var appsTab: some View {
+    // MARK: - Tab 1: General & Backup
+
+    private var generalAndBackupTab: some View {
+        Form {
+            SwiftUI.Section("Permissions") {
+                HStack(spacing: 10) {
+                    permissionPill(title: "Accessibility", granted: model.isAccessibilityTrusted) {
+                        model.requestAccessibility()
+                    }
+                    permissionPill(title: "controlcenter.plist", granted: model.hasControlCenterGrant) {
+                        model.grantSpecificPlist(.controlCenter)
+                    }
+                    permissionPill(title: "MenuBar.plist", granted: model.hasMenuBarLayoutGrant) {
+                        model.grantSpecificPlist(.menuBarLayout)
+                    }
+                    Spacer()
+                    if !model.hasControlCenterGrant || !model.hasMenuBarLayoutGrant {
+                        Button("Grant Missing") { model.grantPlistAccess() }
+                    }
+                    Button("Refresh") { model.refresh() }
+                }
+            }
+
+            SwiftUI.Section("Quick Controls") {
+                HStack(spacing: 10) {
+                    Button(model.isPaused ? "Resume Barwise" : "Pause Barwise") {
+                        model.togglePaused()
+                    }
+                    Button(model.isManualPresentation ? "Presentation: ON" : "Presentation: OFF") {
+                        model.togglePresentation()
+                    }
+                    Button(model.isInlineRevealed ? "Conceal Revealed" : "Toggle Reveal") {
+                        model.toggleInlineReveal(includeAlwaysHidden: false)
+                    }
+                    Button("Quick Search") {
+                        model.openQuickSearch()
+                    }
+                }
+
+                Toggle(
+                    "Auto-Presentation on Display Mirroring / Screen Sharing (D3)",
+                    isOn: Binding(
+                        get: { model.isAutoPresentationEnabled },
+                        set: { model.setAutoPresentation($0) }
+                    )
+                )
+
+                Toggle(
+                    "Auto Re-sync MenuBarAgent on Stall (rate-limited 1 / 30s)",
+                    isOn: Binding(
+                        get: { model.isAutoResyncEnabled },
+                        set: { model.setAutoResync($0) }
+                    )
+                )
+            }
+
+            SwiftUI.Section("Backup & Restore (.barwise.json — D5)") {
+                Text("Export or import a schema-versioned .barwise.json bundle. Importing preserves rules for apps that are not currently installed.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 10) {
+                    Button("Export .barwise.json...") {
+                        model.exportConfigBundleInteractive()
+                    }
+                    Button("Import Full Config...") {
+                        model.importConfigBundleInteractive(mode: .fullConfig)
+                    }
+                    Button("Import Themes Only...") {
+                        model.importConfigBundleInteractive(mode: .themesOnly)
+                    }
+                }
+            }
+
+            SwiftUI.Section("Safety & Crash-Recovery Journal") {
+                if let snap = model.journalSnapshot {
+                    LabeledContent("Journal Status", value: snap.status == .open ? "Open (active mutations)" : "Cleanly Closed")
+                    LabeledContent("Tracked Baseline Entries", value: "\(snap.entryCount)")
+                    LabeledContent("Recent Crash Recoveries (60s)", value: "\(snap.recentCrashCount)")
+                } else {
+                    Text("No journal loaded yet.")
+                        .foregroundStyle(.secondary)
+                }
+
+                Button("Emergency: Restore All Menu Bar Items") {
+                    model.restoreAll()
+                }
+                .tint(.red)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Tab 2: Menu Bar Layout
+
+    private var menuBarLayoutTab: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Picker("", selection: $layoutSubTab) {
+                    Text("Apps (\(model.discoveredApps.count))").tag(0)
+                    Text("System Controls").tag(1)
+                    Text("Order (\(model.preferredPositions.count))").tag(2)
+                    Text("Rules").tag(3)
+                }
+                .pickerStyle(.segmented)
+
+                Button("Refresh") { model.refresh() }
+            }
+            .padding([.top, .horizontal], 16)
+
+            Group {
+                switch layoutSubTab {
+                case 0: appsList
+                case 1: systemControlsList
+                case 2: positionsList
+                default: layoutRulesForm
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private var appsList: some View {
         List {
             ForEach(model.discoveredApps, id: \.key) { entry in
                 if let appID = entry.key.canonicalID {
@@ -557,7 +854,7 @@ private struct Phase1InspectorView: View {
         }
     }
 
-    private var systemControlsTab: some View {
+    private var systemControlsList: some View {
         List {
             ForEach(model.systemControls, id: \.id) { descriptor in
                 let target = VisibilityTarget.systemControl(control: descriptor.id)
@@ -576,9 +873,9 @@ private struct Phase1InspectorView: View {
                             set: { model.setSection($0, for: target) }
                         )
                     ) {
-                        Text("Visible").tag(Section.visible)
-                        Text("Hidden").tag(Section.hidden)
-                        Text("Always Hidden").tag(Section.alwaysHidden)
+                        Text("Visible").tag(MenuBarSection.visible)
+                        Text("Hidden").tag(MenuBarSection.hidden)
+                        Text("Always Hidden").tag(MenuBarSection.alwaysHidden)
                     }
                     .frame(width: 130)
                 }
@@ -586,7 +883,7 @@ private struct Phase1InspectorView: View {
         }
     }
 
-    private var positionsTab: some View {
+    private var positionsList: some View {
         List {
             ForEach(Array(model.preferredPositions.enumerated()), id: \.element.key) { index, item in
                 HStack {
@@ -608,9 +905,9 @@ private struct Phase1InspectorView: View {
         }
     }
 
-    private var rulesAndJournalTab: some View {
+    private var layoutRulesForm: some View {
         Form {
-            SwiftUI.Section("Behavior Rules") {
+            SwiftUI.Section("Organization Rules") {
                 Picker(
                     "New App Default (A6)",
                     selection: Binding(
@@ -632,41 +929,16 @@ private struct Phase1InspectorView: View {
                     Text("Barwise Bar").tag(RevealMode.barwiseBar)
                     Text("Inline Expand").tag(RevealMode.inlineExpand)
                 }
-
-                Toggle(
-                    "Auto-Presentation on Mirroring / Screen Sharing (D3)",
-                    isOn: Binding(
-                        get: { model.isAutoPresentationEnabled },
-                        set: { model.setAutoPresentation($0) }
-                    )
-                )
-
-                Toggle(
-                    "Auto Re-sync MenuBarAgent on Stall (rate-limited 1 / 30s)",
-                    isOn: Binding(
-                        get: { model.isAutoResyncEnabled },
-                        set: { model.setAutoResync($0) }
-                    )
-                )
-            }
-
-            SwiftUI.Section("Atomic Crash-Recovery Journal (WAL)") {
-                if let snap = model.journalSnapshot {
-                    LabeledContent("Status", value: snap.status == .open ? "Open (active mutations)" : "Cleanly Closed")
-                    LabeledContent("Tracked Baseline Entries", value: "\(snap.entryCount)")
-                    LabeledContent("Recent Crash Recoveries (60s)", value: "\(snap.recentCrashCount)")
-                } else {
-                    Text("No journal loaded yet.")
-                        .foregroundStyle(.secondary)
-                }
             }
         }
         .formStyle(.grouped)
     }
 
-    private var phase2BarAndTriggersTab: some View {
+    // MARK: - Tab 3: Barwise Bar & Triggers
+
+    private var barwiseBarAndTriggersTab: some View {
         Form {
-            SwiftUI.Section("Barwise Bar Floating Panel (2.1)") {
+            SwiftUI.Section("Barwise Bar Floating Panel") {
                 Picker(
                     "Position (B4)",
                     selection: Binding(
@@ -704,7 +976,7 @@ private struct Phase1InspectorView: View {
                         in: 16...36,
                         step: 2
                     )
-                    .frame(width: 220)
+                    .frame(width: 210)
                 }
 
                 HStack {
@@ -718,7 +990,7 @@ private struct Phase1InspectorView: View {
                         in: 2...24,
                         step: 2
                     )
-                    .frame(width: 220)
+                    .frame(width: 210)
                 }
 
                 Toggle(
@@ -748,11 +1020,11 @@ private struct Phase1InspectorView: View {
                         in: 200...5000,
                         step: 100
                     )
-                    .frame(width: 220)
+                    .frame(width: 210)
                 }
             }
 
-            SwiftUI.Section("Empty Menu Bar Space Triggers (2.3 / B6 — Opt-In)") {
+            SwiftUI.Section("Empty Menu Bar Space Triggers (B6 — Opt-In)") {
                 Toggle(
                     "Click Empty Menu Bar Space to Reveal",
                     isOn: Binding(
@@ -780,7 +1052,7 @@ private struct Phase1InspectorView: View {
                         in: 50...1000,
                         step: 50
                     )
-                    .frame(width: 220)
+                    .frame(width: 210)
                 }
 
                 Button("Rebuild AX Bounds Cache") {
@@ -830,6 +1102,55 @@ private struct Phase1InspectorView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    // MARK: - Tab 5: Diagnostics
+
+    private var diagnosticsTab: some View {
+        Form {
+            SwiftUI.Section("Overlay Engine Status") {
+                LabeledContent("Active Overlays", value: model.activeOverlaySummary)
+                LabeledContent("System Appearance", value: model.isSystemDarkMode ? "Dark Mode" : "Light Mode")
+                LabeledContent("Reduce Transparency", value: model.isReduceTransparencyEnabled ? "Enabled" : "Off")
+            }
+
+            SwiftUI.Section("Developer & VM Verification Tools") {
+                Button("Open Overlay Level Probe HUD...") {
+                    model.onOpenOverlayProbeHUD?()
+                }
+                Button("Export Sanitized Plist Fixtures...") {
+                    model.onExportSanitizedPlists?()
+                }
+                Button("Run UniFFI Round-Trip Check") {
+                    model.onRunUniFFIRoundTrip?()
+                }
+                Button("Manual Re-sync MenuBarAgent") {
+                    model.resyncMenuBar()
+                }
+                Button("Copy Unified Log Command") {
+                    model.onCopyLogCommand?()
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Shared Helpers
+
+    private func permissionPill(title: String, granted: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: granted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(granted ? .green : .orange)
+                Text(title)
+                    .font(.caption)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.quaternary.opacity(0.5), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("Click to grant or re-grant \(title)")
     }
 
     private func hotkeyActionTitle(_ action: HotkeyAction) -> String {

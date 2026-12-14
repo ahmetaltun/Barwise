@@ -36,6 +36,8 @@ public enum CoreBridgeError: Error, LocalizedError, Equatable, Sendable {
     case journalIO(String)
     case journalCorrupt(String)
     case statePersistence(String)
+    case schemaVersionUnsupported(found: UInt32, supported: UInt32, message: String)
+    case configImport(String)
     case internalError(String)
 
     public var errorDescription: String? {
@@ -58,6 +60,10 @@ public enum CoreBridgeError: Error, LocalizedError, Equatable, Sendable {
             return "Crash-recovery journal is corrupt: \(message)"
         case .statePersistence(let message):
             return "Failed to load or save Barwise layout settings: \(message)"
+        case .schemaVersionUnsupported(let found, let supported, let message):
+            return "Unsupported Barwise config schema v\(found) (supported: v\(supported)): \(message)"
+        case .configImport(let message):
+            return "Failed to import Barwise config: \(message)"
         case .internalError(let message):
             return "Internal core error: \(message)"
         }
@@ -341,6 +347,20 @@ public struct CoreBridge: Sendable {
         )
     }
 
+    public func isDisplayFullscreenOrMenuHidden(
+        displayBounds: BarwiseRect,
+        onscreenWindows: [WindowSnapshot],
+        barwisePID: Int32,
+        dockPID: Int32
+    ) -> Bool {
+        BarwiseCoreBindings.isDisplayFullscreenOrMenuHidden(
+            displayBounds: displayBounds,
+            onscreenWindows: onscreenWindows,
+            barwisePid: barwisePID,
+            dockPid: dockPID
+        )
+    }
+
     // MARK: - Quick Keyboard Search (2.5)
 
     public func fuzzySearchItems(
@@ -488,6 +508,173 @@ public struct CoreBridge: Sendable {
         }
     }
 
+    // MARK: - Theme, Presets & Overlay Geometry (3.1)
+
+    public func defaultAppearanceConfig() -> AppearanceConfig {
+        BarwiseCoreBindings.defaultAppearanceConfig()
+    }
+
+    public func builtinMenuBarPresets() -> [MenuBarTheme] {
+        BarwiseCoreBindings.builtinMenuBarPresets()
+    }
+
+    public func loadAppearanceConfig(path: String) throws -> AppearanceConfig {
+        try mapError {
+            try BarwiseCoreBindings.loadAppearanceConfig(path: path)
+        }
+    }
+
+    public func saveAppearanceConfig(path: String, config: AppearanceConfig) throws {
+        try mapError {
+            try BarwiseCoreBindings.saveAppearanceConfig(path: path, config: config)
+        }
+    }
+
+    public func resolveActiveMenuBarStyle(
+        config: AppearanceConfig,
+        isDarkMode: Bool
+    ) -> MenuBarStyle {
+        BarwiseCoreBindings.resolveActiveMenuBarStyle(config: config, isDarkMode: isDarkMode)
+    }
+
+    public func resolveActiveBarwiseBarStyle(
+        config: AppearanceConfig,
+        isDarkMode: Bool
+    ) -> ResolvedBarwiseBarStyle {
+        BarwiseCoreBindings.resolveActiveBarwiseBarStyle(config: config, isDarkMode: isDarkMode)
+    }
+
+    public func setMenuBarStylingEnabled(
+        config: AppearanceConfig,
+        enabled: Bool
+    ) throws -> AppearanceConfig {
+        try mapError {
+            try BarwiseCoreBindings.appearanceSetStylingEnabled(config: config, enabled: enabled)
+        }
+    }
+
+    public func selectTheme(
+        config: AppearanceConfig,
+        themeID: String,
+        enableStyling: Bool = true
+    ) throws -> AppearanceConfig {
+        try mapError {
+            try BarwiseCoreBindings.appearanceSelectTheme(
+                config: config,
+                themeId: themeID,
+                enableStyling: enableStyling
+            )
+        }
+    }
+
+    public func updateActiveStyle(
+        config: AppearanceConfig,
+        isDarkMode: Bool,
+        style: MenuBarStyle
+    ) throws -> AppearanceConfig {
+        try mapError {
+            try BarwiseCoreBindings.appearanceUpdateActiveStyle(
+                config: config,
+                isDarkMode: isDarkMode,
+                style: style
+            )
+        }
+    }
+
+    public func saveCustomTheme(
+        config: AppearanceConfig,
+        id: String,
+        name: String
+    ) throws -> AppearanceConfig {
+        try mapError {
+            try BarwiseCoreBindings.appearanceSaveCustomTheme(config: config, id: id, name: name)
+        }
+    }
+
+    public func deleteCustomTheme(
+        config: AppearanceConfig,
+        themeID: String
+    ) throws -> AppearanceConfig {
+        try mapError {
+            try BarwiseCoreBindings.appearanceDeleteCustomTheme(config: config, themeId: themeID)
+        }
+    }
+
+    public func updateBarwiseBarTheme(
+        config: AppearanceConfig,
+        mode: BarwiseBarThemeMode,
+        customTheme: CustomBarwiseBarTheme
+    ) throws -> AppearanceConfig {
+        try mapError {
+            try BarwiseCoreBindings.appearanceUpdateBarwiseBarTheme(
+                config: config,
+                mode: mode,
+                customTheme: customTheme
+            )
+        }
+    }
+
+    public func relativeLuminance(_ color: RgbaColor) -> Double {
+        BarwiseCoreBindings.relativeLuminance(color: color)
+    }
+
+    public func contrastRatio(foreground: RgbaColor, background: RgbaColor) -> Double {
+        BarwiseCoreBindings.contrastRatio(foreground: foreground, background: background)
+    }
+
+    public func evaluateMenuBarContrast(
+        style: MenuBarStyle,
+        isDarkMode: Bool
+    ) -> ContrastEvaluation {
+        BarwiseCoreBindings.evaluateMenuBarContrast(style: style, isDarkMode: isDarkMode)
+    }
+
+    public func computeMenuBarOverlayLayout(
+        display: DisplayMenuBarGeometry,
+        style: MenuBarStyle,
+        leftContentFrames: [BarwiseRect],
+        rightContentFrames: [BarwiseRect]
+    ) -> OverlayPillLayout {
+        BarwiseCoreBindings.computeMenuBarOverlayLayout(
+            display: display,
+            style: style,
+            leftContentFrames: leftContentFrames,
+            rightContentFrames: rightContentFrames
+        )
+    }
+
+    // MARK: - Schema-Versioned .barwise.json Export / Import (D5)
+
+    public func exportBarwiseBundleJSON(
+        layout: LayoutConfig,
+        appearance: AppearanceConfig,
+        exportedAtUnixMs: UInt64
+    ) throws -> String {
+        try mapError {
+            try BarwiseCoreBindings.exportBarwiseBundleJson(
+                layout: layout,
+                appearance: appearance,
+                exportedAtUnixMs: exportedAtUnixMs
+            )
+        }
+    }
+
+    public func importBarwiseBundleJSON(
+        jsonPayload: String,
+        currentLayout: LayoutConfig,
+        currentAppearance: AppearanceConfig,
+        mode: ImportMode
+    ) throws -> ImportResult {
+        try mapError {
+            try BarwiseCoreBindings.importBarwiseBundleJson(
+                jsonPayload: jsonPayload,
+                currentLayout: currentLayout,
+                currentAppearance: currentAppearance,
+                mode: mode
+            )
+        }
+    }
+
     // MARK: - Error Mapping
 
     private func mapError<T>(_ body: () throws -> T) throws -> T {
@@ -517,6 +704,14 @@ public struct CoreBridge: Sendable {
                 throw CoreBridgeError.journalCorrupt(message)
             case .StatePersistence(let message):
                 throw CoreBridgeError.statePersistence(message)
+            case .SchemaVersionUnsupported(let found, let supported, let message):
+                throw CoreBridgeError.schemaVersionUnsupported(
+                    found: found,
+                    supported: supported,
+                    message: message
+                )
+            case .ConfigImport(let message):
+                throw CoreBridgeError.configImport(message)
             case .Internal(let message):
                 throw CoreBridgeError.internalError(message)
             }

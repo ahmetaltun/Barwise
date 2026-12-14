@@ -298,6 +298,12 @@ public final class VisibilityCoordinator {
         notifyChanged()
     }
 
+    /// Replaces the entire persisted `LayoutConfig` (used by `.barwise.json` `FullConfig` import, `D5`).
+    public func replaceConfig(_ newConfig: LayoutConfig) throws {
+        try persistConfig(newConfig)
+        refreshAndReconcile()
+    }
+
     /// Returns the effective section for `target`, honoring protected anchors and `newAppDefault`.
     public func effectiveSection(for target: VisibilityTarget) -> MenuBarSection {
         if case .app(let id) = target, core.isProtectedAppID(id) {

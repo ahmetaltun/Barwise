@@ -9,6 +9,7 @@
 
 uniffi::setup_scaffolding!();
 
+pub mod config;
 pub mod error;
 pub mod geometry;
 pub mod health;
@@ -17,13 +18,19 @@ pub mod layout;
 pub mod plist_store;
 pub mod search;
 pub mod state;
+pub mod theme;
 
+pub use config::{
+    BarwiseExportBundle, CONFIG_BUNDLE_SCHEMA_VERSION, ImportMode, ImportResult,
+    export_barwise_bundle_json, import_barwise_bundle_json,
+};
 pub use error::BarwiseError;
 pub use geometry::{
     ClassifiedPopoverWindow, DisplayMenuBarGeometry, DragInsertionSlot, EmptySpaceHitResult,
     MAIN_MENU_BAR_LAYER, MIN_POPOVER_ALPHA, MIN_POPOVER_DIMENSION_PT, MenuBarSlotFrame, Point,
     Rect, Size, WindowSnapshot, classify_menu_bar_point, compute_barwise_bar_frame,
-    compute_drag_insertion_slot, detect_open_popover_windows, is_utility_overlay_window,
+    compute_drag_insertion_slot, detect_open_popover_windows,
+    is_display_fullscreen_or_menu_hidden, is_utility_overlay_window,
 };
 pub use health::{CoreHealth, core_health, core_version, echo_checked};
 pub use journal::{
@@ -58,4 +65,17 @@ pub use state::{
     RevealSource, STALL_CHECK_DELAY_MS, TargetVisibilityDecision, VisibilityReason,
     compute_desired_visibility, default_engine_state, engine_can_resync,
     engine_is_presentation_active, engine_next_deadline_ms, reduce_engine_state,
+};
+pub use theme::{
+    APPEARANCE_CONFIG_SCHEMA_VERSION, AppearanceConfig, BarwiseBarStyle, BarwiseBarThemeMode,
+    ContrastEvaluation, ContrastRating, CustomBarwiseBarTheme, MenuBarFill, MenuBarShape,
+    MenuBarStyle, MenuBarTheme, OverlayPillLayout, PRESET_CLEAR_GLASS_ID, PRESET_FROSTED_ID,
+    PRESET_MINIMAL_HAIRLINE_ID, PRESET_NOTCH_STEALTH_BLACK_ID, PRESET_SOFT_GRADIENT_ID,
+    PRESET_SPLIT_PILLS_ID, ResolvedBarwiseBarStyle, RgbaColor, SPLIT_PILL_MIN_CENTER_GAP_PT,
+    SPLIT_PILL_MIN_WIDTH_PT, appearance_delete_custom_theme, appearance_save_custom_theme,
+    appearance_select_theme, appearance_set_styling_enabled, appearance_update_active_style,
+    appearance_update_barwise_bar_theme, builtin_menu_bar_presets, compute_menu_bar_overlay_layout,
+    contrast_ratio, default_appearance_config, evaluate_menu_bar_contrast, load_appearance_config,
+    relative_luminance, resolve_active_barwise_bar_style, resolve_active_menu_bar_style,
+    save_appearance_config,
 };

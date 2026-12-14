@@ -10,6 +10,9 @@ public final class FrontmostAppCoordinator {
     private var dwellTask: Task<Void, Never>?
     private var isStarted = false
 
+    /// Notified immediately on every frontmost application change (used by Split Pills overlay bounds refresh).
+    public var onFrontmostAppChanged: ((String?) -> Void)?
+
     public init(
         workspace: any WorkspaceObserver,
         visibility: VisibilityCoordinator,
@@ -61,6 +64,7 @@ public final class FrontmostAppCoordinator {
 
         let nowMs = visibility.monotonicNowMs()
         visibility.dispatch(.frontmostAppChanged(appId: bundleID, nowMs: nowMs))
+        onFrontmostAppChanged?(bundleID)
 
         guard let deadlineMs = visibility.core.nextDeadlineMs(state: visibility.engineState) else {
             return

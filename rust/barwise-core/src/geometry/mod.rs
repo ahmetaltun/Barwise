@@ -403,6 +403,79 @@ pub fn compute_barwise_bar_frame(
     }
 }
 
+/// Determines whether `display_bounds` is currently in a native macOS Full-Screen Space
+/// or has its menu bar auto-hidden, using on-screen `CGWindowList` snapshots (`C8`).
+///
+/// - `barwise_pid`: Barwise's own process ID (excluded when checking for macOS `layer = 24`
+///   menu bar windows and full-screen windows so our own overlay never fools detection).
+/// - `system_desktop_pids`: PIDs like `Dock` or `Finder` whose desktop background windows
+///   should not be mistaken for a full-screen foreground app (note: Finder full-screen
+///   windows sit at `layer = 0` and are caught if needed; Wallpaper sits far below `layer = 0`).
+#[uniffi::export]
+pub fn is_display_fullscreen_or_menu_hidden(
+    display_bounds: Rect,
+    onscreen_windows: Vec<WindowSnapshot>,
+    barwise_pid: i32,
+    dock_pid: i32,
+) -> bool {
+    if !display_bounds.is_valid()
+        || display_bounds.width < 120.0
+        || display_bounds.height < 120.0
+    {
+        return false;
+    }
+
+    let mut has_any_non_barwise_window = false;
+    let mut has_system_menu_bar_on_display = false;
+
+    let top_band = Rect {
+        x: display_bounds.x,
+        y: display_bounds.y,
+        width: display_bounds.width,
+        height: 48.0,
+    };
+
+    for win in &onscreen_windows {
+        if !win.is_onscreen || !win.bounds.is_valid() {
+            continue;
+        }
+        if win.owner_pid == barwise_pid {
+            continue;
+        }
+        has_any_non_barwise_window = true;
+
+        // Signal 1: Native full-screen application window covering this entire display at layer 0.
+        if win.layer == 0 && win.owner_pid != dock_pid && win.alpha >= 0.5 {
+            let covers_width = win.bounds.width >= display_bounds.width * 0.98;
+            let covers_height = win.bounds.height >= display_bounds.height * 0.98;
+            let aligned_x = (win.bounds.x - display_bounds.x).abs() <= 4.0;
+            let aligned_y = (win.bounds.y - display_bounds.y).abs() <= 4.0;
+            if covers_width && covers_height && aligned_x && aligned_y {
+                return true;
+            }
+        }
+
+        // Signal 2: Presence of macOS Window Server's main menu bar window (layer 24) at the top
+        // of this display. When menu bar is auto-hidden (in full-screen or desktop auto-hide),
+        // Window Server removes or shifts this layer-24 band off-screen.
+        if win.layer == MAIN_MENU_BAR_LAYER
+            && win.alpha > 0.01
+            && win.bounds.height >= 16.0
+            && win.bounds.height <= 64.0
+            && win.bounds.width >= display_bounds.width * 0.5
+            && win.bounds.y >= display_bounds.y - 2.0
+            && win.bounds.y <= display_bounds.y + 4.0
+            && win.bounds.intersects(&top_band)
+        {
+            has_system_menu_bar_on_display = true;
+        }
+    }
+
+    // If we received a populated on-screen window list and macOS's layer-24 menu bar is absent
+    // from this display's top band, treat the menu bar as hidden.
+    has_any_non_barwise_window && !has_system_menu_bar_on_display
+}
+
 /// Computes the nearest valid menu bar insertion slot for custom drag-out (`2.4`).
 ///
 /// `visible_slots` may be passed in any order; this function filters valid frames,
@@ -677,6 +750,113 @@ mod tests {
             ),
             EmptySpaceHitResult::FullScreenHidden
         );
+    }
+
+    #[test]
+    fn detects_fullscreen_app_and_missing_menu_bar_while_ignoring_barwise_own_overlay() {
+        let display_bounds = sample_display().screen_bounds;
+        let barwise_pid = 2300;
+        let dock_pid = 400;
+
+        // Normal desktop: Window Server menu bar at layer 24 + normal app window below menu bar.
+        let desktop_windows = vec![
+            WindowSnapshot {
+                window_id: 1,
+                owner_pid: 150, // Window Server
+                layer: MAIN_MENU_BAR_LAYER,
+                alpha: 1.0,
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1512.0,
+                    height: 30.0,
+                },
+                is_onscreen: true,
+            },
+            WindowSnapshot {
+                window_id: 2,
+                owner_pid: 900, // Safari normal window
+                layer: 0,
+                alpha: 1.0,
+                bounds: Rect {
+                    x: 100.0,
+                    y: 40.0,
+                    width: 1200.0,
+                    height: 800.0,
+                },
+                is_onscreen: true,
+            },
+        ];
+        assert!(!is_display_fullscreen_or_menu_hidden(
+            display_bounds,
+            desktop_windows,
+            barwise_pid,
+            dock_pid
+        ));
+
+        // Safari Full-Screen: Barwise's own layer 24 overlay is on-screen, Window Server menu bar
+        // is gone, and Safari covers 1512x982 at layer 0 -> MUST detect full-screen hidden!
+        let fullscreen_windows = vec![
+            WindowSnapshot {
+                window_id: 10,
+                owner_pid: barwise_pid,
+                layer: MAIN_MENU_BAR_LAYER,
+                alpha: 1.0,
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1512.0,
+                    height: 36.0,
+                },
+                is_onscreen: true,
+            },
+            WindowSnapshot {
+                window_id: 11,
+                owner_pid: 900, // Safari full-screen
+                layer: 0,
+                alpha: 1.0,
+                bounds: display_bounds,
+                is_onscreen: true,
+            },
+        ];
+        assert!(is_display_fullscreen_or_menu_hidden(
+            display_bounds,
+            fullscreen_windows,
+            barwise_pid,
+            dock_pid
+        ));
+
+        // Even if Window Server peeks the menu bar in full-screen, full-screen Safari window at
+        // layer 0 covering the full display still hides Barwise overlay (C8).
+        let fullscreen_peeking = vec![
+            WindowSnapshot {
+                window_id: 20,
+                owner_pid: 150,
+                layer: MAIN_MENU_BAR_LAYER,
+                alpha: 1.0,
+                bounds: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1512.0,
+                    height: 30.0,
+                },
+                is_onscreen: true,
+            },
+            WindowSnapshot {
+                window_id: 21,
+                owner_pid: 900,
+                layer: 0,
+                alpha: 1.0,
+                bounds: display_bounds,
+                is_onscreen: true,
+            },
+        ];
+        assert!(is_display_fullscreen_or_menu_hidden(
+            display_bounds,
+            fullscreen_peeking,
+            barwise_pid,
+            dock_pid
+        ));
     }
 
     #[test]

@@ -167,8 +167,26 @@ public protocol WindowListProviding: Sendable {
 public protocol ScreenProviding: Sendable {
     func activeDisplayGeometry() -> DisplayMenuBarGeometry
     func displayGeometry(containing point: BarwisePoint) -> DisplayMenuBarGeometry
+    func allDisplayGeometries() -> [DisplayMenuBarGeometry]
     func anchorStatusItemFrame() -> BarwiseRect?
     func currentMouseLocation() -> BarwisePoint
+}
+
+public extension ScreenProviding {
+    func allDisplayGeometries() -> [DisplayMenuBarGeometry] {
+        [activeDisplayGeometry()]
+    }
+}
+
+/// Protocol wrapping macOS Light/Dark appearance, Reduce Transparency, display, and active-Space changes (`3.2`).
+public protocol AppearanceObserving: Sendable {
+    func isDarkMode() -> Bool
+    func isReduceTransparencyEnabled() -> Bool
+    func startObserving(
+        onAppearanceChanged: @escaping @Sendable () -> Void,
+        onScreensOrSpacesChanged: @escaping @Sendable () -> Void
+    )
+    func stopObserving()
 }
 
 /// Passive pointer/key events delivered from `CGEventTap` for empty-space triggers (`2.3`) & ⌘-drag (`2.4`).

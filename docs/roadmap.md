@@ -138,7 +138,7 @@
 
 **Goal:** Make the macOS 27 menu bar readable, cohesive, and deeply personal—with instant preset switching and independent Barwise Bar styling.
 
-- [ ] **3.1 Rust Theme, Presets & Schema-Versioned Config (`barwise-core::theme`, `barwise-core::config`)**
+- [x] **3.1 Rust Theme, Presets & Schema-Versioned Config (`barwise-core::theme`, `barwise-core::config`)**
   - Shapes: `FullWidth`, `Rounded`, `Split` (notch-aware paired pills).
   - Fills: `LiquidGlass` (opacity + tint), `SolidColor`, `LinearGradient`.
   - Details: border width/color, shadow radius/opacity, corner radius, horizontal/vertical insets.
@@ -146,11 +146,11 @@
   - Independent Barwise Bar theme (*Match Menu Bar* vs. *Custom Theme*).
   - **6 Built-in Curated Presets** (`C6`: *Clear Glass*, *Frosted*, *Notch Stealth Black*, *Split Pills*, *Soft Gradient*, *Minimal Hairline*) + user-saved custom themes (appearance-only).
   - **Schema-Versioned JSON Export / Import (`D5`)** (`.barwise.json`) supporting *Full Config* or *Themes Only* import, strict validation, and graceful handling of uninstalled bundle IDs.
-- [ ] **3.2 AppKit Per-Display Overlay Engine (`MenuBarOverlayController`)**
+- [x] **3.2 AppKit Per-Display Overlay Engine (`MenuBarOverlayController`)**
   - One click-through overlay `NSWindow` per active display at the Phase 0 VM-verified `CGWindowLevel`.
   - Reacts to display connect/disconnect, resolution changes, notch geometry, Spaces, Light/Dark changes, and full-screen apps (auto-hides in full-screen).
   - Quick theme preset switcher in Barwise anchor right-click menu.
-- [ ] **3.3 Host Tests & VM Verification**
+- [x] **3.3 Host Tests & VM Verification**
   - Rust unit + property tests for theme validation, contrast math, split-pill geometry, and JSON export/import round-trips (including corrupt/future-version schema error handling).
   - Swift virtual-clock tests for `OverlayCoordinator` (display/full-screen/appearance transitions).
   - VM verification across all 3 shapes, 6 presets, Light ↔ Dark mode, Spaces, and full-screen video/apps.
@@ -159,20 +159,19 @@
 
 ---
 
-## Phase 4 — Settings UI, Onboarding & v1 Release Hardening
+## Phase 4 — Guided Onboarding, Settings Upgrades & v1 Release Hardening
 
-**Goal:** A calm, polished, native macOS 27 daily-driver experience with near-zero runtime errors.
+**Goal:** A calm, polished, native macOS 27 daily-driver experience with guided permissions setup, visual drag-and-drop layout editing, and near-zero runtime errors. *(Builds directly on the vertical-sidebar **Barwise Settings** window, Appearance Studio, Triggers, and `.barwise.json` Backup already shipped in Phase 3.)*
 
-- [ ] **4.1 Guided Onboarding & Permissions Flow**
-  - Step-by-step setup: Accessibility grant + guided 2-file `NSOpenPanel` grant (pre-navigated to each folder with only the target plist enabled) + live verification checklist.
-  - Clear degraded-mode state (warning symbol + actionable menu item) if a permission is revoked.
-- [ ] **4.2 Native SwiftUI Settings Window**
-  - **Layout:** Drag-and-drop editor across `Visible` / `Hidden` / `Always Hidden`, per-app `Show While Frontmost` toggle, New App Default rule, per-display reveal mode (`Barwise Bar` vs. `Inline Expand`), search filter.
-  - **Barwise Bar & Triggers:** Click/hover/hotkey settings, positioning, auto-hide strategy, icon size/spacing, Empty Menu Bar Space toggles (`B6`), Quick Search hotkey (`D1`), Presentation Mode hotkey & optional auto-detect toggle (`D3`).
-  - **Appearance:** Live Styling Studio (shapes, fills, Light/Dark tabs, 6 presets + custom themes, independent Barwise Bar theme).
-  - **General & Backup:** Launch at Login (`SMAppService`), Pause Barwise, Export/Import `.barwise.json` (`Full Config` / `Themes Only`), Emergency "Restore All Menu Bar Items" button, Diagnostic Log export.
+- [ ] **4.1 Guided Onboarding & Degraded-Mode Permissions Flow**
+  - Step-by-step first-launch setup: Welcome → Accessibility grant → guided 2-file `NSOpenPanel` grant (pre-navigated to each folder with only the target plist enabled) → live verification checklist, plus a "Re-run Setup Assistant..." action in General.
+  - Clear degraded-mode state (warning anchor icon + actionable menu item & Settings banner) if Accessibility or plist bookmark permissions are missing or revoked.
+- [ ] **4.2 Vertical-Sidebar Barwise Settings Upgrades**
+  - **Menu Bar Layout:** Upgrade the current bundle-ID list into a **Visual Drag-and-Drop Layout Editor (`A2`)** displaying crisp app icons + localized names, drag across `Visible` / `Hidden` / `Always Hidden` and drag-to-reorder visible slots, live search filter, and a **per-display reveal mode** list covering all connected displays (`Barwise Bar` vs. `Inline Expand`).
+  - **General & Backup:** Add **Launch at Login (`SMAppService`, `D6`)** and **Diagnostic Log Export** (exports recent `com.barwise.app` Unified Logs + sanitized state summary alongside existing `.barwise.json` Export/Import and Emergency Restore All).
+  - **Barwise Bar, Appearance & Diagnostics Polish:** Refine Presentation Mode / trigger grouping, add safe Reset-to-Defaults / custom-theme confirmation polish, and keep developer probes cleanly scoped inside Diagnostics.
 - [ ] **4.3 Full VM Regression & Hardening Pass**
-  - Test sleep/wake, screen lock/unlock, `MenuBarAgent` restart, `kill -9` crash recovery, rebuild/reinstall with pinned signing identity, and `.barwise.json` round-trip restore in the macOS 27 VM.
+  - Test sleep/wake, screen lock/unlock, `MenuBarAgent` restart, `kill -9` crash recovery, permission revocation/recovery, rebuild/reinstall with pinned signing identity, and `.barwise.json` round-trip restore in the macOS 27 VM.
   - Finalize `README.md` and release packaging verification.
 
 ---
