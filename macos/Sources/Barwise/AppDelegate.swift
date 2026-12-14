@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dragDropOverlayController: DragDropOverlayController?
     private var searchPaletteController: SearchPaletteController?
     private var menuBarOverlayController: MenuBarOverlayController?
+    private var menuBarSeparatorController: MenuBarSeparatorController?
     private var settingsWindowController: BarwiseSettingsWindowController?
     private var onboardingWindowController: GuidedOnboardingWindowController?
 
@@ -158,6 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             screens: screens
         )
         let menuBarOverlays = MenuBarOverlayController(coordinator: overlay)
+        let menuBarSeparators = MenuBarSeparatorController(core: coreBridge)
         let permissionHealth = PermissionHealthCoordinator(
             accessibility: accessibilityBridge,
             fileAccess: fileAccessManager,
@@ -193,6 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dragDropOverlayController = dragOverlay
         searchPaletteController = searchPalette
         menuBarOverlayController = menuBarOverlays
+        menuBarSeparatorController = menuBarSeparators
         settingsWindowController = settingsWindow
         onboardingWindowController = onboardingWindow
 
@@ -216,6 +219,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         dragDrop.barwiseBarItemsProvider = { [weak secondaryBar] in
             secondaryBar?.items ?? []
+        }
+        dragDrop.barwiseBarEntriesProvider = { [weak secondaryBar] in
+            secondaryBar?.entries ?? []
         }
         dragDrop.onDragStateChanged = { [weak self] in
             self?.dragDropOverlayController?.syncOverlays()
@@ -398,6 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         visibility.onStateDidChange = { [weak self] in
             guard let self else { return }
             self.refreshStatusIcon()
+            self.syncTopMenuBarSeparators()
             self.syncPriorityBundleIDs()
             self.hoverClickController?.rebuildBoundsCache()
             self.secondaryBarCoordinator?.syncFromVisibility()
@@ -424,6 +431,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         presentation.start()
         overlay.start()
         barPanel.applyResolvedTheme(overlay.resolvedBarwiseBarStyle)
+        syncTopMenuBarSeparators()
         syncPriorityBundleIDs()
         accessibilityBridge.scheduleBackgroundSnapshotRefresh()
         registerConfiguredHotkeys()
@@ -459,6 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dragDropOverlayController?.closeAll()
         searchPaletteController?.closePalette()
         menuBarOverlayController?.closeAllOverlays()
+        menuBarSeparatorController?.removeAll()
         overlayCoordinator?.stop()
         overlayProbeController.closeAllOverlays()
         presentationCoordinator?.stop()
@@ -474,6 +483,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindowController?.scheduleSyncFromCoordinators(refreshSystemHealth: true)
         if onboardingWindowController?.isVisible == true {
             onboardingWindowController?.model.refreshLiveChecks()
+        }
+    }
+
+    private func syncTopMenuBarSeparators() {
+        guard let visibility = visibilityCoordinator,
+              let controller = menuBarSeparatorController
+        else {
+            return
+        }
+        let presentationActive = coreBridge.isPresentationActive(
+            state: visibility.engineState,
+            config: visibility.config
+        )
+        let shouldHideAll = visibility.engineState.isPaused || presentationActive
+        let didMutateMembership = controller.sync(
+            separators: visibility.config.separators,
+            shouldHideAll: shouldHideAll
+        )
+        if didMutateMembership {
+            // Allow MenuBarAgent to persist the new `barwise-sep-*` slot in TrailingItemPreferredPositions,
+            // then refresh positions + AX snapshot so the Layout Editor sees the draggable slot right away.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.visibilityCoordinator?.refreshAndReconcile()
+                self?.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+            }
         }
     }
 

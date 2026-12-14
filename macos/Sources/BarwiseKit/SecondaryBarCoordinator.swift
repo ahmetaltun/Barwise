@@ -1,5 +1,86 @@
 import Foundation
 
+/// Shared layout metrics for the single-row floating Barwise Bar so sizing,
+/// horizontal scroll checks, SwiftUI rendering, and in-bar drag hit-testing stay in sync.
+public enum BarwiseBarLayoutMetrics {
+    /// Width of trailing divider (1pt), HStack inter-item gaps (20pt), and fallback `⋯` button (26pt).
+    public static let trailingChromeWidth: Double = 47.0
+
+    public static func tileWidth(for config: BarwiseBarConfig) -> Double {
+        config.showLabels
+            ? max(70.0, Double(config.iconSizePt) + 46.0)
+            : max(42.0, Double(config.iconSizePt) + 20.0)
+    }
+
+    public static func tileContentHeight(for config: BarwiseBarConfig) -> Double {
+        Double(config.iconSizePt) + (config.showLabels ? 26.0 : 12.0)
+    }
+
+    public static func horizontalChromeWidth(for config: BarwiseBarConfig) -> Double {
+        Double(config.horizontalPaddingPt) * 2.0 + trailingChromeWidth
+    }
+
+    public static func entryWidth(for entry: BarwiseBarEntry, config: BarwiseBarConfig) -> Double {
+        switch entry {
+        case .item:
+            return tileWidth(for: config)
+        case .separator(let separator):
+            return Double(BarwiseCoreBindings.separatorTotalWidthPt(separator: separator))
+        }
+    }
+
+    public static func requiredContentWidth(itemCount: Int, config: BarwiseBarConfig) -> Double {
+        let itemsWidth: Double
+        if itemCount == 0 {
+            itemsWidth = 156.0
+        } else {
+            let tileW = tileWidth(for: config)
+            itemsWidth = Double(itemCount) * tileW
+                + Double(max(0, itemCount - 1)) * Double(config.itemSpacingPt)
+        }
+        return itemsWidth + horizontalChromeWidth(for: config)
+    }
+
+    public static func requiredContentWidth(entries: [BarwiseBarEntry], config: BarwiseBarConfig) -> Double {
+        let itemsWidth: Double
+        if entries.isEmpty {
+            itemsWidth = 156.0
+        } else {
+            let sum = entries.reduce(0.0) { partial, entry in
+                partial + entryWidth(for: entry, config: config)
+            }
+            itemsWidth = sum + Double(max(0, entries.count - 1)) * Double(config.itemSpacingPt)
+        }
+        return itemsWidth + horizontalChromeWidth(for: config)
+    }
+
+    /// Maps a cursor X coordinate inside `barFrame` to an insertion slot index `0...entries.count`
+    /// accounting for mixed tile and passive separator widths.
+    public static func inBarDropIndex(
+        cursorX: Double,
+        barFrame: BarwiseRect,
+        entries: [BarwiseBarEntry],
+        config: BarwiseBarConfig
+    ) -> Int {
+        guard !entries.isEmpty else { return 0 }
+        let spacing = Double(config.itemSpacingPt)
+        var cursor = barFrame.x + Double(config.horizontalPaddingPt)
+        for (index, entry) in entries.enumerated() {
+            let width = entryWidth(for: entry, config: config)
+            let midpoint = cursor + width * 0.5
+            if cursorX < midpoint {
+                return index
+            }
+            cursor += width + spacing
+        }
+        return entries.count
+    }
+
+    public static func panelHeight(for config: BarwiseBarConfig) -> Double {
+        max(26.0, tileContentHeight(for: config)) + Double(config.verticalPaddingPt) * 2.0
+    }
+}
+
 /// Coordinates the floating non-activating Barwise Bar (`2.1`):
 /// - Computes visible tiles (`Hidden` + optionally `AlwaysHidden` on `⌥`-click/shortcut)
 /// - Computes clamped display position via Rust `barwise-core::geometry`
@@ -15,6 +96,8 @@ public final class SecondaryBarCoordinator {
 
     public private(set) var isPanelVisible = false
     public private(set) var items: [BarwiseBarItem] = []
+    /// Full left-to-right Barwise Bar strip combining interactive items and passive separators.
+    public private(set) var entries: [BarwiseBarEntry] = []
     public private(set) var panelFrame: BarwiseRect?
     public private(set) var isPointerInsidePanel = false
     public private(set) var isMirroredMenuOpen = false
@@ -74,8 +157,13 @@ public final class SecondaryBarCoordinator {
                     return false
                 }
             }
+            entries = BarwiseItemCatalog.interleaveSeparators(
+                items: items,
+                separators: visibility.config.separators,
+                customOrder: visibility.config.barwiseBarOrder
+            )
             isPanelVisible = true
-            panelFrame = computePanelFrame(forItemCount: items.count)
+            panelFrame = computePanelFrame(forEntries: entries)
 
             if !wasVisible {
                 scheduleDelayedAutoHideIfNeeded()
@@ -84,6 +172,7 @@ public final class SecondaryBarCoordinator {
             cancelTimers()
             isPanelVisible = false
             items = []
+            entries = []
             panelFrame = nil
             isPointerInsidePanel = false
             isMirroredMenuOpen = false
@@ -91,6 +180,22 @@ public final class SecondaryBarCoordinator {
         }
 
         onPresentationChanged?()
+    }
+
+    /// Computes clamped panel frame for mixed items + passive separators (or an explicit SwiftUI size).
+    public func computePanelFrame(
+        forEntries entries: [BarwiseBarEntry],
+        explicitSize: BarwiseSize? = nil
+    ) -> BarwiseRect {
+        let size = explicitSize ?? estimatedPanelSize(entries: entries)
+        let display = screens.activeDisplayGeometry()
+        return visibility.core.computeBarwiseBarFrame(
+            position: barConfig.position,
+            panelSize: size,
+            anchorFrame: screens.anchorStatusItemFrame(),
+            cursorPoint: screens.currentMouseLocation(),
+            display: display
+        )
     }
 
     /// Computes clamped panel frame for an explicit measured SwiftUI size (or estimated size).
@@ -109,25 +214,23 @@ public final class SecondaryBarCoordinator {
         )
     }
 
+    /// Single-row strip sizing accounting for mixed item tiles and passive visual separators.
+    public func estimatedPanelSize(entries: [BarwiseBarEntry]) -> BarwiseSize {
+        let cfg = barConfig
+        let displayMaxWidth = max(240.0, screens.activeDisplayGeometry().screenBounds.width - 32.0)
+        let requiredWidth = BarwiseBarLayoutMetrics.requiredContentWidth(entries: entries, config: cfg)
+        let totalWidth = min(displayMaxWidth, max(88.0, requiredWidth))
+        let totalHeight = BarwiseBarLayoutMetrics.panelHeight(for: cfg)
+        return BarwiseSize(width: totalWidth, height: totalHeight)
+    }
+
     /// Single-row strip sizing so all hidden items sit cleanly on one horizontal row without wrapping or clipping.
     public func estimatedPanelSize(itemCount: Int) -> BarwiseSize {
         let cfg = barConfig
-        let tileWidth = cfg.showLabels ? max(70.0, Double(cfg.iconSizePt) + 46.0) : max(42.0, Double(cfg.iconSizePt) + 20.0)
-        let tileHeight = Double(cfg.iconSizePt) + (cfg.showLabels ? 26.0 : 18.0)
-        let spacing = Double(cfg.itemSpacingPt)
-
         let displayMaxWidth = max(240.0, screens.activeDisplayGeometry().screenBounds.width - 32.0)
-
-        let itemsWidth: Double
-        if itemCount == 0 {
-            itemsWidth = 156.0
-        } else {
-            itemsWidth = Double(itemCount) * tileWidth + Double(max(0, itemCount - 1)) * spacing
-        }
-
-        // Horizontal padding (24pt) + divider & spacing (18pt) + trailing ⋯ button (28pt)
-        let totalWidth = min(displayMaxWidth, max(160.0, itemsWidth + 70.0))
-        let totalHeight = max(44.0, tileHeight + 14.0)
+        let requiredWidth = BarwiseBarLayoutMetrics.requiredContentWidth(itemCount: itemCount, config: cfg)
+        let totalWidth = min(displayMaxWidth, max(88.0, requiredWidth))
+        let totalHeight = BarwiseBarLayoutMetrics.panelHeight(for: cfg)
         return BarwiseSize(width: totalWidth, height: totalHeight)
     }
 

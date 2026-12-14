@@ -116,11 +116,12 @@ pub fn import_barwise_bundle_json(
         });
     }
 
-    let bundle: BarwiseExportBundle =
+    let mut bundle: BarwiseExportBundle =
         serde_json::from_value(raw_value).map_err(|err| BarwiseError::ConfigImport {
             message: format!("failed to decode .barwise.json bundle fields: {err}"),
         })?;
 
+    bundle.layout.normalize_separators();
     bundle.layout.validate()?;
     bundle.appearance.validate()?;
 

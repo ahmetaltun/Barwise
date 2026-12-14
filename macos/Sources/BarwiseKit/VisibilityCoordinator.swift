@@ -319,6 +319,26 @@ public final class VisibilityCoordinator {
         notifyChanged()
     }
 
+    // MARK: - Passive Visual Separators
+
+    public func addSeparator(_ separator: MenuBarSeparator) throws {
+        let updated = try core.addSeparator(config: config, separator: separator)
+        try persistConfig(updated)
+        notifyChanged()
+    }
+
+    public func updateSeparator(_ separator: MenuBarSeparator) throws {
+        let updated = try core.updateSeparator(config: config, separator: separator)
+        try persistConfig(updated)
+        notifyChanged()
+    }
+
+    public func removeSeparator(id separatorID: String) throws {
+        let updated = try core.removeSeparator(config: config, separatorID: separatorID)
+        try persistConfig(updated)
+        notifyChanged()
+    }
+
     /// Replaces the entire persisted `LayoutConfig` (used by `.barwise.json` `FullConfig` import, `D5`).
     public func replaceConfig(_ newConfig: LayoutConfig) throws {
         try persistConfig(newConfig)

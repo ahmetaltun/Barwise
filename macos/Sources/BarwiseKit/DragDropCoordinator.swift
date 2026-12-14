@@ -80,9 +80,10 @@ public final class DragDropCoordinator {
     public var hiddenPillFrame: BarwiseRect?
     public var alwaysHiddenPillFrame: BarwiseRect?
 
-    /// Live Barwise Bar panel rect and ordered items for in-bar drag reordering.
+    /// Live Barwise Bar panel rect and ordered items/entries for in-bar drag reordering.
     public var barwiseBarFrameProvider: () -> BarwiseRect? = { nil }
     public var barwiseBarItemsProvider: () -> [BarwiseBarItem] = { [] }
+    public var barwiseBarEntriesProvider: (() -> [BarwiseBarEntry])?
 
     public var onDragStateChanged: (() -> Void)?
 
@@ -358,8 +359,8 @@ public final class DragDropCoordinator {
         }
 
         if let targetIdx = session.inBarTargetIndex {
-            let currentItems = barwiseBarItemsProvider()
-            var ids = currentItems.map(\.id)
+            let currentEntries = currentBarwiseBarEntries()
+            var ids = currentEntries.map(\.orderID)
             if let fromIdx = ids.firstIndex(of: session.item.id) {
                 ids.remove(at: fromIdx)
                 let adjustedIdx = min(max(0, targetIdx > fromIdx ? targetIdx - 1 : targetIdx), ids.count)
@@ -379,10 +380,17 @@ public final class DragDropCoordinator {
         return false
     }
 
+    private func currentBarwiseBarEntries() -> [BarwiseBarEntry] {
+        if let provider = barwiseBarEntriesProvider {
+            return provider()
+        }
+        return barwiseBarItemsProvider().map { .item($0) }
+    }
+
     private func computeInBarDropIndex(at point: BarwisePoint) -> Int? {
         guard let barFrame = barwiseBarFrameProvider() else { return nil }
-        let items = barwiseBarItemsProvider()
-        guard items.count > 1 else { return nil }
+        let entries = currentBarwiseBarEntries()
+        guard entries.count > 1 else { return nil }
 
         // Generous vertical tolerance around the single-row Barwise Bar strip
         guard point.y >= barFrame.y - 12.0,
@@ -393,13 +401,13 @@ public final class DragDropCoordinator {
             return nil
         }
 
-        // Content area excludes left padding (12pt) and trailing divider + ⋯ menu button (~56pt)
-        let contentStartX = barFrame.x + 12.0
-        let contentWidth = max(40.0, barFrame.width - 68.0)
-        let slotWidth = contentWidth / Double(items.count)
-        let relativeX = point.x - contentStartX
-        let rawIndex = Int((relativeX / slotWidth).rounded())
-        return min(max(0, rawIndex), items.count)
+        let barConfig = visibility.config.barwiseBar
+        return BarwiseBarLayoutMetrics.inBarDropIndex(
+            cursorX: point.x,
+            barFrame: barFrame,
+            entries: entries,
+            config: barConfig
+        )
     }
 
     public func cancelAllDrags() {

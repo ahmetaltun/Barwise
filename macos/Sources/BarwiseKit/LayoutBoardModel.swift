@@ -33,6 +33,8 @@ public struct LayoutBoardItem: Identifiable, Equatable, Hashable, Sendable {
     public var positionKeys: [String]
     /// Representative position (largest distance from right edge = leftmost icon of this target).
     public var sortPosition: Double?
+    /// Non-nil when this board chip represents a passive visual separator rather than an app or system control.
+    public var separator: MenuBarSeparator?
 
     public init(
         id: String,
@@ -46,7 +48,8 @@ public struct LayoutBoardItem: Identifiable, Equatable, Hashable, Sendable {
         bundleID: String? = nil,
         sfSymbolName: String? = nil,
         positionKeys: [String] = [],
-        sortPosition: Double? = nil
+        sortPosition: Double? = nil,
+        separator: MenuBarSeparator? = nil
     ) {
         self.id = id
         self.target = target
@@ -60,11 +63,25 @@ public struct LayoutBoardItem: Identifiable, Equatable, Hashable, Sendable {
         self.sfSymbolName = sfSymbolName
         self.positionKeys = positionKeys
         self.sortPosition = sortPosition
+        self.separator = separator
+    }
+
+    public var isSeparator: Bool {
+        separator != nil
     }
 
     public var isSystemControl: Bool {
+        guard separator == nil else { return false }
         if case .systemControl = target { return true }
         return false
+    }
+
+    /// Canonical key matching `LayoutConfig.barwiseBarOrder` entries for Hidden tray ordering.
+    public var barwiseOrderCanonicalKey: String {
+        if let separator {
+            return "sep:\(separator.id)"
+        }
+        return target.canonicalKey
     }
 
     /// Number of distinct menu bar slots owned by this target (`>= 1`).
@@ -231,6 +248,41 @@ public enum LayoutBoardModel {
             }
         }
 
+        if filterKind == .all {
+            for separator in config.separators {
+                let section: MenuBarSection = separator.location == .topMenuBar ? .visible : .hidden
+                let autosaveSuffix = "::\(core.separatorAutosaveName(separator.id))"
+                let matchedSlots = separator.location == .topMenuBar
+                    ? sortedSlots.filter { $0.key.hasSuffix(autosaveSuffix) }
+                    : []
+                let styleTitle = separatorStyleTitle(separator.style)
+                let displayName = core.separatorDisplayName(separator)
+                let badge = core.separatorShortBadge(separator.id)
+                let totalWidth = core.separatorTotalWidthPt(separator)
+                let widthSubtitle = separator.style == .blankSpacer
+                    ? "\(badge) · \(styleTitle) · \(totalWidth) pt"
+                    : "\(badge) · \(styleTitle) · L \(separator.leadingSpacePt) / R \(separator.trailingSpacePt) pt"
+
+                items.append(
+                    LayoutBoardItem(
+                        id: "sep:\(separator.id)",
+                        target: .app(id: "com.barwise.app"),
+                        displayName: displayName,
+                        subtitle: widthSubtitle,
+                        section: section,
+                        isProtected: true,
+                        isShowWhileFrontmost: false,
+                        isAllowedInSystemPlist: true,
+                        bundleID: nil,
+                        sfSymbolName: separatorStyleSymbol(separator.style),
+                        positionKeys: matchedSlots.map(\.key),
+                        sortPosition: matchedSlots.first?.position,
+                        separator: separator
+                    )
+                )
+            }
+        }
+
         let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered: [LayoutBoardItem]
         if trimmedQuery.isEmpty {
@@ -240,6 +292,7 @@ public enum LayoutBoardModel {
                 item.displayName.lowercased().contains(trimmedQuery)
                     || item.subtitle.lowercased().contains(trimmedQuery)
                     || item.positionKeys.contains(where: { $0.lowercased().contains(trimmedQuery) })
+                    || (item.isSeparator && "separator".contains(trimmedQuery))
             }
         }
 
@@ -259,9 +312,24 @@ public enum LayoutBoardModel {
                 }
             }
 
+        // Hidden (Barwise Bar) tray respects custom `barwiseBarOrder` so users can position
+        // hidden apps and Barwise Bar passive separators in exact left-to-right order.
         let hidden = filtered
             .filter { $0.section == .hidden }
-            .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+            .sorted { lhs, rhs in
+                let lhsOrder = barwiseOrderRank(for: lhs, in: config.barwiseBarOrder)
+                let rhsOrder = barwiseOrderRank(for: rhs, in: config.barwiseBarOrder)
+                switch (lhsOrder, rhsOrder) {
+                case let (l?, r?) where l != r:
+                    return l < r
+                case (.some, .none):
+                    return true
+                case (.none, .some):
+                    return false
+                default:
+                    return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+                }
+            }
 
         let alwaysHidden = filtered
             .filter { $0.section == .alwaysHidden }
@@ -273,7 +341,11 @@ public enum LayoutBoardModel {
         } else {
             filteredSlots = sortedSlots.filter { slot in
                 slot.key.lowercased().contains(trimmedQuery)
-                    || humanSlotLabel(for: slot.key, appDisplayNameProvider: appDisplayNameProvider)
+                    || humanSlotLabel(
+                        for: slot.key,
+                        separators: config.separators,
+                        appDisplayNameProvider: appDisplayNameProvider
+                    )
                         .lowercased().contains(trimmedQuery)
             }
         }
@@ -373,15 +445,78 @@ public enum LayoutBoardModel {
         )
     }
 
+    /// Plans an updated `LayoutConfig.barwiseBarOrder` when dragging `draggedID` onto `destinationID`
+    /// inside the Layout Editor's `Hidden (Barwise Bar)` tray (supporting both hidden apps/controls
+    /// and passive Barwise Bar separators while preserving any multi-icon slot order & always-hidden IDs).
+    public static func planHiddenBarChipReorder(
+        draggedID: String,
+        ontoDestinationID destinationID: String,
+        hiddenItems: [LayoutBoardItem],
+        existingBarwiseBarOrder: [String]
+    ) -> [String]? {
+        guard draggedID != destinationID,
+              let sourceIndex = hiddenItems.firstIndex(where: { $0.id == draggedID }),
+              let destIndex = hiddenItems.firstIndex(where: { $0.id == destinationID })
+        else {
+            return nil
+        }
+
+        var reordered = hiddenItems
+        let moved = reordered.remove(at: sourceIndex)
+        let insertIndex = min(destIndex, reordered.count)
+        reordered.insert(moved, at: insertIndex)
+
+        var emitted: [String] = []
+        var consumed = Set<String>()
+        for chip in reordered {
+            let key = chip.barwiseOrderCanonicalKey
+            if chip.isSeparator {
+                emitted.append(key)
+                consumed.insert(key)
+            } else {
+                // Preserve any existing per-slot IDs (e.g., `app:com.example.stats#0`, `#1`) in order.
+                let slotMatches = existingBarwiseBarOrder.filter {
+                    $0 == key || $0.hasPrefix("\(key)#") || $0.hasPrefix("\(key)::")
+                }
+                if slotMatches.isEmpty {
+                    emitted.append(key)
+                    consumed.insert(key)
+                } else {
+                    for slotID in slotMatches where consumed.insert(slotID).inserted {
+                        emitted.append(slotID)
+                    }
+                }
+            }
+        }
+
+        // Preserve any unrelated entries (e.g., Always Hidden items) at the tail.
+        for existingID in existingBarwiseBarOrder where !consumed.contains(existingID) {
+            emitted.append(existingID)
+        }
+        return emitted
+    }
+
     /// Produces a friendly human-readable label for a `TrailingItemPreferredPositions` key.
     public static func humanSlotLabel(
         for key: String,
+        separators: [MenuBarSeparator] = [],
         appDisplayNameProvider: (String) -> String = { BarwiseItemCatalog.defaultDisplayName(forBundleID: $0) }
     ) -> String {
         if key == "module:Clock" { return "Clock (Anchored)" }
         if key == "module:BentoBox-0" { return "Control Center" }
         if key.hasPrefix("status:com.apple.campo::") { return "Spotlight" }
         if key.hasPrefix("status:com.apple.TextInputMenuAgent::") { return "Text Input" }
+        if let range = key.range(of: "::barwise-sep-") {
+            let sepID = String(key[range.upperBound...])
+            if let sep = separators.first(where: { $0.id == sepID }) {
+                let name = BarwiseCoreBindings.separatorDisplayName(separator: sep)
+                let badge = BarwiseCoreBindings.separatorShortBadge(id: sep.id)
+                let style = separatorStyleTitle(sep.style)
+                return "\(name) (\(badge) · \(style))"
+            }
+            let badge = BarwiseCoreBindings.separatorShortBadge(id: sepID)
+            return "Separator \(badge)"
+        }
 
         if key.hasPrefix("status:") {
             let body = String(key.dropFirst("status:".count))
@@ -447,9 +582,40 @@ public enum LayoutBoardModel {
 
         return sortedSlots.filter { slot in
             guard slot.key.hasPrefix("status:") else { return false }
+            // Keep Barwise's own passive separator slots separate from Barwise's anchor chip.
+            if slot.key.contains("::barwise-sep-") { return false }
             let body = String(slot.key.dropFirst("status:".count))
             let owner = (body.components(separatedBy: "::").first ?? body).lowercased()
             return candidateOwners.contains(owner)
+        }
+    }
+
+    public static func separatorStyleTitle(_ style: SeparatorStyle) -> String {
+        switch style {
+        case .hairline: return "Hairline"
+        case .dot: return "Dot"
+        case .blankSpacer: return "Blank Spacer"
+        case .slash: return "Slash"
+        }
+    }
+
+    public static func separatorStyleSymbol(_ style: SeparatorStyle) -> String {
+        switch style {
+        case .hairline: return "minus"
+        case .dot: return "circle.fill"
+        case .blankSpacer: return "arrow.left.and.right"
+        case .slash: return "line.diagonal"
+        }
+    }
+
+    private static func barwiseOrderRank(for item: LayoutBoardItem, in order: [String]) -> Int? {
+        let key = item.barwiseOrderCanonicalKey
+        if let exact = order.firstIndex(of: key) {
+            return exact
+        }
+        guard !item.isSeparator else { return nil }
+        return order.firstIndex {
+            $0.hasPrefix("\(key)#") || $0.hasPrefix("\(key)::")
         }
     }
 

@@ -266,7 +266,7 @@ struct AppearanceSettingsView: View {
                 )
             }
 
-            SwiftUI.Section("Barwise Bar Independent Styling") {
+            SwiftUI.Section("Barwise Bar Floating Panel Styling") {
                 Picker(
                     "Barwise Bar Theme",
                     selection: Binding(
@@ -291,6 +291,28 @@ struct AppearanceSettingsView: View {
                 } else {
                     barwiseBarCustomEditor
                 }
+
+                Divider()
+
+                sliderRow(
+                    title: "Horizontal Padding: \(model.barwiseBarConfig.horizontalPaddingPt) pt",
+                    value: Binding(
+                        get: { Double(model.barwiseBarConfig.horizontalPaddingPt) },
+                        set: { v in model.updateBarwiseBar { $0.horizontalPaddingPt = UInt32(v.rounded()) } }
+                    ),
+                    range: 0...32,
+                    step: 1
+                )
+
+                sliderRow(
+                    title: "Vertical Padding: \(model.barwiseBarConfig.verticalPaddingPt) pt",
+                    value: Binding(
+                        get: { Double(model.barwiseBarConfig.verticalPaddingPt) },
+                        set: { v in model.updateBarwiseBar { $0.verticalPaddingPt = UInt32(v.rounded()) } }
+                    ),
+                    range: 0...24,
+                    step: 1
+                )
             }
 
             SwiftUI.Section("Reset") {

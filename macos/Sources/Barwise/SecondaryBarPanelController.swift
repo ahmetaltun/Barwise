@@ -18,11 +18,13 @@ final class BarwiseFloatingPanel: NSPanel {
 /// Observable view model bridging `SecondaryBarCoordinator` to `BarwiseBarView`.
 @MainActor
 final class SecondaryBarViewModel: ObservableObject {
-    @Published var items: [BarwiseBarItem] = []
+    @Published var entries: [BarwiseBarEntry] = []
     @Published var barConfig: BarwiseBarConfig = BarwiseBarConfig(
         position: .underIcon,
         iconSizePt: 22,
         itemSpacingPt: 8,
+        horizontalPaddingPt: 12,
+        verticalPaddingPt: 6,
         showLabels: false,
         autoHide: .outsideClickOrEscape,
         autoHideDelayMs: 400,
@@ -139,8 +141,8 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
     }
 
     func syncPanel() {
-        if viewModel.items != coordinator.items {
-            viewModel.items = coordinator.items
+        if viewModel.entries != coordinator.entries {
+            viewModel.entries = coordinator.entries
         }
         if viewModel.barConfig != coordinator.barConfig {
             viewModel.barConfig = coordinator.barConfig
@@ -159,10 +161,10 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
 
         let cocoaFrame = ScreenGeometryProvider.topLeftToCocoa(targetRect)
         let cfg = coordinator.barConfig
-        let tileW = cfg.showLabels ? max(70.0, Double(cfg.iconSizePt) + 46.0) : max(42.0, Double(cfg.iconSizePt) + 20.0)
-        let neededW = Double(coordinator.items.count) * tileW
-            + Double(max(0, coordinator.items.count - 1)) * Double(cfg.itemSpacingPt)
-            + 70.0
+        let neededW = BarwiseBarLayoutMetrics.requiredContentWidth(
+            entries: coordinator.entries,
+            config: cfg
+        )
         let nextScroll = neededW > targetRect.width + 2.0
         if viewModel.needsHorizontalScroll != nextScroll {
             viewModel.needsHorizontalScroll = nextScroll
@@ -287,10 +289,10 @@ private struct BarwiseBarView: View {
     var body: some View {
         let cfg = model.barConfig
         let spacing = CGFloat(cfg.itemSpacingPt)
-        let tileWidth: CGFloat = cfg.showLabels ? max(70, CGFloat(cfg.iconSizePt) + 46) : max(42, CGFloat(cfg.iconSizePt) + 20)
+        let tileWidth = CGFloat(BarwiseBarLayoutMetrics.tileWidth(for: cfg))
 
         HStack(alignment: .center, spacing: 10) {
-            if model.items.isEmpty {
+            if model.entries.isEmpty {
                 Text(model.includeAlwaysHidden ? "No hidden or always-hidden items" : "No hidden items")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -320,8 +322,8 @@ private struct BarwiseBarView: View {
             .buttonStyle(.plain)
             .help("Barwise Menu")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.horizontal, CGFloat(cfg.horizontalPaddingPt))
+        .padding(.vertical, CGFloat(cfg.verticalPaddingPt))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             if let resolved = model.resolvedTheme, !resolved.useNativeLiquidGlass {
@@ -351,32 +353,40 @@ private struct BarwiseBarView: View {
 
     private func tileRow(cfg: BarwiseBarConfig, spacing: CGFloat, tileWidth: CGFloat) -> some View {
         HStack(alignment: .center, spacing: spacing) {
-            ForEach(Array(model.items.enumerated()), id: \.element.id) { index, item in
+            ForEach(Array(model.entries.enumerated()), id: \.element.id) { index, entry in
                 if model.inBarDropIndex == index {
                     inBarInsertionIndicator(height: max(22, CGFloat(cfg.iconSizePt) + 6))
                 }
-                BarwiseTileView(
-                    item: item,
-                    iconSize: CGFloat(cfg.iconSizePt),
-                    tileWidth: tileWidth,
-                    showLabel: cfg.showLabels,
-                    isBeingDragged: model.draggingItemID == item.id,
-                    onInvoke: { forceTransient in
-                        let loc = ScreenGeometryProvider.cocoaToTopLeft(NSEvent.mouseLocation)
-                        model.onInvokeItem?(item, BarwisePoint(x: loc.x, y: loc.y + 14), forceTransient)
-                    },
-                    onMoveSection: { section in
-                        model.onMoveSection?(item, section)
-                    },
-                    onToggleFrontmost: {
-                        model.onToggleFrontmost?(item)
-                    },
-                    onDragBegin: { pt in model.onDragOutBegin?(item, pt) },
-                    onDragMove: { pt in model.onDragOutMove?(pt) },
-                    onDragEnd: { pt in model.onDragOutEnd?(pt) }
-                )
+                switch entry {
+                case .item(let item):
+                    BarwiseTileView(
+                        item: item,
+                        iconSize: CGFloat(cfg.iconSizePt),
+                        tileWidth: tileWidth,
+                        showLabel: cfg.showLabels,
+                        isBeingDragged: model.draggingItemID == item.id,
+                        onInvoke: { forceTransient in
+                            let loc = ScreenGeometryProvider.cocoaToTopLeft(NSEvent.mouseLocation)
+                            model.onInvokeItem?(item, BarwisePoint(x: loc.x, y: loc.y + 14), forceTransient)
+                        },
+                        onMoveSection: { section in
+                            model.onMoveSection?(item, section)
+                        },
+                        onToggleFrontmost: {
+                            model.onToggleFrontmost?(item)
+                        },
+                        onDragBegin: { pt in model.onDragOutBegin?(item, pt) },
+                        onDragMove: { pt in model.onDragOutMove?(pt) },
+                        onDragEnd: { pt in model.onDragOutEnd?(pt) }
+                    )
+                case .separator(let separator):
+                    BarwiseSeparatorTileView(
+                        separator: separator,
+                        iconSize: CGFloat(cfg.iconSizePt)
+                    )
+                }
             }
-            if model.inBarDropIndex == model.items.count {
+            if model.inBarDropIndex == model.entries.count {
                 inBarInsertionIndicator(height: max(22, CGFloat(cfg.iconSizePt) + 6))
             }
         }
@@ -496,6 +506,64 @@ private struct BarwiseTileView: View {
                 }
             }
         }
+    }
+}
+
+/// Strictly passive visual separator inside the floating Barwise Bar (zero click, hover, or menu).
+private struct BarwiseSeparatorTileView: View {
+    let separator: MenuBarSeparator
+    let iconSize: CGFloat
+
+    var body: some View {
+        let opacity = Double(separator.opacityPercent) / 100.0
+        let coreWidth = CGFloat(BarwiseCoreBindings.separatorCoreWidthPt(separator: separator))
+        let leading = CGFloat(separator.leadingSpacePt)
+        let trailing = CGFloat(separator.trailingSpacePt)
+        let totalWidth = CGFloat(BarwiseCoreBindings.separatorTotalWidthPt(separator: separator))
+        let height = max(16, iconSize)
+
+        HStack(spacing: 0) {
+            if leading > 0 {
+                Color.clear.frame(width: leading)
+            }
+            ZStack {
+                switch separator.style {
+                case .hairline:
+                    Capsule()
+                        .fill(Color.primary.opacity(opacity))
+                        .frame(width: 1.5, height: max(12, iconSize * 0.68))
+                case .dot:
+                    Circle()
+                        .fill(Color.primary.opacity(opacity))
+                        .frame(width: 4.5, height: 4.5)
+                case .blankSpacer:
+                    Color.clear
+                case .slash:
+                    SeparatorSlashShape()
+                        .stroke(
+                            Color.primary.opacity(opacity),
+                            style: StrokeStyle(lineWidth: 1.4, lineCap: .round)
+                        )
+                        .frame(width: min(6.0, max(3.5, coreWidth * 0.58)), height: max(12, iconSize * 0.62))
+                }
+            }
+            .frame(width: coreWidth, height: height)
+            if trailing > 0 {
+                Color.clear.frame(width: trailing)
+            }
+        }
+        .frame(width: totalWidth, height: height)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+private struct SeparatorSlashShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        return path
     }
 }
 

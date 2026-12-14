@@ -575,3 +575,147 @@ func itemCatalogHandlesDuplicateBarwiseBarOrderSafely() throws {
     let items = BarwiseItemCatalog.buildAllItems(visibility: visibility, accessibility: ax)
     #expect(items.contains(where: { $0.bundleID == "com.example.alpha" }))
 }
+
+private struct P4MockWindowList: WindowListProviding {
+    func listWindows() -> [WindowSnapshot] { [] }
+}
+
+@MainActor
+@Test
+func passiveVisualSeparatorsIntegrateAcrossBoardBarwiseBarAndSearch() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("barwise-separators-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P4MockVisibilityBackend(
+        trackedApps: [
+            TrackedAppEntry(key: .bundle(bundleId: "com.barwise.app"), isAllowed: true, location: nil, menuItemLocations: []),
+            TrackedAppEntry(key: .bundle(bundleId: "com.example.alpha"), isAllowed: true, location: nil, menuItemLocations: []),
+            TrackedAppEntry(key: .bundle(bundleId: "com.example.beta"), isAllowed: true, location: nil, menuItemLocations: []),
+        ],
+        positions: [
+            PositionEntry(key: "status:com.barwise.app::Item-0", position: 260.0),
+            PositionEntry(key: "status:com.barwise.app::barwise-sep-s1", position: 210.0),
+            PositionEntry(key: "status:com.example.alpha::Item-0", position: 180.0),
+            PositionEntry(key: "module:Clock", position: 0.0),
+        ]
+    )
+    let ax = P4MockAccessibilityClient(trusted: true)
+    let screens = P4MockScreenProvider()
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: MockClock(),
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    let secondaryBar = SecondaryBarCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        screens: screens,
+        clock: MockClock()
+    )
+    let invocation = ItemInvocationCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        windowList: P4MockWindowList(),
+        screens: screens,
+        clock: MockClock()
+    )
+    let search = SearchCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        invocation: invocation
+    )
+    visibility.start()
+
+    try visibility.updateSection(target: .app(id: "com.example.alpha"), section: .hidden)
+    try visibility.updateSection(target: .app(id: "com.example.beta"), section: .hidden)
+
+    let topSep = MenuBarSeparator(
+        id: "s1",
+        name: "Work Divider",
+        style: .hairline,
+        location: .topMenuBar,
+        widthPt: 4,
+        opacityPercent: 40,
+        leadingSpacePt: 6,
+        trailingSpacePt: 10
+    )
+    let barSep = MenuBarSeparator(
+        id: "s2",
+        name: "",
+        style: .dot,
+        location: .barwiseBar,
+        widthPt: 6,
+        opacityPercent: 40,
+        leadingSpacePt: 8,
+        trailingSpacePt: 14
+    )
+    try visibility.addSeparator(topSep)
+    try visibility.addSeparator(barSep)
+
+    #expect(visibility.core.separatorCoreWidthPt(topSep) == 4)
+    #expect(visibility.core.separatorTotalWidthPt(topSep) == 20)
+    #expect(visibility.core.separatorDisplayName(topSep) == "Work Divider")
+    #expect(visibility.core.separatorDisplayName(barSep) == "Separator #2")
+    #expect(visibility.core.separatorShortBadge(barSep.id) == "#2")
+    #expect(
+        LayoutBoardModel.humanSlotLabel(
+            for: "status:com.barwise.app::barwise-sep-s1",
+            separators: visibility.config.separators
+        ) == "Work Divider (#1 · Hairline)"
+    )
+    #expect(BarwiseBarLayoutMetrics.entryWidth(for: .separator(barSep), config: visibility.config.barwiseBar) == 28.0)
+
+    // 1. LayoutBoard separates top-bar separator slot from Barwise's own anchor chip.
+    let board = LayoutBoardModel.build(
+        discoveredApps: visibility.discoveredApps,
+        systemControls: visibility.core.allSystemControls(),
+        preferredPositions: visibility.preferredPositions,
+        config: visibility.config,
+        core: visibility.core
+    )
+    let barwiseChip = try #require(board.visible.first(where: { $0.id == "app:com.barwise.app" }))
+    #expect(barwiseChip.positionKeys == ["status:com.barwise.app::Item-0"])
+    let topSepChip = try #require(board.visible.first(where: { $0.id == "sep:s1" }))
+    #expect(topSepChip.isSeparator)
+    #expect(topSepChip.positionKeys == ["status:com.barwise.app::barwise-sep-s1"])
+
+    // 2. Hidden tray includes the Barwise Bar separator and supports drag reordering into barwiseBarOrder.
+    let hiddenIDsBefore = board.hidden.map(\.id)
+    #expect(hiddenIDsBefore.contains("sep:s2"))
+    let nextOrder = try #require(
+        LayoutBoardModel.planHiddenBarChipReorder(
+            draggedID: "sep:s2",
+            ontoDestinationID: "app:com.example.alpha",
+            hiddenItems: board.hidden,
+            existingBarwiseBarOrder: visibility.config.barwiseBarOrder
+        )
+    )
+    try visibility.updateBarwiseBarOrder(nextOrder)
+
+    // 3. SecondaryBarCoordinator interleaves passive separators in custom order and computes width accurately.
+    visibility.dispatch(.clickReveal(includeAlwaysHidden: false))
+    secondaryBar.syncFromVisibility()
+    #expect(secondaryBar.isPanelVisible)
+    #expect(secondaryBar.entries.contains(where: { $0.orderID == "sep:s2" }))
+    #expect(secondaryBar.entries.first?.orderID == "sep:s2")
+    let expectedWidth = BarwiseBarLayoutMetrics.requiredContentWidth(
+        entries: secondaryBar.entries,
+        config: visibility.config.barwiseBar
+    )
+    #expect(expectedWidth > 100.0)
+
+    // 4. Quick Keyboard Search never surfaces passive visual separators.
+    search.open()
+    search.updateQuery("separator")
+    #expect(search.matches.isEmpty)
+    search.updateQuery("")
+    #expect(!search.matches.contains(where: { $0.id.hasPrefix("sep:") }))
+
+    // 5. Removing separator cleans both separators list and barwiseBarOrder.
+    try visibility.removeSeparator(id: "s2")
+    #expect(!visibility.config.separators.contains(where: { $0.id == "s2" }))
+    #expect(!visibility.config.barwiseBarOrder.contains("sep:s2"))
+}

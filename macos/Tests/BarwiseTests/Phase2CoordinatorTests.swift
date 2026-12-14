@@ -888,6 +888,23 @@ func barwiseItemCatalogStatsLabelsAndSingleRowSizing() throws {
     #expect(sizeFor4.height == sizeFor12.height)
     #expect(sizeFor12.width > sizeFor4.width)
     #expect(sizeFor12.width <= screens.display.screenBounds.width - 32.0)
+
+    // Updating horizontal/vertical padding updates panel width and height by exact 2× delta.
+    var tighter = visibility.config.barwiseBar
+    tighter.horizontalPaddingPt = 4
+    tighter.verticalPaddingPt = 2
+    try visibility.updateBarwiseBarConfig(tighter)
+    let tighterSize = bar.estimatedPanelSize(itemCount: 4)
+    #expect(tighterSize.width == sizeFor4.width - 16.0)
+    #expect(tighterSize.height == sizeFor4.height - 8.0)
+
+    var wider = visibility.config.barwiseBar
+    wider.horizontalPaddingPt = 24
+    wider.verticalPaddingPt = 16
+    try visibility.updateBarwiseBarConfig(wider)
+    let widerSize = bar.estimatedPanelSize(itemCount: 4)
+    #expect(widerSize.width == sizeFor4.width + 24.0)
+    #expect(widerSize.height == sizeFor4.height + 20.0)
 }
 
 @Test("⌘-drag resolves Spotlight and Control Center Wi-Fi while protecting Clock, and in-bar drag reorders Barwise Bar")

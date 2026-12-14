@@ -249,6 +249,71 @@ public struct CoreBridge: Sendable {
         BarwiseCoreBindings.defaultHotkeyBindings()
     }
 
+    // MARK: - Passive Visual Separators
+
+    public func separatorAutosaveName(_ id: String) -> String {
+        BarwiseCoreBindings.separatorAutosaveName(id: id)
+    }
+
+    public func separatorBarwiseBarItemID(_ id: String) -> String {
+        BarwiseCoreBindings.separatorBarwiseBarItemId(id: id)
+    }
+
+    public func separatorShortBadge(_ id: String) -> String {
+        BarwiseCoreBindings.separatorShortBadge(id: id)
+    }
+
+    public func separatorDisplayName(_ separator: MenuBarSeparator) -> String {
+        BarwiseCoreBindings.separatorDisplayName(separator: separator)
+    }
+
+    public func defaultSeparatorWidthPt(for style: SeparatorStyle) -> UInt32 {
+        BarwiseCoreBindings.defaultSeparatorWidthPt(style: style)
+    }
+
+    public func defaultSeparatorSideSpacePt() -> UInt32 {
+        BarwiseCoreBindings.defaultSeparatorSideSpacePt()
+    }
+
+    public func minSeparatorSideSpacePt() -> UInt32 {
+        BarwiseCoreBindings.minSeparatorSideSpacePt()
+    }
+
+    public func separatorCoreWidthPt(_ separator: MenuBarSeparator) -> UInt32 {
+        BarwiseCoreBindings.separatorCoreWidthPt(separator: separator)
+    }
+
+    public func separatorTotalWidthPt(_ separator: MenuBarSeparator) -> UInt32 {
+        BarwiseCoreBindings.separatorTotalWidthPt(separator: separator)
+    }
+
+    public func addSeparator(
+        config: LayoutConfig,
+        separator: MenuBarSeparator
+    ) throws -> LayoutConfig {
+        try mapError {
+            try BarwiseCoreBindings.layoutAddSeparator(config: config, separator: separator)
+        }
+    }
+
+    public func updateSeparator(
+        config: LayoutConfig,
+        separator: MenuBarSeparator
+    ) throws -> LayoutConfig {
+        try mapError {
+            try BarwiseCoreBindings.layoutUpdateSeparator(config: config, separator: separator)
+        }
+    }
+
+    public func removeSeparator(
+        config: LayoutConfig,
+        separatorID: String
+    ) throws -> LayoutConfig {
+        try mapError {
+            try BarwiseCoreBindings.layoutRemoveSeparator(config: config, separatorId: separatorID)
+        }
+    }
+
     public func updateBarwiseBar(
         config: LayoutConfig,
         barwiseBar: BarwiseBarConfig

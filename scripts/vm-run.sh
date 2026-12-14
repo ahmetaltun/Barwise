@@ -98,23 +98,41 @@ case "$cmd" in
       echo "Error: $ROOT_DIR/build/Barwise.app does not exist. Run ./scripts/bundle-app.sh first." >&2
       exit 1
     fi
-    echo "[vm-run] Deploying from VM read-only share ('$VM_SHARE_MOUNT/build') to ~/Desktop on $(resolve_vm_host)..."
+    target_host="$(resolve_vm_host)"
+    echo "[vm-run] Deploying Barwise.app (+ FakeItems.app) to ~/Desktop on ${target_host}..."
     vm_ssh "
       set -euo pipefail
-      SHARE=\"${VM_SHARE_MOUNT}/build\"
-      if [[ ! -d \"\$SHARE/Barwise.app\" ]]; then
-        echo \"Error: \$SHARE/Barwise.app not found inside VM. Check UTM shared folder mount.\" >&2
-        exit 1
-      fi
       pkill -x Barwise || true
       pkill -x FakeItems || true
       sleep 0.5
       rm -rf ~/Desktop/Barwise.app
-      ditto \"\$SHARE/Barwise.app\" ~/Desktop/Barwise.app
-      if [[ -d \"\$SHARE/FakeItems.app\" ]]; then
-        rm -rf ~/Desktop/FakeItems.app
-        ditto \"\$SHARE/FakeItems.app\" ~/Desktop/FakeItems.app
+    "
+
+    # Prefer fast VirtioFS copy when the freshly signed Mach-O binary is visible;
+    # fall back to streaming ditto over bridge100 SSH if VirtioFS dentry cache hides it.
+    if vm_ssh "[[ -f \"${VM_SHARE_MOUNT}/build/Barwise.app/Contents/MacOS/Barwise\" ]]"; then
+      vm_ssh "
+        set -euo pipefail
+        SHARE=\"${VM_SHARE_MOUNT}/build\"
+        ditto \"\$SHARE/Barwise.app\" ~/Desktop/Barwise.app
+        if [[ -f \"\$SHARE/FakeItems.app/Contents/MacOS/FakeItems\" ]]; then
+          rm -rf ~/Desktop/FakeItems.app
+          ditto \"\$SHARE/FakeItems.app\" ~/Desktop/FakeItems.app
+        fi
+      "
+    else
+      echo "[vm-run] VirtioFS share did not expose freshly signed Mach-O binary; streaming bundle over SSH..."
+      ditto -c -k --keepParent "$ROOT_DIR/build/Barwise.app" - \
+        | vm_ssh 'ditto -x -k - ~/Desktop'
+      if [[ -d "$ROOT_DIR/build/FakeItems.app" ]]; then
+        vm_ssh 'rm -rf ~/Desktop/FakeItems.app'
+        ditto -c -k --keepParent "$ROOT_DIR/build/FakeItems.app" - \
+          | vm_ssh 'ditto -x -k - ~/Desktop'
       fi
+    fi
+
+    vm_ssh "
+      set -euo pipefail
       codesign --verify --deep --strict ~/Desktop/Barwise.app
       if [[ -d ~/Desktop/FakeItems.app ]]; then
         codesign --verify --deep --strict ~/Desktop/FakeItems.app

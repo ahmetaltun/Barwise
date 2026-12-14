@@ -99,6 +99,42 @@ public struct BarwiseBarItem: Identifiable, Equatable, Hashable, Sendable {
     }
 }
 
+/// A single rendered slot inside the floating Barwise Bar strip: either an interactive menu bar
+/// item or a strictly passive visual separator.
+public enum BarwiseBarEntry: Identifiable, Equatable, Hashable, Sendable {
+    case item(BarwiseBarItem)
+    case separator(MenuBarSeparator)
+
+    public var id: String {
+        orderID
+    }
+
+    /// Canonical identifier stored inside `LayoutConfig.barwiseBarOrder`.
+    public var orderID: String {
+        switch self {
+        case .item(let item):
+            return item.id
+        case .separator(let separator):
+            return "sep:\(separator.id)"
+        }
+    }
+
+    public var isSeparator: Bool {
+        if case .separator = self { return true }
+        return false
+    }
+
+    public var item: BarwiseBarItem? {
+        if case .item(let item) = self { return item }
+        return nil
+    }
+
+    public var separator: MenuBarSeparator? {
+        if case .separator(let separator) = self { return separator }
+        return nil
+    }
+}
+
 /// Pure builder translating `VisibilityCoordinator` state + `AXExtrasMenuBar` items into
 /// deterministic `[BarwiseBarItem]` entries and Rust `SearchableItem` records.
 public enum BarwiseItemCatalog {
@@ -273,8 +309,8 @@ public enum BarwiseItemCatalog {
             uniquingKeysWith: { first, _ in first }
         )
         return items.sorted { lhs, rhs in
-            let lhsOrder = orderIndexByID[lhs.id]
-            let rhsOrder = orderIndexByID[rhs.id]
+            let lhsOrder = orderIndexByID[lhs.id] ?? orderIndexByID[lhs.target.canonicalKey]
+            let rhsOrder = orderIndexByID[rhs.id] ?? orderIndexByID[rhs.target.canonicalKey]
             switch (lhsOrder, rhsOrder) {
             case (let l?, let r?) where l != r:
                 return l < r
@@ -289,6 +325,54 @@ public enum BarwiseItemCatalog {
                 return lhs.id < rhs.id
             }
         }
+    }
+
+    /// Combines filtered Barwise Bar items with `BarwiseBar`-scoped passive visual separators
+    /// in deterministic `customOrder` (`LayoutConfig.barwiseBarOrder`) order.
+    public static func interleaveSeparators(
+        items: [BarwiseBarItem],
+        separators: [MenuBarSeparator],
+        customOrder: [String]
+    ) -> [BarwiseBarEntry] {
+        let barSeparators = separators.filter { $0.location == .barwiseBar }
+        guard !barSeparators.isEmpty else {
+            return items.map { .item($0) }
+        }
+
+        let orderIndexByID = Dictionary(
+            customOrder.enumerated().map { ($0.element, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var indexed: [(entry: BarwiseBarEntry, order: Int?, fallbackRank: Int, fallbackName: String)] = []
+        indexed.reserveCapacity(items.count + barSeparators.count)
+
+        for (idx, item) in items.enumerated() {
+            let order = orderIndexByID[item.id] ?? orderIndexByID[item.target.canonicalKey]
+            indexed.append((.item(item), order, idx, item.fullDisplayName.lowercased()))
+        }
+        for (idx, sep) in barSeparators.enumerated() {
+            let entry = BarwiseBarEntry.separator(sep)
+            let order = orderIndexByID[entry.orderID]
+            indexed.append((entry, order, items.count + idx, sep.id.lowercased()))
+        }
+
+        indexed.sort { lhs, rhs in
+            switch (lhs.order, rhs.order) {
+            case (let l?, let r?) where l != r:
+                return l < r
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                if lhs.fallbackRank != rhs.fallbackRank {
+                    return lhs.fallbackRank < rhs.fallbackRank
+                }
+                return lhs.fallbackName < rhs.fallbackName
+            }
+        }
+        return indexed.map(\.entry)
     }
 
     /// Resolves any menu bar `AXMenuBarItemInfo` (third-party app, Spotlight, Text Input, or

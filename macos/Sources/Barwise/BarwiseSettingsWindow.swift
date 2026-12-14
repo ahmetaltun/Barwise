@@ -54,6 +54,8 @@ final class BarwiseSettingsModel: ObservableObject {
     @Published var connectedDisplays: [ConnectedDisplayInfo] = []
     @Published var discoveredApps: [TrackedAppEntry] = []
     @Published var preferredPositions: [PositionEntry] = []
+    @Published var separators: [MenuBarSeparator] = []
+    @Published var barwiseBarOrder: [String] = []
     @Published var systemControls: [SystemControlDescriptor] = []
     @Published var journalSnapshot: JournalSnapshot?
     @Published var stallDetectedTargets: [String] = []
@@ -66,6 +68,8 @@ final class BarwiseSettingsModel: ObservableObject {
         position: .underIcon,
         iconSizePt: 22,
         itemSpacingPt: 8,
+        horizontalPaddingPt: 12,
+        verticalPaddingPt: 6,
         showLabels: false,
         autoHide: .outsideClickOrEscape,
         autoHideDelayMs: 400,
@@ -186,6 +190,8 @@ final class BarwiseSettingsModel: ObservableObject {
         assignIfChanged(\.discoveredApps, visibility.discoveredApps)
         let sortedPositions = visibility.preferredPositions.sorted { $0.position < $1.position }
         assignIfChanged(\.preferredPositions, sortedPositions)
+        assignIfChanged(\.separators, visibility.config.separators)
+        assignIfChanged(\.barwiseBarOrder, visibility.config.barwiseBarOrder)
         assignIfChanged(\.journalSnapshot, visibility.journalSnapshot)
         assignIfChanged(\.stallDetectedTargets, visibility.stallDetectedTargets)
         assignIfChanged(\.lastErrorMessage, overlay.lastErrorMessage ?? visibility.lastErrorMessage)
@@ -345,6 +351,66 @@ final class BarwiseSettingsModel: ObservableObject {
         do {
             try visibility.resetLayoutRulesToDefault()
             backupNotice = "Reset layout rules to defaults and restored all Barwise-hidden items."
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    var canAddMoreSeparators: Bool {
+        separators.count < 12
+    }
+
+    func addSeparator(location: SeparatorLocation, style: SeparatorStyle = .hairline) {
+        let existingIDs = Set(visibility.config.separators.map(\.id))
+        var counter = 1
+        while existingIDs.contains("s\(counter)") {
+            counter += 1
+        }
+        let defaultSideSpace: UInt32 = (style == .blankSpacer) ? 0 : coreBridge.defaultSeparatorSideSpacePt()
+        let separator = MenuBarSeparator(
+            id: "s\(counter)",
+            name: "Separator \(counter)",
+            style: style,
+            location: location,
+            widthPt: coreBridge.defaultSeparatorWidthPt(for: style),
+            opacityPercent: 40,
+            leadingSpacePt: defaultSideSpace,
+            trailingSpacePt: defaultSideSpace
+        )
+        do {
+            try visibility.addSeparator(separator)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    func updateSeparator(_ separator: MenuBarSeparator) {
+        do {
+            try visibility.updateSeparator(separator)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    func removeSeparator(id: String) {
+        do {
+            try visibility.removeSeparator(id: id)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    func updateBarwiseBarOrder(_ order: [String]) {
+        do {
+            try visibility.updateBarwiseBarOrder(order)
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -1091,6 +1157,34 @@ private struct BarwiseSettingsRootView: View {
                         ),
                         in: 2...24,
                         step: 2
+                    )
+                    .frame(width: 210)
+                }
+
+                HStack {
+                    Text("Horizontal Padding: \(model.barwiseBarConfig.horizontalPaddingPt) pt")
+                    Spacer()
+                    Slider(
+                        value: Binding(
+                            get: { Double(model.barwiseBarConfig.horizontalPaddingPt) },
+                            set: { val in model.updateBarwiseBar { $0.horizontalPaddingPt = UInt32(val.rounded()) } }
+                        ),
+                        in: 0...32,
+                        step: 1
+                    )
+                    .frame(width: 210)
+                }
+
+                HStack {
+                    Text("Vertical Padding: \(model.barwiseBarConfig.verticalPaddingPt) pt")
+                    Spacer()
+                    Slider(
+                        value: Binding(
+                            get: { Double(model.barwiseBarConfig.verticalPaddingPt) },
+                            set: { val in model.updateBarwiseBar { $0.verticalPaddingPt = UInt32(val.rounded()) } }
+                        ),
+                        in: 0...24,
+                        step: 1
                     )
                     .frame(width: 210)
                 }

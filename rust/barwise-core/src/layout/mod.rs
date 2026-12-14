@@ -275,12 +275,228 @@ pub enum AutoHideStrategy {
     ManualToggle,
 }
 
-/// Barwise Bar visual density, positioning, hover, and auto-hide configuration (`2.1`).
+/// Default horizontal inner padding (in points) for the floating Barwise Bar panel.
+pub const DEFAULT_BARWISE_BAR_HORIZONTAL_PADDING_PT: u32 = 12;
+/// Default vertical inner padding (in points) for the floating Barwise Bar panel.
+pub const DEFAULT_BARWISE_BAR_VERTICAL_PADDING_PT: u32 = 6;
+/// Maximum number of passive visual separators allowed across both menu bars.
+pub const MAX_SEPARATORS: usize = 12;
+/// Minimum horizontal width (in points) for a passive visual separator.
+pub const MIN_SEPARATOR_WIDTH_PT: u32 = 4;
+/// Maximum horizontal width (in points) for a passive visual separator.
+pub const MAX_SEPARATOR_WIDTH_PT: u32 = 64;
+/// Minimum opacity percentage for a visible separator glyph.
+pub const MIN_SEPARATOR_OPACITY_PERCENT: u32 = 10;
+/// Maximum opacity percentage for a visible separator glyph.
+pub const MAX_SEPARATOR_OPACITY_PERCENT: u32 = 100;
+/// Default opacity percentage for newly created separators.
+pub const DEFAULT_SEPARATOR_OPACITY_PERCENT: u32 = 40;
+/// Minimum left or right padding space (in points) around a visible separator (`Hairline`/`Dot`/`Slash`).
+pub const MIN_SEPARATOR_SIDE_SPACE_PT: u32 = 2;
+/// Maximum left or right padding space (in points) around a passive separator.
+pub const MAX_SEPARATOR_SIDE_SPACE_PT: u32 = 32;
+/// Default left/right padding space (in points) for newly created or migrated visible separators.
+pub const DEFAULT_SEPARATOR_SIDE_SPACE_PT: u32 = 8;
+/// Maximum character length for a user-assigned separator display name.
+pub const MAX_SEPARATOR_NAME_LEN: usize = 40;
+/// Stable `NSStatusItem.autosaveName` prefix for top menu bar passive separators.
+pub const SEPARATOR_AUTOSAVE_PREFIX: &str = "barwise-sep-";
+/// Stable item ID prefix used inside `barwise_bar_order` for Barwise Bar separators.
+pub const SEPARATOR_BARWISE_BAR_ID_PREFIX: &str = "sep:";
+
+/// Visual rendering style for a passive menu bar separator.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, uniffi::Enum,
+)]
+pub enum SeparatorStyle {
+    /// Subtle vertical rounded bar (`|`).
+    Hairline,
+    /// Small centered circular dot (`•`).
+    Dot,
+    /// Invisible fixed-width horizontal gap (` `).
+    BlankSpacer,
+    /// Subtle angled diagonal slash (`/`).
+    Slash,
+}
+
+/// Which menu bar hosts a passive visual separator.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, uniffi::Enum,
+)]
+pub enum SeparatorLocation {
+    /// Native passive `NSStatusItem` on the top macOS 27 menu bar.
+    TopMenuBar,
+    /// Passive divider tile inside the floating Barwise Bar.
+    BarwiseBar,
+}
+
+fn default_separator_side_space_pt_serde() -> u32 {
+    DEFAULT_SEPARATOR_SIDE_SPACE_PT
+}
+
+/// A passive, visual-only separator owned and managed by Barwise inside the Layout Editor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Record)]
+pub struct MenuBarSeparator {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub style: SeparatorStyle,
+    pub location: SeparatorLocation,
+    pub width_pt: u32,
+    pub opacity_percent: u32,
+    #[serde(default = "default_separator_side_space_pt_serde")]
+    pub leading_space_pt: u32,
+    #[serde(default = "default_separator_side_space_pt_serde")]
+    pub trailing_space_pt: u32,
+}
+
+impl MenuBarSeparator {
+    /// Stable `NSStatusItem.autosaveName` used on the top menu bar.
+    pub fn autosave_name(&self) -> String {
+        format!("{SEPARATOR_AUTOSAVE_PREFIX}{}", self.id)
+    }
+
+    /// Stable ID used inside `LayoutConfig.barwise_bar_order` for Barwise Bar separators.
+    pub fn barwise_bar_item_id(&self) -> String {
+        format!("{SEPARATOR_BARWISE_BAR_ID_PREFIX}{}", self.id)
+    }
+
+    /// Short human-readable badge derived from `id` (e.g. `"s1"` -> `"#1"`).
+    pub fn short_badge(&self) -> String {
+        if let Some(num) = self.id.strip_prefix('s') {
+            if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+                return format!("#{num}");
+            }
+        }
+        format!("#{}", self.id)
+    }
+
+    /// Human-readable label for Layout Editor chips and rows (falls back to `"Separator #1"`).
+    pub fn display_name(&self) -> String {
+        let trimmed = self.name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        format!("Separator {}", self.short_badge())
+    }
+
+    /// Intrinsic glyph box width (excluding user-configured left/right spacing).
+    pub fn core_width_pt(&self) -> u32 {
+        match self.style {
+            SeparatorStyle::Hairline => 4,
+            SeparatorStyle::Dot => 6,
+            SeparatorStyle::Slash => 8,
+            SeparatorStyle::BlankSpacer => self.width_pt,
+        }
+    }
+
+    /// Total horizontal footprint in points (`leading_space_pt + core_width_pt + trailing_space_pt`).
+    pub fn total_width_pt(&self) -> u32 {
+        self.leading_space_pt
+            .saturating_add(self.core_width_pt())
+            .saturating_add(self.trailing_space_pt)
+    }
+
+    /// Upgrades legacy `0 pt` side-spacing values on visible separators to `DEFAULT_SEPARATOR_SIDE_SPACE_PT`.
+    pub fn normalize_legacy_defaults(&mut self) {
+        self.name = self.name.trim().to_string();
+        if self.style == SeparatorStyle::BlankSpacer {
+            if self.width_pt < MIN_SEPARATOR_WIDTH_PT {
+                self.width_pt = default_separator_width_pt(SeparatorStyle::BlankSpacer);
+            }
+        } else {
+            if self.leading_space_pt < MIN_SEPARATOR_SIDE_SPACE_PT {
+                self.leading_space_pt = DEFAULT_SEPARATOR_SIDE_SPACE_PT;
+            }
+            if self.trailing_space_pt < MIN_SEPARATOR_SIDE_SPACE_PT {
+                self.trailing_space_pt = DEFAULT_SEPARATOR_SIDE_SPACE_PT;
+            }
+        }
+    }
+}
+
+/// Returns the short visual badge for a separator ID (e.g. `"s1"` -> `"#1"`).
+#[uniffi::export]
+pub fn separator_short_badge(id: String) -> String {
+    if let Some(num) = id.strip_prefix('s') {
+        if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("#{num}");
+        }
+    }
+    format!("#{id}")
+}
+
+/// Returns the human-readable display name for a [`MenuBarSeparator`].
+#[uniffi::export]
+pub fn separator_display_name(separator: MenuBarSeparator) -> String {
+    separator.display_name()
+}
+
+/// Returns the default side padding (in points) for visible separators (`Hairline`/`Dot`/`Slash`).
+#[uniffi::export]
+pub fn default_separator_side_space_pt() -> u32 {
+    DEFAULT_SEPARATOR_SIDE_SPACE_PT
+}
+
+/// Returns the minimum side padding (in points) for visible separators (`Hairline`/`Dot`/`Slash`).
+#[uniffi::export]
+pub fn min_separator_side_space_pt() -> u32 {
+    MIN_SEPARATOR_SIDE_SPACE_PT
+}
+
+/// Returns the stable `NSStatusItem.autosaveName` for a separator ID.
+#[uniffi::export]
+pub fn separator_autosave_name(id: String) -> String {
+    format!("{SEPARATOR_AUTOSAVE_PREFIX}{id}")
+}
+
+/// Returns the stable `barwise_bar_order` ID for a Barwise Bar separator.
+#[uniffi::export]
+pub fn separator_barwise_bar_item_id(id: String) -> String {
+    format!("{SEPARATOR_BARWISE_BAR_ID_PREFIX}{id}")
+}
+
+/// Returns the intrinsic glyph box width (excluding left/right padding) for a [`MenuBarSeparator`].
+#[uniffi::export]
+pub fn separator_core_width_pt(separator: MenuBarSeparator) -> u32 {
+    separator.core_width_pt()
+}
+
+/// Returns the total horizontal footprint (in points) for a [`MenuBarSeparator`].
+#[uniffi::export]
+pub fn separator_total_width_pt(separator: MenuBarSeparator) -> u32 {
+    separator.total_width_pt()
+}
+
+/// Returns the recommended default horizontal width (in points) for a [`SeparatorStyle`].
+#[uniffi::export]
+pub fn default_separator_width_pt(style: SeparatorStyle) -> u32 {
+    match style {
+        SeparatorStyle::Hairline => 4,
+        SeparatorStyle::Dot => 6,
+        SeparatorStyle::BlankSpacer => 18,
+        SeparatorStyle::Slash => 8,
+    }
+}
+
+fn default_barwise_bar_horizontal_padding_pt() -> u32 {
+    DEFAULT_BARWISE_BAR_HORIZONTAL_PADDING_PT
+}
+
+fn default_barwise_bar_vertical_padding_pt() -> u32 {
+    DEFAULT_BARWISE_BAR_VERTICAL_PADDING_PT
+}
+
+/// Barwise Bar visual density, padding, positioning, hover, and auto-hide configuration (`2.1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct BarwiseBarConfig {
     pub position: BarwiseBarPosition,
     pub icon_size_pt: u32,
     pub item_spacing_pt: u32,
+    #[serde(default = "default_barwise_bar_horizontal_padding_pt")]
+    pub horizontal_padding_pt: u32,
+    #[serde(default = "default_barwise_bar_vertical_padding_pt")]
+    pub vertical_padding_pt: u32,
     pub show_labels: bool,
     pub auto_hide: AutoHideStrategy,
     pub auto_hide_delay_ms: u64,
@@ -294,6 +510,8 @@ impl Default for BarwiseBarConfig {
             position: BarwiseBarPosition::UnderIcon,
             icon_size_pt: 22,
             item_spacing_pt: 8,
+            horizontal_padding_pt: DEFAULT_BARWISE_BAR_HORIZONTAL_PADDING_PT,
+            vertical_padding_pt: DEFAULT_BARWISE_BAR_VERTICAL_PADDING_PT,
             show_labels: false,
             auto_hide: AutoHideStrategy::OutsideClickOrEscape,
             auto_hide_delay_ms: 400,
@@ -419,6 +637,9 @@ pub struct LayoutConfig {
     /// User-customized left-to-right ordering of item IDs inside the Barwise Bar.
     #[serde(default)]
     pub barwise_bar_order: Vec<String>,
+    /// Passive visual separators rendered on the top menu bar and/or inside the Barwise Bar.
+    #[serde(default)]
+    pub separators: Vec<MenuBarSeparator>,
 }
 
 impl Default for LayoutConfig {
@@ -435,6 +656,7 @@ impl Default for LayoutConfig {
             empty_space_triggers: EmptySpaceTriggerConfig::default(),
             hotkeys: default_hotkey_bindings(),
             barwise_bar_order: Vec::new(),
+            separators: Vec::new(),
         }
     }
 }
@@ -558,6 +780,13 @@ impl LayoutConfig {
             .is_some_and(|r| r.show_while_frontmost)
     }
 
+    /// Normalizes legacy persisted separator fields (e.g. upgrading pre-spacing `0 pt` values to defaults).
+    pub fn normalize_separators(&mut self) {
+        for sep in &mut self.separators {
+            sep.normalize_legacy_defaults();
+        }
+    }
+
     /// Validates schema version and rule invariants.
     pub fn validate(&self) -> Result<(), BarwiseError> {
         if self.schema_version != LAYOUT_CONFIG_SCHEMA_VERSION {
@@ -580,6 +809,7 @@ impl LayoutConfig {
         }
         validate_barwise_bar_config(&self.barwise_bar)?;
         validate_empty_space_triggers(&self.empty_space_triggers)?;
+        validate_separators(&self.separators)?;
         Ok(())
     }
 
@@ -605,6 +835,22 @@ fn validate_barwise_bar_config(cfg: &BarwiseBarConfig) -> Result<(), BarwiseErro
             message: format!(
                 "Barwise Bar item_spacing_pt ({}) must be between 2 and 24 pt",
                 cfg.item_spacing_pt
+            ),
+        });
+    }
+    if cfg.horizontal_padding_pt > 32 {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "Barwise Bar horizontal_padding_pt ({}) must be between 0 and 32 pt",
+                cfg.horizontal_padding_pt
+            ),
+        });
+    }
+    if cfg.vertical_padding_pt > 24 {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "Barwise Bar vertical_padding_pt ({}) must be between 0 and 24 pt",
+                cfg.vertical_padding_pt
             ),
         });
     }
@@ -644,6 +890,95 @@ fn validate_target(target: &VisibilityTarget) -> Result<(), BarwiseError> {
         if id.trim().is_empty() {
             return Err(BarwiseError::InvalidInput {
                 message: "app VisibilityTarget id must not be empty".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_separator(separator: &MenuBarSeparator) -> Result<(), BarwiseError> {
+    let trimmed = separator.id.trim();
+    if trimmed.is_empty() || trimmed != separator.id || trimmed.len() > 64 {
+        return Err(BarwiseError::InvalidInput {
+            message: "separator id must be 1..=64 non-whitespace characters".to_string(),
+        });
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "separator id '{}' may only contain ASCII letters, digits, '-' or '_'",
+                separator.id
+            ),
+        });
+    }
+    if separator.name.trim().chars().count() > MAX_SEPARATOR_NAME_LEN {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "separator name must be at most {MAX_SEPARATOR_NAME_LEN} characters"
+            ),
+        });
+    }
+    if !(MIN_SEPARATOR_WIDTH_PT..=MAX_SEPARATOR_WIDTH_PT).contains(&separator.width_pt) {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "separator width_pt ({}) must be between {} and {} pt",
+                separator.width_pt, MIN_SEPARATOR_WIDTH_PT, MAX_SEPARATOR_WIDTH_PT
+            ),
+        });
+    }
+    if !(MIN_SEPARATOR_OPACITY_PERCENT..=MAX_SEPARATOR_OPACITY_PERCENT)
+        .contains(&separator.opacity_percent)
+    {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "separator opacity_percent ({}) must be between {} and {}",
+                separator.opacity_percent,
+                MIN_SEPARATOR_OPACITY_PERCENT,
+                MAX_SEPARATOR_OPACITY_PERCENT
+            ),
+        });
+    }
+    let min_side = if separator.style == SeparatorStyle::BlankSpacer {
+        0
+    } else {
+        MIN_SEPARATOR_SIDE_SPACE_PT
+    };
+    if !(min_side..=MAX_SEPARATOR_SIDE_SPACE_PT).contains(&separator.leading_space_pt) {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "separator leading_space_pt ({}) must be between {} and {} pt",
+                separator.leading_space_pt, min_side, MAX_SEPARATOR_SIDE_SPACE_PT
+            ),
+        });
+    }
+    if !(min_side..=MAX_SEPARATOR_SIDE_SPACE_PT).contains(&separator.trailing_space_pt) {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "separator trailing_space_pt ({}) must be between {} and {} pt",
+                separator.trailing_space_pt, min_side, MAX_SEPARATOR_SIDE_SPACE_PT
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_separators(separators: &[MenuBarSeparator]) -> Result<(), BarwiseError> {
+    if separators.len() > MAX_SEPARATORS {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "at most {MAX_SEPARATORS} passive visual separators are allowed (found {})",
+                separators.len()
+            ),
+        });
+    }
+    for (idx, sep) in separators.iter().enumerate() {
+        validate_separator(sep)?;
+        if separators[..idx].iter().any(|prev| prev.id == sep.id) {
+            return Err(BarwiseError::InvalidInput {
+                message: format!("duplicate separator id '{}'", sep.id),
             });
         }
     }
@@ -772,6 +1107,92 @@ pub fn layout_set_barwise_bar_order(
     Ok(config)
 }
 
+/// Adds a new passive visual separator to `config`, enforcing uniqueness and the max cap.
+#[uniffi::export]
+pub fn layout_add_separator(
+    mut config: LayoutConfig,
+    separator: MenuBarSeparator,
+) -> Result<LayoutConfig, BarwiseError> {
+    validate_separator(&separator)?;
+    if config.separators.len() >= MAX_SEPARATORS {
+        return Err(BarwiseError::InvalidInput {
+            message: format!(
+                "maximum of {MAX_SEPARATORS} visual separators reached; remove an existing separator first"
+            ),
+        });
+    }
+    if config.separators.iter().any(|s| s.id == separator.id) {
+        return Err(BarwiseError::InvalidInput {
+            message: format!("a separator with id '{}' already exists", separator.id),
+        });
+    }
+    if separator.location == SeparatorLocation::BarwiseBar && !config.barwise_bar_order.is_empty() {
+        let order_id = separator.barwise_bar_item_id();
+        if !config.barwise_bar_order.contains(&order_id) {
+            config.barwise_bar_order.push(order_id);
+        }
+    }
+    config.separators.push(separator);
+    Ok(config)
+}
+
+/// Updates an existing passive visual separator by `id`.
+#[uniffi::export]
+pub fn layout_update_separator(
+    mut config: LayoutConfig,
+    separator: MenuBarSeparator,
+) -> Result<LayoutConfig, BarwiseError> {
+    validate_separator(&separator)?;
+    let Some(existing) = config
+        .separators
+        .iter_mut()
+        .find(|s| s.id == separator.id)
+    else {
+        return Err(BarwiseError::EntryNotFound {
+            target: separator.id.clone(),
+            message: format!("separator '{}' does not exist", separator.id),
+        });
+    };
+    let prev_location = existing.location;
+    *existing = separator.clone();
+
+    let order_id = separator.barwise_bar_item_id();
+    if prev_location != separator.location {
+        match separator.location {
+            SeparatorLocation::TopMenuBar => {
+                config.barwise_bar_order.retain(|id| id != &order_id);
+            }
+            SeparatorLocation::BarwiseBar => {
+                if !config.barwise_bar_order.is_empty()
+                    && !config.barwise_bar_order.contains(&order_id)
+                {
+                    config.barwise_bar_order.push(order_id);
+                }
+            }
+        }
+    }
+    Ok(config)
+}
+
+/// Removes a passive visual separator by `id` and cleans up any Barwise Bar order reference.
+#[uniffi::export]
+pub fn layout_remove_separator(
+    mut config: LayoutConfig,
+    separator_id: String,
+) -> Result<LayoutConfig, BarwiseError> {
+    let before = config.separators.len();
+    config.separators.retain(|s| s.id != separator_id);
+    if config.separators.len() == before {
+        return Err(BarwiseError::EntryNotFound {
+            target: separator_id.clone(),
+            message: format!("separator '{separator_id}' does not exist"),
+        });
+    }
+    let order_id = separator_barwise_bar_item_id(separator_id);
+    config.barwise_bar_order.retain(|id| id != &order_id);
+    Ok(config)
+}
+
 /// Atomically persists `config` as pretty JSON (`write tmp + fsync + rename + dir fsync`).
 #[uniffi::export]
 pub fn save_layout_config(path: String, mut config: LayoutConfig) -> Result<(), BarwiseError> {
@@ -802,6 +1223,7 @@ pub fn load_layout_config(path: String) -> Result<LayoutConfig, BarwiseError> {
         serde_json::from_slice(&bytes).map_err(|err| BarwiseError::StatePersistence {
             message: format!("failed to parse layout config JSON at '{path}': {err}"),
         })?;
+    config.normalize_separators();
     config.validate()?;
     config.sort_canonical();
     Ok(config)
@@ -1042,5 +1464,269 @@ mod tests {
         // Per-display reveal modes and hotkeys are preserved on rule reset.
         assert_eq!(reset.per_display_reveal_modes.len(), 1);
         assert_eq!(reset.hotkeys.len(), 4);
+    }
+
+    #[test]
+    fn barwise_bar_padding_defaults_validate_and_load_backward_compatibly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy-no-padding.json");
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "new_app_default": "Visible",
+            "default_reveal_mode": "BarwiseBar",
+            "per_display_reveal_modes": [],
+            "rules": [],
+            "auto_presentation_enabled": false,
+            "auto_resync_on_stall": false,
+            "barwise_bar": {
+                "position": "UnderIcon",
+                "icon_size_pt": 24,
+                "item_spacing_pt": 10,
+                "show_labels": true,
+                "auto_hide": "OutsideClickOrEscape",
+                "auto_hide_delay_ms": 400,
+                "hover_anchor_to_reveal": false,
+                "hover_delay_ms": 200
+            }
+        }"#;
+        fs::write(&path, legacy_json).expect("write");
+
+        let loaded = load_layout_config(path.to_string_lossy().into_owned()).expect("load");
+        assert_eq!(
+            loaded.barwise_bar.horizontal_padding_pt,
+            DEFAULT_BARWISE_BAR_HORIZONTAL_PADDING_PT
+        );
+        assert_eq!(
+            loaded.barwise_bar.vertical_padding_pt,
+            DEFAULT_BARWISE_BAR_VERTICAL_PADDING_PT
+        );
+
+        let mut custom = loaded.barwise_bar.clone();
+        custom.horizontal_padding_pt = 0;
+        custom.vertical_padding_pt = 0;
+        let updated = layout_update_barwise_bar(loaded.clone(), custom).expect("0 pt padding valid");
+        assert_eq!(updated.barwise_bar.horizontal_padding_pt, 0);
+        assert_eq!(updated.barwise_bar.vertical_padding_pt, 0);
+
+        let mut too_wide = loaded.barwise_bar.clone();
+        too_wide.horizontal_padding_pt = 33;
+        assert!(matches!(
+            layout_update_barwise_bar(loaded.clone(), too_wide),
+            Err(BarwiseError::InvalidInput { .. })
+        ));
+
+        let mut too_tall = loaded.barwise_bar.clone();
+        too_tall.vertical_padding_pt = 25;
+        assert!(matches!(
+            layout_update_barwise_bar(loaded, too_tall),
+            Err(BarwiseError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn separators_crud_validation_and_persistence_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("layout-with-separators.json");
+
+        let mut cfg = default_layout_config();
+        cfg = layout_set_barwise_bar_order(cfg, vec!["app:com.example.a#0".to_string()])
+            .expect("set order");
+
+        let top_sep = MenuBarSeparator {
+            id: "top-1".to_string(),
+            name: "Work Divider".to_string(),
+            style: SeparatorStyle::Hairline,
+            location: SeparatorLocation::TopMenuBar,
+            width_pt: default_separator_width_pt(SeparatorStyle::Hairline),
+            opacity_percent: DEFAULT_SEPARATOR_OPACITY_PERCENT,
+            leading_space_pt: 6,
+            trailing_space_pt: 12,
+        };
+        let bar_sep = MenuBarSeparator {
+            id: "bar-1".to_string(),
+            name: String::new(),
+            style: SeparatorStyle::BlankSpacer,
+            location: SeparatorLocation::BarwiseBar,
+            width_pt: default_separator_width_pt(SeparatorStyle::BlankSpacer),
+            opacity_percent: 40,
+            leading_space_pt: 0,
+            trailing_space_pt: 0,
+        };
+        assert_eq!(separator_display_name(top_sep.clone()), "Work Divider");
+        assert_eq!(separator_display_name(bar_sep.clone()), "Separator #bar-1");
+        assert_eq!(separator_short_badge("s2".to_string()), "#2");
+        assert_eq!(separator_core_width_pt(top_sep.clone()), 4);
+        assert_eq!(separator_total_width_pt(top_sep.clone()), 22);
+        assert_eq!(separator_total_width_pt(bar_sep.clone()), 18);
+
+        cfg = layout_add_separator(cfg, top_sep.clone()).expect("add top sep");
+        cfg = layout_add_separator(cfg, bar_sep.clone()).expect("add bar sep");
+        assert_eq!(cfg.separators.len(), 2);
+        assert_eq!(
+            cfg.barwise_bar_order,
+            vec!["app:com.example.a#0".to_string(), "sep:bar-1".to_string()]
+        );
+        assert_eq!(separator_autosave_name("top-1".to_string()), "barwise-sep-top-1");
+
+        // Reject duplicate ID
+        assert!(matches!(
+            layout_add_separator(cfg.clone(), top_sep.clone()),
+            Err(BarwiseError::InvalidInput { .. })
+        ));
+
+        // Reject invalid characters in ID (e.g. "::" or space)
+        let bad_id = MenuBarSeparator {
+            id: "bad::id".to_string(),
+            ..top_sep.clone()
+        };
+        assert!(matches!(
+            layout_add_separator(cfg.clone(), bad_id),
+            Err(BarwiseError::InvalidInput { .. })
+        ));
+
+        // Reject out-of-range width and opacity
+        let bad_width = MenuBarSeparator {
+            id: "w-bad".to_string(),
+            width_pt: 2,
+            ..top_sep.clone()
+        };
+        assert!(matches!(
+            layout_add_separator(cfg.clone(), bad_width),
+            Err(BarwiseError::InvalidInput { .. })
+        ));
+        let bad_opacity = MenuBarSeparator {
+            id: "o-bad".to_string(),
+            opacity_percent: 5,
+            ..top_sep.clone()
+        };
+        assert!(matches!(
+            layout_add_separator(cfg.clone(), bad_opacity),
+            Err(BarwiseError::InvalidInput { .. })
+        ));
+        let bad_leading = MenuBarSeparator {
+            id: "l-bad".to_string(),
+            leading_space_pt: MAX_SEPARATOR_SIDE_SPACE_PT + 1,
+            ..top_sep.clone()
+        };
+        assert!(matches!(
+            layout_add_separator(cfg.clone(), bad_leading),
+            Err(BarwiseError::InvalidInput { .. })
+        ));
+        let zero_leading = MenuBarSeparator {
+            id: "l-zero".to_string(),
+            leading_space_pt: 0,
+            ..top_sep.clone()
+        };
+        assert!(matches!(
+            layout_add_separator(cfg.clone(), zero_leading),
+            Err(BarwiseError::InvalidInput { .. })
+        ));
+        let bad_trailing = MenuBarSeparator {
+            id: "r-bad".to_string(),
+            trailing_space_pt: MAX_SEPARATOR_SIDE_SPACE_PT + 1,
+            ..top_sep.clone()
+        };
+        assert!(matches!(
+            layout_add_separator(cfg.clone(), bad_trailing),
+            Err(BarwiseError::InvalidInput { .. })
+        ));
+
+        // Update location BarwiseBar -> TopMenuBar removes from barwise_bar_order
+        let moved_sep = MenuBarSeparator {
+            style: SeparatorStyle::Slash,
+            location: SeparatorLocation::TopMenuBar,
+            width_pt: 8,
+            leading_space_pt: DEFAULT_SEPARATOR_SIDE_SPACE_PT,
+            trailing_space_pt: DEFAULT_SEPARATOR_SIDE_SPACE_PT,
+            ..bar_sep
+        };
+        cfg = layout_update_separator(cfg, moved_sep).expect("update sep");
+        assert_eq!(cfg.barwise_bar_order, vec!["app:com.example.a#0".to_string()]);
+
+        // Persist and reload cleanly
+        save_layout_config(path.to_string_lossy().into_owned(), cfg.clone()).expect("save");
+        let loaded = load_layout_config(path.to_string_lossy().into_owned()).expect("load");
+        assert_eq!(loaded.separators, cfg.separators);
+
+        // Enforce MAX_SEPARATORS cap
+        let mut capped = default_layout_config();
+        for idx in 0..MAX_SEPARATORS {
+            capped = layout_add_separator(
+                capped,
+                MenuBarSeparator {
+                    id: format!("sep-{idx}"),
+                    name: format!("Separator {}", idx + 1),
+                    style: SeparatorStyle::Dot,
+                    location: SeparatorLocation::TopMenuBar,
+                    width_pt: 6,
+                    opacity_percent: 45,
+                    leading_space_pt: 4,
+                    trailing_space_pt: 4,
+                },
+            )
+            .expect("add within cap");
+        }
+        assert!(matches!(
+            layout_add_separator(
+                capped,
+                MenuBarSeparator {
+                    id: "sep-overflow".to_string(),
+                    name: String::new(),
+                    style: SeparatorStyle::Dot,
+                    location: SeparatorLocation::TopMenuBar,
+                    width_pt: 6,
+                    opacity_percent: 45,
+                    leading_space_pt: 4,
+                    trailing_space_pt: 4,
+                }
+            ),
+            Err(BarwiseError::InvalidInput { .. })
+        ));
+
+        // Legacy layout JSON with 0pt side spacing or missing name upgrades cleanly on load.
+        let legacy_path = dir.path().join("legacy-zero-sep.json");
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "new_app_default": "Visible",
+            "default_reveal_mode": "BarwiseBar",
+            "per_display_reveal_modes": [],
+            "rules": [],
+            "auto_presentation_enabled": false,
+            "auto_resync_on_stall": false,
+            "separators": [
+                {
+                    "id": "s1",
+                    "style": "Hairline",
+                    "location": "BarwiseBar",
+                    "width_pt": 10,
+                    "opacity_percent": 40,
+                    "leading_space_pt": 0,
+                    "trailing_space_pt": 0
+                }
+            ]
+        }"#;
+        fs::write(&legacy_path, legacy_json).expect("write legacy");
+        let migrated =
+            load_layout_config(legacy_path.to_string_lossy().into_owned()).expect("load legacy");
+        assert_eq!(migrated.separators.len(), 1);
+        assert_eq!(
+            migrated.separators[0].leading_space_pt,
+            DEFAULT_SEPARATOR_SIDE_SPACE_PT
+        );
+        assert_eq!(
+            migrated.separators[0].trailing_space_pt,
+            DEFAULT_SEPARATOR_SIDE_SPACE_PT
+        );
+        assert_eq!(migrated.separators[0].display_name(), "Separator #1");
+
+        // Remove separator
+        let after_remove =
+            layout_remove_separator(loaded, "top-1".to_string()).expect("remove sep");
+        assert_eq!(after_remove.separators.len(), 1);
+        assert_eq!(after_remove.separators[0].id, "bar-1");
+        assert!(matches!(
+            layout_remove_separator(after_remove, "missing".to_string()),
+            Err(BarwiseError::EntryNotFound { .. })
+        ));
     }
 }

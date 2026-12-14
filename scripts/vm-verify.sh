@@ -76,20 +76,38 @@ fi
 # 2. Clean Deploy to ~/Desktop + Code Signing & Info.plist Verification
 # ----------------------------------------------------------------------
 echo "[2/8] Deploying from read-only share to ~/Desktop & verifying signatures..."
-DEPLOY_OUT="$("$VM_RUN" exec "
+"$VM_RUN" exec "
   set -euo pipefail
-  SHARE='${VM_SHARE_MOUNT}/build'
   pkill -TERM -x Barwise || true
   pkill -TERM -x FakeItems || true
   sleep 1
   pkill -9 -x Barwise || true
   pkill -9 -x FakeItems || true
   rm -rf ~/Desktop/Barwise.app
-  ditto \"\$SHARE/Barwise.app\" ~/Desktop/Barwise.app
-  if [[ -d \"\$SHARE/FakeItems.app\" ]]; then
-    rm -rf ~/Desktop/FakeItems.app
-    ditto \"\$SHARE/FakeItems.app\" ~/Desktop/FakeItems.app
+"
+if "$VM_RUN" exec "[[ -f '${VM_SHARE_MOUNT}/build/Barwise.app/Contents/MacOS/Barwise' ]]"; then
+  "$VM_RUN" exec "
+    set -euo pipefail
+    SHARE='${VM_SHARE_MOUNT}/build'
+    ditto \"\$SHARE/Barwise.app\" ~/Desktop/Barwise.app
+    if [[ -f \"\$SHARE/FakeItems.app/Contents/MacOS/FakeItems\" ]]; then
+      rm -rf ~/Desktop/FakeItems.app
+      ditto \"\$SHARE/FakeItems.app\" ~/Desktop/FakeItems.app
+    fi
+  "
+else
+  echo "      VirtioFS share did not expose freshly signed Mach-O binary; streaming bundle over SSH..."
+  ditto -c -k --keepParent "$ROOT_DIR/build/Barwise.app" - \
+    | "$VM_RUN" exec 'ditto -x -k - ~/Desktop'
+  if [[ -d "$ROOT_DIR/build/FakeItems.app" ]]; then
+    "$VM_RUN" exec 'rm -rf ~/Desktop/FakeItems.app'
+    ditto -c -k --keepParent "$ROOT_DIR/build/FakeItems.app" - \
+      | "$VM_RUN" exec 'ditto -x -k - ~/Desktop'
   fi
+fi
+
+DEPLOY_OUT="$("$VM_RUN" exec "
+  set -euo pipefail
   codesign --verify --deep --strict ~/Desktop/Barwise.app
   REQ=\$(codesign -d -r - ~/Desktop/Barwise.app 2>&1 || true)
   BUNDLE_ID=\$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' ~/Desktop/Barwise.app/Contents/Info.plist)

@@ -15,7 +15,7 @@ struct VisualLayoutEditorView: View {
     @State private var filterKind: LayoutBoardFilterKind = .all
     @State private var showFineTuneSlots: Bool = false
     @State private var targetedSection: MenuBarSection?
-    @State private var targetedVisibleChipID: String?
+    @State private var targetedReorderChipID: String?
     @State private var targetedFineTuneSlotKey: String?
     @State private var confirmResetLayout: Bool = false
 
@@ -55,12 +55,12 @@ struct VisualLayoutEditorView: View {
 
                     sectionTray(
                         title: "Hidden (Barwise Bar)",
-                        subtitle: "Tucked away from the top bar and revealed on click, hover, or hotkey.",
+                        subtitle: "Tucked away from the top bar and revealed on click, hover, or hotkey. Drag chips left/right to arrange Barwise Bar order.",
                         symbol: "rectangle.dock",
                         accent: .purple,
                         section: .hidden,
                         items: currentBoard.hidden,
-                        allowHorizontalReorder: false,
+                        allowHorizontalReorder: true,
                         showRightEdgeAnchor: false,
                         board: currentBoard
                     )
@@ -76,6 +76,8 @@ struct VisualLayoutEditorView: View {
                         showRightEdgeAnchor: false,
                         board: currentBoard
                     )
+
+                    visualSeparatorsCard
 
                     fineTuneSlotsCard(slots: currentBoard.fineTuneSlots)
 
@@ -173,6 +175,12 @@ struct VisualLayoutEditorView: View {
                     Text("Left ←  Menu Bar Order  → Right (Clock)")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
+                    addSeparatorQuickMenu(location: .topMenuBar)
+                } else if section == .hidden {
+                    Text("Left ←  Barwise Bar Order  → Right")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                    addSeparatorQuickMenu(location: .barwiseBar)
                 }
             }
 
@@ -230,6 +238,24 @@ struct VisualLayoutEditorView: View {
             else {
                 return false
             }
+            if let sep = draggedItem.separator {
+                let targetLocation: SeparatorLocation
+                switch section {
+                case .visible:
+                    targetLocation = .topMenuBar
+                case .hidden:
+                    targetLocation = .barwiseBar
+                case .alwaysHidden:
+                    return false
+                }
+                if sep.location != targetLocation {
+                    var updated = sep
+                    updated.location = targetLocation
+                    model.updateSeparator(updated)
+                    return true
+                }
+                return false
+            }
             if draggedItem.isProtected && section != .visible {
                 return false
             }
@@ -243,37 +269,79 @@ struct VisualLayoutEditorView: View {
         }
     }
 
+    private func addSeparatorQuickMenu(location: SeparatorLocation) -> some View {
+        Menu {
+            Button("Hairline (|)") { model.addSeparator(location: location, style: .hairline) }
+            Button("Dot (•)") { model.addSeparator(location: location, style: .dot) }
+            Button("Blank Spacer (18 pt)") { model.addSeparator(location: location, style: .blankSpacer) }
+            Button("Slash (/)") { model.addSeparator(location: location, style: .slash) }
+        } label: {
+            Label("Add Separator", systemImage: "plus")
+                .font(.caption2.weight(.medium))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(!model.canAddMoreSeparators)
+        .help(
+            model.canAddMoreSeparators
+                ? "Add a passive visual separator to this bar"
+                : "Maximum of 12 visual separators reached"
+        )
+    }
+
     private func itemChip(
         item: LayoutBoardItem,
         allowHorizontalReorder: Bool,
         board: LayoutBoardSnapshot
     ) -> some View {
-        let isDropHighlight = (allowHorizontalReorder && targetedVisibleChipID == item.id)
-        let nsImage = AppMetadataResolver.icon(
-            bundleID: item.bundleID,
-            sfSymbolName: item.sfSymbolName,
-            accessibilityDescription: item.displayName,
-            size: 18
-        )
+        let isDropHighlight = (allowHorizontalReorder && targetedReorderChipID == item.id)
 
         let chipContent = HStack(spacing: 7) {
-            Image(nsImage: nsImage)
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .frame(width: 18, height: 18)
+            if let sep = item.separator {
+                separatorGlyphPreview(sep)
+                    .frame(width: 18, height: 18)
+            } else {
+                let nsImage = AppMetadataResolver.icon(
+                    bundleID: item.bundleID,
+                    sfSymbolName: item.sfSymbolName,
+                    accessibilityDescription: item.displayName,
+                    size: 18
+                )
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 18, height: 18)
+            }
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     Text(item.displayName)
                         .font(.caption.weight(.medium))
                         .lineLimit(1)
-                    if item.isProtected {
+                    if let sep = item.separator {
+                        Text(model.coreBridge.separatorShortBadge(sep.id))
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 0.5)
+                            .background(Color.secondary.opacity(0.16), in: Capsule())
+                    } else if item.isProtected {
                         Image(systemName: "lock.fill")
                             .font(.system(size: 8))
                             .foregroundStyle(.secondary)
                     }
                 }
-                if item.slotCount > 1 || item.isShowWhileFrontmost {
+                if let sep = item.separator {
+                    let total = model.coreBridge.separatorTotalWidthPt(sep)
+                    let styleLabel = LayoutBoardModel.separatorStyleTitle(sep.style)
+                    Text(
+                        sep.style == .blankSpacer
+                            ? "\(styleLabel) · \(total) pt"
+                            : "\(styleLabel) · L \(sep.leadingSpacePt) / R \(sep.trailingSpacePt) pt"
+                    )
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                } else if item.slotCount > 1 || item.isShowWhileFrontmost {
                     HStack(spacing: 4) {
                         if item.slotCount > 1 {
                             Text("\(item.slotCount) icons")
@@ -300,37 +368,71 @@ struct VisualLayoutEditorView: View {
         .padding(.vertical, 7)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isDropHighlight ? Color.accentColor.opacity(0.18) : Color(nsColor: .controlBackgroundColor))
+                .fill(
+                    isDropHighlight
+                        ? Color.accentColor.opacity(0.18)
+                        : (item.isSeparator ? Color.secondary.opacity(0.08) : Color(nsColor: .controlBackgroundColor))
+                )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(
                     isDropHighlight ? Color.accentColor : Color.secondary.opacity(0.22),
-                    lineWidth: isDropHighlight ? 1.5 : 0.75
+                    style: StrokeStyle(
+                        lineWidth: isDropHighlight ? 1.5 : 0.75,
+                        dash: item.isSeparator && !isDropHighlight ? [4, 2] : []
+                    )
                 )
         )
         .help("\(item.displayName) (\(item.subtitle))")
         .contextMenu {
-            if !item.isProtected {
-                Button("Move to Visible") { model.setSection(.visible, for: item.target) }
-                    .disabled(item.section == .visible)
-                Button("Move to Hidden (Barwise Bar)") { model.setSection(.hidden, for: item.target) }
-                    .disabled(item.section == .hidden)
-                Button("Move to Always Hidden") { model.setSection(.alwaysHidden, for: item.target) }
-                    .disabled(item.section == .alwaysHidden)
-            } else {
-                Text("Protected — always stays visible")
-            }
-
-            if !item.isSystemControl && !item.isProtected {
+            if let sep = item.separator {
+                Menu("Style") {
+                    ForEach([SeparatorStyle.hairline, .dot, .blankSpacer, .slash], id: \.self) { style in
+                        Button(LayoutBoardModel.separatorStyleTitle(style)) {
+                            model.updateSeparator(Self.applyingStyle(style, to: sep, core: model.coreBridge))
+                        }
+                    }
+                }
+                if sep.location == .topMenuBar {
+                    Button("Move to Barwise Bar") {
+                        var updated = sep
+                        updated.location = .barwiseBar
+                        model.updateSeparator(updated)
+                    }
+                } else {
+                    Button("Move to Top Menu Bar") {
+                        var updated = sep
+                        updated.location = .topMenuBar
+                        model.updateSeparator(updated)
+                    }
+                }
                 Divider()
-                Toggle(
-                    "Show While Frontmost",
-                    isOn: Binding(
-                        get: { item.isShowWhileFrontmost },
-                        set: { model.setShowWhileFrontmost($0, for: item.target) }
+                Button("Remove Separator", role: .destructive) {
+                    model.removeSeparator(id: sep.id)
+                }
+            } else {
+                if !item.isProtected {
+                    Button("Move to Visible") { model.setSection(.visible, for: item.target) }
+                        .disabled(item.section == .visible)
+                    Button("Move to Hidden (Barwise Bar)") { model.setSection(.hidden, for: item.target) }
+                        .disabled(item.section == .hidden)
+                    Button("Move to Always Hidden") { model.setSection(.alwaysHidden, for: item.target) }
+                        .disabled(item.section == .alwaysHidden)
+                } else {
+                    Text("Protected — always stays visible")
+                }
+
+                if !item.isSystemControl && !item.isProtected {
+                    Divider()
+                    Toggle(
+                        "Show While Frontmost",
+                        isOn: Binding(
+                            get: { item.isShowWhileFrontmost },
+                            set: { model.setShowWhileFrontmost($0, for: item.target) }
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -344,23 +446,58 @@ struct VisualLayoutEditorView: View {
                         else {
                             return false
                         }
-                        // Dropped from another section onto a Visible chip -> move to Visible first.
-                        if draggedItem.section != .visible {
-                            model.setSection(.visible, for: draggedItem.target)
+
+                        if item.section == .visible {
+                            if let draggedSep = draggedItem.separator {
+                                if draggedSep.location != .topMenuBar {
+                                    var updated = draggedSep
+                                    updated.location = .topMenuBar
+                                    model.updateSeparator(updated)
+                                    return true
+                                }
+                            } else if draggedItem.section != .visible {
+                                model.setSection(.visible, for: draggedItem.target)
+                                return true
+                            }
+                            let steps = LayoutBoardModel.planVisibleChipReorder(
+                                draggedID: draggedID,
+                                ontoDestinationID: item.id,
+                                visibleItems: board.visible,
+                                allPreferredPositions: model.preferredPositions
+                            )
+                            guard !steps.isEmpty else { return false }
+                            model.applySlotReorderSteps(steps)
                             return true
                         }
-                        // Dropped from Visible onto another Visible chip -> reorder slots cleanly.
-                        let steps = LayoutBoardModel.planVisibleChipReorder(
-                            draggedID: draggedID,
-                            ontoDestinationID: item.id,
-                            visibleItems: board.visible,
-                            allPreferredPositions: model.preferredPositions
-                        )
-                        guard !steps.isEmpty else { return false }
-                        model.applySlotReorderSteps(steps)
-                        return true
+
+                        if item.section == .hidden {
+                            if let draggedSep = draggedItem.separator {
+                                if draggedSep.location != .barwiseBar {
+                                    var updated = draggedSep
+                                    updated.location = .barwiseBar
+                                    model.updateSeparator(updated)
+                                    return true
+                                }
+                            } else if draggedItem.section != .hidden {
+                                if draggedItem.isProtected { return false }
+                                model.setSection(.hidden, for: draggedItem.target)
+                                return true
+                            }
+                            guard let nextOrder = LayoutBoardModel.planHiddenBarChipReorder(
+                                draggedID: draggedID,
+                                ontoDestinationID: item.id,
+                                hiddenItems: board.hidden,
+                                existingBarwiseBarOrder: model.barwiseBarOrder
+                            ) else {
+                                return false
+                            }
+                            model.updateBarwiseBarOrder(nextOrder)
+                            return true
+                        }
+
+                        return false
                     } isTargeted: { hovering in
-                        targetedVisibleChipID = hovering ? item.id : (targetedVisibleChipID == item.id ? nil : targetedVisibleChipID)
+                        targetedReorderChipID = hovering ? item.id : (targetedReorderChipID == item.id ? nil : targetedReorderChipID)
                     }
             } else {
                 chipContent
@@ -394,6 +531,100 @@ struct VisualLayoutEditorView: View {
         .help("macOS Clock is anchored to the right edge of the menu bar and cannot be hidden or moved.")
     }
 
+    // MARK: - Passive Visual Separators Management Card
+
+    private var visualSeparatorsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "line.3.horizontal.decrease")
+                    .foregroundStyle(.secondary)
+                Text("Passive Visual Separators")
+                    .font(.headline)
+                Text("\(model.separators.count)/12")
+                    .font(.caption.bold())
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.14), in: Capsule())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    model.addSeparator(location: .topMenuBar, style: .hairline)
+                } label: {
+                    Label("Add to Top Bar", systemImage: "plus")
+                }
+                .font(.caption)
+                .disabled(!model.canAddMoreSeparators)
+
+                Button {
+                    model.addSeparator(location: .barwiseBar, style: .hairline)
+                } label: {
+                    Label("Add to Barwise Bar", systemImage: "plus")
+                }
+                .font(.caption)
+                .disabled(!model.canAddMoreSeparators)
+            }
+
+            Text("Separators are strictly passive visual dividers—clicking them does nothing. Drag them inside the trays above or ⌘-drag Top Bar separators directly on the menu bar.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if model.separators.isEmpty {
+                HStack {
+                    Spacer()
+                    Text("No visual separators yet. Add a Hairline, Dot, Blank Spacer, or Slash to group your icons.")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .padding(.vertical, 10)
+                    Spacer()
+                }
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(model.separators, id: \.id) { sep in
+                        SeparatorEditorRowView(
+                            separator: sep,
+                            core: model.coreBridge,
+                            onUpdate: { model.updateSeparator($0) },
+                            onRemove: { model.removeSeparator(id: sep.id) }
+                        )
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    static func applyingStyle(
+        _ newStyle: SeparatorStyle,
+        to separator: MenuBarSeparator,
+        core: CoreBridge
+    ) -> MenuBarSeparator {
+        var updated = separator
+        updated.style = newStyle
+        let defaultSide = core.defaultSeparatorSideSpacePt()
+        let minSide = core.minSeparatorSideSpacePt()
+        if newStyle == .blankSpacer && separator.style != .blankSpacer {
+            updated.widthPt = core.defaultSeparatorWidthPt(for: .blankSpacer)
+            updated.leadingSpacePt = 0
+            updated.trailingSpacePt = 0
+        } else if newStyle != .blankSpacer {
+            updated.widthPt = core.defaultSeparatorWidthPt(for: newStyle)
+            if updated.leadingSpacePt < minSide {
+                updated.leadingSpacePt = defaultSide
+            }
+            if updated.trailingSpacePt < minSide {
+                updated.trailingSpacePt = defaultSide
+            }
+        }
+        return updated
+    }
+
+    @ViewBuilder
+    private func separatorGlyphPreview(_ sep: MenuBarSeparator) -> some View {
+        SeparatorGlyphPreviewView(separator: sep)
+    }
+
     // MARK: - Expandable Fine-Tune Individual Slots Drawer
 
     private func fineTuneSlotsCard(slots: [PositionEntry]) -> some View {
@@ -415,6 +646,7 @@ struct VisualLayoutEditorView: View {
                             let isClock = (slot.key == "module:Clock")
                             let label = LayoutBoardModel.humanSlotLabel(
                                 for: slot.key,
+                                separators: model.separators,
                                 appDisplayNameProvider: { AppMetadataResolver.displayName(forAppID: $0) }
                             )
                             let highlighted = (targetedFineTuneSlotKey == slot.key)
@@ -607,5 +839,307 @@ struct VisualLayoutEditorView: View {
         }
         .padding(12)
         .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+// MARK: - Passive Visual Separator Editor Row & Preview
+
+private struct SeparatorEditorRowView: View {
+    let separator: MenuBarSeparator
+    let core: CoreBridge
+    let onUpdate: (MenuBarSeparator) -> Void
+    let onRemove: () -> Void
+
+    @State private var draftName: String
+    @FocusState private var isNameFocused: Bool
+
+    init(
+        separator: MenuBarSeparator,
+        core: CoreBridge,
+        onUpdate: @escaping (MenuBarSeparator) -> Void,
+        onRemove: @escaping () -> Void
+    ) {
+        self.separator = separator
+        self.core = core
+        self.onUpdate = onUpdate
+        self.onRemove = onRemove
+        _draftName = State(initialValue: separator.name)
+    }
+
+    var body: some View {
+        let badge = core.separatorShortBadge(separator.id)
+        let totalWidth = core.separatorTotalWidthPt(separator)
+        let minSide = core.minSeparatorSideSpacePt()
+        let defaultSide = core.defaultSeparatorSideSpacePt()
+        let isCustomSideSpace = separator.style != .blankSpacer
+            && (separator.leadingSpacePt != defaultSide || separator.trailingSpacePt != defaultSide)
+
+        VStack(alignment: .leading, spacing: 7) {
+            // Row 1: Preview + ID badge + editable name + bar location + delete
+            HStack(spacing: 8) {
+                SeparatorGlyphPreviewView(separator: separator)
+                    .frame(width: 24, height: 20)
+                    .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+                Text(badge)
+                    .font(.caption2.bold().monospaced())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.secondary.opacity(0.15), in: Capsule())
+                    .help("Separator ID: \(separator.id)")
+
+                TextField("Separator \(badge)", text: $draftName)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                    .focused($isNameFocused)
+                    .onSubmit {
+                        commitDraftName()
+                    }
+                    .onChange(of: isNameFocused) { _, focused in
+                        if !focused {
+                            commitDraftName()
+                        }
+                    }
+                    .onChange(of: separator.name) { _, newValue in
+                        if !isNameFocused && draftName != newValue {
+                            draftName = newValue
+                        }
+                    }
+                    .frame(minWidth: 110, maxWidth: 190)
+
+                Spacer(minLength: 4)
+
+                Picker(
+                    "",
+                    selection: Binding(
+                        get: { separator.location },
+                        set: { newLocation in
+                            var updated = separator
+                            updated.location = newLocation
+                            onUpdate(updated)
+                        }
+                    )
+                ) {
+                    Text("Top Bar").tag(SeparatorLocation.topMenuBar)
+                    Text("Barwise Bar").tag(SeparatorLocation.barwiseBar)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 165)
+
+                Button(role: .destructive) {
+                    onRemove()
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .help("Remove separator")
+            }
+
+            // Row 2: Style + width/default badge
+            HStack(spacing: 10) {
+                Picker(
+                    "",
+                    selection: Binding(
+                        get: { separator.style },
+                        set: { newStyle in
+                            onUpdate(VisualLayoutEditorView.applyingStyle(newStyle, to: separator, core: core))
+                        }
+                    )
+                ) {
+                    Text("Hairline (|)").tag(SeparatorStyle.hairline)
+                    Text("Dot (•)").tag(SeparatorStyle.dot)
+                    Text("Blank Spacer").tag(SeparatorStyle.blankSpacer)
+                    Text("Slash (/)").tag(SeparatorStyle.slash)
+                }
+                .labelsHidden()
+                .frame(width: 125)
+
+                Spacer()
+
+                if separator.style == .blankSpacer {
+                    HStack(spacing: 3) {
+                        ForEach(
+                            [(label: "S", pt: UInt32(10)), (label: "M", pt: UInt32(18)), (label: "L", pt: UInt32(28))],
+                            id: \.pt
+                        ) { preset in
+                            Button(preset.label) {
+                                var updated = separator
+                                updated.widthPt = preset.pt
+                                updated.leadingSpacePt = 0
+                                updated.trailingSpacePt = 0
+                                onUpdate(updated)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .tint(separator.widthPt == preset.pt ? .accentColor : .secondary)
+                        }
+                    }
+
+                    Stepper(
+                        value: Binding(
+                            get: { Int(separator.widthPt) },
+                            set: { newVal in
+                                var updated = separator
+                                updated.widthPt = UInt32(min(max(4, newVal), 64))
+                                updated.leadingSpacePt = 0
+                                updated.trailingSpacePt = 0
+                                onUpdate(updated)
+                            }
+                        ),
+                        in: 4...64,
+                        step: 2
+                    ) {
+                        Text("\(separator.widthPt) pt")
+                            .font(.caption.monospacedDigit())
+                            .frame(width: 38, alignment: .trailing)
+                    }
+                    .controlSize(.small)
+                } else {
+                    if isCustomSideSpace {
+                        Button("Reset \(defaultSide)/\(defaultSide)") {
+                            var updated = separator
+                            updated.leadingSpacePt = defaultSide
+                            updated.trailingSpacePt = defaultSide
+                            onUpdate(updated)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help("Reset Left and Right spacing to the default \(defaultSide) pt")
+                    }
+
+                    Text("Total \(totalWidth) pt")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                        .help("Total horizontal footprint (Left space + glyph + Right space)")
+                }
+            }
+            .padding(.leading, 32)
+
+            // Row 3 & 4: Left/Right spacing (min 2 pt, default 4 pt) + Opacity
+            if separator.style != .blankSpacer {
+                HStack(spacing: 14) {
+                    HStack(spacing: 6) {
+                        Text("Left")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .leading)
+                        Slider(
+                            value: Binding(
+                                get: { Double(max(minSide, separator.leadingSpacePt)) },
+                                set: { newVal in
+                                    var updated = separator
+                                    updated.leadingSpacePt = UInt32(min(max(Int(minSide), Int(newVal.rounded())), 32))
+                                    onUpdate(updated)
+                                }
+                            ),
+                            in: Double(minSide)...32,
+                            step: 1
+                        )
+                        Text("\(separator.leadingSpacePt) pt")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, alignment: .trailing)
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("Right")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, alignment: .leading)
+                        Slider(
+                            value: Binding(
+                                get: { Double(max(minSide, separator.trailingSpacePt)) },
+                                set: { newVal in
+                                    var updated = separator
+                                    updated.trailingSpacePt = UInt32(min(max(Int(minSide), Int(newVal.rounded())), 32))
+                                    onUpdate(updated)
+                                }
+                            ),
+                            in: Double(minSide)...32,
+                            step: 1
+                        )
+                        Text("\(separator.trailingSpacePt) pt")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, alignment: .trailing)
+                    }
+                }
+                .padding(.leading, 32)
+
+                HStack(spacing: 8) {
+                    Text("Opacity")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 48, alignment: .leading)
+                    Slider(
+                        value: Binding(
+                            get: { Double(separator.opacityPercent) },
+                            set: { newVal in
+                                var updated = separator
+                                updated.opacityPercent = UInt32(min(max(10, Int(newVal.rounded())), 100))
+                                onUpdate(updated)
+                            }
+                        ),
+                        in: 10...100,
+                        step: 5
+                    )
+                    Text("\(separator.opacityPercent)%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, alignment: .trailing)
+                }
+                .padding(.leading, 32)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 0.75)
+        )
+    }
+
+    private func commitDraftName() {
+        let trimmed = String(draftName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        if draftName != trimmed {
+            draftName = trimmed
+        }
+        guard trimmed != separator.name else { return }
+        var updated = separator
+        updated.name = trimmed
+        onUpdate(updated)
+    }
+}
+
+private struct SeparatorGlyphPreviewView: View {
+    let separator: MenuBarSeparator
+
+    var body: some View {
+        let opacity = Double(separator.opacityPercent) / 100.0
+        switch separator.style {
+        case .hairline:
+            Capsule()
+                .fill(Color.primary.opacity(max(0.3, opacity)))
+                .frame(width: 1.75, height: 12)
+        case .dot:
+            Circle()
+                .fill(Color.primary.opacity(max(0.3, opacity)))
+                .frame(width: 4.5, height: 4.5)
+        case .blankSpacer:
+            Image(systemName: "arrow.left.and.right")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+        case .slash:
+            Text("/")
+                .font(.system(size: 13, weight: .medium, design: .rounded))
+                .foregroundStyle(Color.primary.opacity(max(0.3, opacity)))
+        }
     }
 }
