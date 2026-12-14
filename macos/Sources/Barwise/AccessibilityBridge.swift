@@ -35,6 +35,8 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
     private var trustPollTimer: DispatchSourceTimer?
     private var onLayoutChangedCallback: (@Sendable () -> Void)?
     private var onRestartedCallback: (@Sendable () -> Void)?
+    private var onTrustStateChangedCallback: (@Sendable (Bool) -> Void)?
+    private var lastKnownTrustState: Bool = AXIsProcessTrusted()
     private var isObserving = false
 
     // In-memory snapshot cache (read instantaneously on @MainActor in < 0.05ms)
@@ -43,6 +45,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
     private var priorityBundleIDs: Set<String> = []
     private var isScanInFlight = false
     private var pendingScanRequested = false
+    private var hasCompletedInitialScan = false
     private var onSnapshotUpdatedCallback: (@Sendable () -> Void)?
 
     /// Registers a callback invoked on the main queue whenever a background AX scan finishes.
@@ -50,6 +53,68 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         lock.lock()
         onSnapshotUpdatedCallback = callback
         lock.unlock()
+    }
+
+    /// Registers a callback invoked on the main queue whenever Accessibility trust transitions.
+    func setOnTrustStateChanged(_ callback: (@Sendable (Bool) -> Void)?) {
+        lock.lock()
+        onTrustStateChangedCallback = callback
+        lock.unlock()
+    }
+
+    /// Indicates whether `AXLayoutChanged` is currently attached to a live `MenuBarAgent` PID.
+    var isAttachedToMenuBarAgent: Bool {
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated { axObserver != nil && observedMenuBarAgentPID != nil }
+        }
+        return DispatchQueue.main.sync {
+            MainActor.assumeIsolated { axObserver != nil && observedMenuBarAgentPID != nil }
+        }
+    }
+
+    /// Re-verifies Accessibility trust and MenuBarAgent attachment (called on wake/unlock and live health checks).
+    func recheckTrustAndAttachIfNeeded() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let trusted = AXIsProcessTrusted()
+            self.notifyTrustChangeIfNeeded(trusted)
+
+            self.lock.lock()
+            let active = self.isObserving
+            self.lock.unlock()
+
+            if trusted {
+                self.cancelTrustPollOnMain()
+                if active {
+                    let currentPID = self.findMenuBarAgentPID()
+                    if self.axObserver == nil || (currentPID != nil && currentPID != self.observedMenuBarAgentPID) {
+                        self.attachToMenuBarAgentOnMain()
+                    }
+                }
+                self.scheduleBackgroundSnapshotRefresh()
+            } else {
+                if self.axObserver != nil {
+                    self.logger.warning("Accessibility trust revoked; detaching MenuBarAgent AX observer")
+                    self.detachOnMain()
+                }
+                if active {
+                    self.scheduleTrustPollOnMain()
+                }
+            }
+        }
+    }
+
+    private func notifyTrustChangeIfNeeded(_ trusted: Bool) {
+        lock.lock()
+        let changed = (trusted != lastKnownTrustState)
+        lastKnownTrustState = trusted
+        let callback = onTrustStateChangedCallback
+        lock.unlock()
+        if changed, let callback {
+            DispatchQueue.main.async {
+                callback(trusted)
+            }
+        }
     }
 
     /// Updates the set of tracked/helper bundle IDs (from `trackedApplications`) so background
@@ -82,6 +147,10 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         let (allItems, appMenuFrames) = scanExtraMenuBarItemsOffMain(priorityBundles: priorityBundles)
 
         lock.lock()
+        let didChange = !hasCompletedInitialScan
+            || allItems != cachedAllExtraItems
+            || appMenuFrames != cachedFrontmostMenuFrames
+        hasCompletedInitialScan = true
         cachedAllExtraItems = allItems
         cachedFrontmostMenuFrames = appMenuFrames
         let shouldRescan = pendingScanRequested
@@ -91,7 +160,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
             isScanInFlight = false
         }
         let nextPriorities = priorityBundleIDs
-        let updatedCallback = onSnapshotUpdatedCallback
+        let updatedCallback = didChange ? onSnapshotUpdatedCallback : nil
         lock.unlock()
 
         if let updatedCallback {
@@ -115,7 +184,24 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         } else {
             trusted = AXIsProcessTrusted()
         }
-        if trusted {
+
+        lock.lock()
+        let wasTrusted = lastKnownTrustState
+        let changed = (trusted != wasTrusted)
+        lastKnownTrustState = trusted
+        let trustCallback = changed ? onTrustStateChangedCallback : nil
+        lock.unlock()
+
+        if let trustCallback {
+            DispatchQueue.main.async {
+                trustCallback(trusted)
+            }
+        }
+
+        // Only trigger an AX scan / observer reattach when trust actually transitions from
+        // untrusted -> trusted (or on an explicit prompt). Steady-state isTrusted(prompt: false)
+        // queries must remain strictly read-only so UI health checks never create AX scan loops.
+        if trusted && (!wasTrusted || prompt) {
             scheduleBackgroundSnapshotRefresh()
             DispatchQueue.main.async { [weak self] in
                 self?.attachIfObservingAndDetachedOnMain()
@@ -387,10 +473,12 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
     }
 
     private func scanFrontmostAppMenuFramesOffMain() -> [BarwiseRect] {
-        guard let frontmost = NSWorkspace.shared.frontmostApplication else {
+        guard let menuBarOwner = NSWorkspace.shared.menuBarOwningApplication
+            ?? NSWorkspace.shared.frontmostApplication
+        else {
             return []
         }
-        let appElement = AXUIElementCreateApplication(frontmost.processIdentifier)
+        let appElement = AXUIElementCreateApplication(menuBarOwner.processIdentifier)
         AXUIElementSetMessagingTimeout(appElement, Self.scanMessagingTimeoutSeconds)
 
         var menuBarRef: CFTypeRef?
@@ -668,6 +756,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             if AXIsProcessTrusted() {
+                self.notifyTrustChangeIfNeeded(true)
                 self.cancelTrustPollOnMain()
                 self.attachToMenuBarAgentOnMain()
             }

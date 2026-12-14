@@ -1267,6 +1267,21 @@ pub fn appearance_update_barwise_bar_theme(
     Ok(config)
 }
 
+/// Resets `AppearanceConfig` back to native defaults (styling OFF, Clear Glass preset,
+/// Match Menu Bar), optionally preserving user-saved custom themes.
+#[uniffi::export]
+pub fn appearance_reset_to_default(
+    config: AppearanceConfig,
+    preserve_custom_themes: bool,
+) -> AppearanceConfig {
+    let mut reset = AppearanceConfig::default();
+    if preserve_custom_themes {
+        reset.custom_themes = config.custom_themes;
+        reset.sort_canonical();
+    }
+    reset
+}
+
 /// Atomically persists `AppearanceConfig` as pretty JSON (`appearance-state.json`).
 #[uniffi::export]
 pub fn save_appearance_config(
@@ -1573,5 +1588,29 @@ mod tests {
                 prop_assert!(right.x >= n.max_x() - 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn reset_appearance_optionally_preserves_custom_themes() {
+        let mut cfg = default_appearance_config();
+        cfg = appearance_select_theme(cfg, PRESET_FROSTED_ID.to_string(), true)
+            .expect("select frosted");
+        cfg = appearance_save_custom_theme(
+            cfg,
+            "custom-midnight".to_string(),
+            "Midnight".to_string(),
+        )
+        .expect("save custom");
+
+        let kept = appearance_reset_to_default(cfg.clone(), true);
+        assert!(!kept.menu_bar_styling_enabled);
+        assert_eq!(kept.active_theme_id, PRESET_CLEAR_GLASS_ID);
+        assert_eq!(kept.custom_themes.len(), 1);
+        assert_eq!(kept.custom_themes[0].id, "custom-midnight");
+
+        let wiped = appearance_reset_to_default(cfg, false);
+        assert!(!wiped.menu_bar_styling_enabled);
+        assert_eq!(wiped.active_theme_id, PRESET_CLEAR_GLASS_ID);
+        assert!(wiped.custom_themes.is_empty());
     }
 }

@@ -5,7 +5,7 @@ import Testing
 @Test
 func coreVersionIsNonEmpty() {
     let bridge = CoreBridge()
-    #expect(bridge.version().isEmpty == false)
+    #expect(bridge.version() == "1.0.0")
 }
 
 @Test

@@ -223,6 +223,20 @@ public struct CoreBridge: Sendable {
         }
     }
 
+    public func clearDisplayRevealMode(
+        config: LayoutConfig,
+        displayID: String
+    ) -> LayoutConfig {
+        BarwiseCoreBindings.layoutClearDisplayRevealMode(
+            config: config,
+            displayId: displayID
+        )
+    }
+
+    public func resetLayoutRulesToDefault(config: LayoutConfig) -> LayoutConfig {
+        BarwiseCoreBindings.layoutResetRulesToDefault(config: config)
+    }
+
     public func defaultBarwiseBarConfig() -> BarwiseBarConfig {
         BarwiseCoreBindings.defaultBarwiseBarConfig()
     }
@@ -612,6 +626,16 @@ public struct CoreBridge: Sendable {
                 customTheme: customTheme
             )
         }
+    }
+
+    public func resetAppearanceToDefault(
+        config: AppearanceConfig,
+        preserveCustomThemes: Bool
+    ) -> AppearanceConfig {
+        BarwiseCoreBindings.appearanceResetToDefault(
+            config: config,
+            preserveCustomThemes: preserveCustomThemes
+        )
     }
 
     public func relativeLuminance(_ color: RgbaColor) -> Double {

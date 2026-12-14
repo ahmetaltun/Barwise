@@ -45,16 +45,34 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
         }
     }
 
-    /// Attempts to upgrade from `NSEvent` fallback to passive `CGEventTap` once Accessibility is granted.
+    /// Attempts to upgrade from `NSEvent` fallback to passive `CGEventTap` once Accessibility is granted,
+    /// or re-enable/reinstall an invalidated tap after wake, screen unlock, or permission changes (`4.3`).
     func refreshMonitorMode() {
+        ensureTapActive()
+    }
+
+    func ensureTapActive() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
             let active = self.callback != nil
             self.lock.unlock()
-            guard active, self.eventTap == nil, AXIsProcessTrusted() else { return }
-            self.removeOnMain()
-            self.installOnMain()
+            guard active else { return }
+
+            let trusted = AXIsProcessTrusted()
+            if let tap = self.eventTap {
+                if !trusted {
+                    self.logger.info("Accessibility revoked; switching pointer monitor to NSEvent fallback")
+                    self.removeOnMain()
+                    self.installOnMain()
+                } else if !CGEvent.tapIsEnabled(tap: tap) {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                    self.logger.info("Re-enabled passive CGEventTap after sleep/unlock")
+                }
+            } else if trusted {
+                self.removeOnMain()
+                self.installOnMain()
+            }
         }
     }
 

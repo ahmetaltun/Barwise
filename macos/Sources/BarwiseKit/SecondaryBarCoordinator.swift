@@ -87,6 +87,7 @@ public final class SecondaryBarCoordinator {
             panelFrame = nil
             isPointerInsidePanel = false
             isMirroredMenuOpen = false
+            guard wasVisible else { return }
         }
 
         onPresentationChanged?()

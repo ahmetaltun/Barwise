@@ -35,13 +35,13 @@ enum BarwiseSettingsTab: String, CaseIterable, Identifiable, Hashable {
 }
 
 /// Observable SwiftUI bridge over `VisibilityCoordinator`, `PresentationCoordinator`,
-/// and `OverlayCoordinator` powering the vertical-sidebar Barwise Settings window.
+/// `OverlayCoordinator`, `PermissionHealthCoordinator`, and `LoginItemManaging`
+/// powering the vertical-sidebar Barwise Settings window.
 @MainActor
 final class BarwiseSettingsModel: ObservableObject {
-    @Published var selectedTab: BarwiseSettingsTab = .appearance
-    @Published var isAccessibilityTrusted = false
-    @Published var hasControlCenterGrant = false
-    @Published var hasMenuBarLayoutGrant = false
+    @Published var selectedTab: BarwiseSettingsTab = .generalAndBackup
+    @Published var permissionSnapshot: PermissionHealthSnapshot
+    @Published var loginItemStatus: LoginItemStatus = .notRegistered
     @Published var isPaused = false
     @Published var isPresentationActive = false
     @Published var isManualPresentation = false
@@ -50,7 +50,8 @@ final class BarwiseSettingsModel: ObservableObject {
     @Published var isInlineRevealed = false
     @Published var includeAlwaysHidden = false
     @Published var newAppDefault: NewAppDefault = .visible
-    @Published var mainRevealMode: RevealMode = .barwiseBar
+    @Published var defaultRevealMode: RevealMode = .barwiseBar
+    @Published var connectedDisplays: [ConnectedDisplayInfo] = []
     @Published var discoveredApps: [TrackedAppEntry] = []
     @Published var preferredPositions: [PositionEntry] = []
     @Published var systemControls: [SystemControlDescriptor] = []
@@ -86,6 +87,8 @@ final class BarwiseSettingsModel: ObservableObject {
     @Published var activeThemeDisplayName: String = "Off (Native macOS)"
     @Published var activeOverlaySummary: String = "0 active overlays"
 
+    var onOpenSetupAssistant: ((OnboardingStep) -> Void)?
+    var onExportDiagnosticReport: (() -> Void)?
     var onOpenQuickSearch: (() -> Void)?
     var onRebuildBoundsCache: (() -> Void)?
     var onHotkeysChanged: (() -> Void)?
@@ -97,62 +100,143 @@ final class BarwiseSettingsModel: ObservableObject {
     private let visibility: VisibilityCoordinator
     private let presentation: PresentationCoordinator
     private let overlay: OverlayCoordinator
+    private let permissionHealth: PermissionHealthCoordinator
+    private let loginItemManager: any LoginItemManaging
+    private let screenProvider: ScreenGeometryProvider
     private let fileAccess: FileAccessManager
     private let accessibility: AccessibilityBridge
+
+    private var syncCoalesceTask: Task<Void, Never>?
+    private var pendingRefreshSystemHealth = false
 
     init(
         visibility: VisibilityCoordinator,
         presentation: PresentationCoordinator,
         overlay: OverlayCoordinator,
+        permissionHealth: PermissionHealthCoordinator,
+        loginItemManager: any LoginItemManaging,
+        screenProvider: ScreenGeometryProvider,
         fileAccess: FileAccessManager,
         accessibility: AccessibilityBridge
     ) {
         self.visibility = visibility
         self.presentation = presentation
         self.overlay = overlay
+        self.permissionHealth = permissionHealth
+        self.loginItemManager = loginItemManager
+        self.screenProvider = screenProvider
         self.fileAccess = fileAccess
         self.accessibility = accessibility
+        self.permissionSnapshot = permissionHealth.snapshot
         self.systemControls = visibility.core.allSystemControls()
         self.appearanceConfig = overlay.config
         self.builtinPresets = overlay.builtinPresets
         syncFromCoordinators()
     }
 
-    func syncFromCoordinators() {
-        isAccessibilityTrusted = accessibility.isTrusted(prompt: false)
-        hasControlCenterGrant = fileAccess.hasBookmark(for: .controlCenter)
-        hasMenuBarLayoutGrant = fileAccess.hasBookmark(for: .menuBarLayout)
-        isPaused = visibility.engineState.isPaused
-        isPresentationActive = presentation.isPresentationActive
-        isManualPresentation = presentation.isManualPresentationEnabled
-        isAutoPresentationEnabled = presentation.isAutoPresentationEnabled
-        isAutoResyncEnabled = visibility.config.autoResyncOnStall
-        isInlineRevealed = visibility.engineState.isRevealed
-        includeAlwaysHidden = visibility.engineState.includeAlwaysHidden
-        newAppDefault = visibility.config.newAppDefault
-        mainRevealMode = visibility.activeDisplayRevealMode()
-        discoveredApps = visibility.discoveredApps
-        preferredPositions = visibility.preferredPositions.sorted { $0.position < $1.position }
-        journalSnapshot = visibility.journalSnapshot
-        stallDetectedTargets = visibility.stallDetectedTargets
-        lastErrorMessage = overlay.lastErrorMessage ?? visibility.lastErrorMessage
-        recoveryNotice = visibility.recoveryNotice
-        backupNotice = overlay.lastBackupNotice
-        barwiseBarConfig = visibility.config.barwiseBar
-        emptySpaceTriggers = visibility.config.emptySpaceTriggers
-        hotkeys = visibility.config.hotkeys
+    var coreBridge: CoreBridge { visibility.core }
+    var currentLayoutConfig: LayoutConfig { visibility.config }
 
-        appearanceConfig = overlay.config
-        builtinPresets = overlay.builtinPresets
-        isSystemDarkMode = overlay.isDarkMode
-        isReduceTransparencyEnabled = overlay.isReduceTransparencyEnabled
-        activeThemeDisplayName = overlay.activeThemeDisplayName()
+    var isAccessibilityTrusted: Bool { permissionSnapshot.isAccessibilityGranted }
+    var hasControlCenterGrant: Bool { permissionSnapshot.hasControlCenterPlistAccess }
+    var hasMenuBarLayoutGrant: Bool { permissionSnapshot.hasMenuBarLayoutPlistAccess }
 
-        let visibleOverlays = overlay.renderPlans.filter(\.isVisible).count
-        activeOverlaySummary = "\(visibleOverlays) / \(overlay.renderPlans.count) display(s) styled — \(activeThemeDisplayName)"
+    var offlineDisplayOverrides: [DisplayRevealSetting] {
+        let connectedIDs = Set(connectedDisplays.map(\.displayID))
+        return visibility.config.perDisplayRevealModes.filter { !connectedIDs.contains($0.displayId) }
     }
 
-    // MARK: - Permissions & Core Actions
+    func scheduleSyncFromCoordinators(refreshSystemHealth: Bool = false) {
+        if refreshSystemHealth {
+            pendingRefreshSystemHealth = true
+        }
+        guard syncCoalesceTask == nil else { return }
+        syncCoalesceTask = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self else { return }
+            let refreshHealth = self.pendingRefreshSystemHealth
+            self.pendingRefreshSystemHealth = false
+            self.syncCoalesceTask = nil
+            self.syncFromCoordinators(refreshSystemHealth: refreshHealth)
+        }
+    }
+
+    func cancelPendingSync() {
+        syncCoalesceTask?.cancel()
+        syncCoalesceTask = nil
+        pendingRefreshSystemHealth = false
+    }
+
+    func syncFromCoordinators(refreshSystemHealth: Bool = true) {
+        let nextPermission = refreshSystemHealth ? permissionHealth.refresh() : permissionHealth.snapshot
+        assignIfChanged(\.permissionSnapshot, nextPermission)
+        if refreshSystemHealth {
+            assignIfChanged(\.loginItemStatus, loginItemManager.currentStatus())
+            assignIfChanged(\.connectedDisplays, screenProvider.connectedDisplayInfos())
+        }
+        assignIfChanged(\.isPaused, visibility.engineState.isPaused)
+        assignIfChanged(\.isPresentationActive, presentation.isPresentationActive)
+        assignIfChanged(\.isManualPresentation, presentation.isManualPresentationEnabled)
+        assignIfChanged(\.isAutoPresentationEnabled, presentation.isAutoPresentationEnabled)
+        assignIfChanged(\.isAutoResyncEnabled, visibility.config.autoResyncOnStall)
+        assignIfChanged(\.isInlineRevealed, visibility.engineState.isRevealed)
+        assignIfChanged(\.includeAlwaysHidden, visibility.engineState.includeAlwaysHidden)
+        assignIfChanged(\.newAppDefault, visibility.config.newAppDefault)
+        assignIfChanged(\.defaultRevealMode, visibility.config.defaultRevealMode)
+        assignIfChanged(\.discoveredApps, visibility.discoveredApps)
+        let sortedPositions = visibility.preferredPositions.sorted { $0.position < $1.position }
+        assignIfChanged(\.preferredPositions, sortedPositions)
+        assignIfChanged(\.journalSnapshot, visibility.journalSnapshot)
+        assignIfChanged(\.stallDetectedTargets, visibility.stallDetectedTargets)
+        assignIfChanged(\.lastErrorMessage, overlay.lastErrorMessage ?? visibility.lastErrorMessage)
+        assignIfChanged(\.recoveryNotice, visibility.recoveryNotice)
+        if let overlayNotice = overlay.lastBackupNotice {
+            assignIfChanged(\.backupNotice, overlayNotice)
+        }
+        assignIfChanged(\.barwiseBarConfig, visibility.config.barwiseBar)
+        assignIfChanged(\.emptySpaceTriggers, visibility.config.emptySpaceTriggers)
+        assignIfChanged(\.hotkeys, visibility.config.hotkeys)
+
+        assignIfChanged(\.appearanceConfig, overlay.config)
+        assignIfChanged(\.builtinPresets, overlay.builtinPresets)
+        assignIfChanged(\.isSystemDarkMode, overlay.isDarkMode)
+        assignIfChanged(\.isReduceTransparencyEnabled, overlay.isReduceTransparencyEnabled)
+        let nextThemeName = overlay.activeThemeDisplayName()
+        assignIfChanged(\.activeThemeDisplayName, nextThemeName)
+
+        let visibleOverlays = overlay.renderPlans.filter(\.isVisible).count
+        let nextOverlaySummary = "\(visibleOverlays) / \(overlay.renderPlans.count) display(s) styled — \(nextThemeName)"
+        assignIfChanged(\.activeOverlaySummary, nextOverlaySummary)
+    }
+
+    private func assignIfChanged<Value: Equatable>(
+        _ keyPath: ReferenceWritableKeyPath<BarwiseSettingsModel, Value>,
+        _ newValue: Value
+    ) {
+        if self[keyPath: keyPath] != newValue {
+            self[keyPath: keyPath] = newValue
+        }
+    }
+
+    // MARK: - Startup, Permissions & Setup Assistant
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            loginItemStatus = try loginItemManager.setEnabled(enabled)
+            lastErrorMessage = nil
+        } catch {
+            loginItemStatus = loginItemManager.currentStatus()
+            lastErrorMessage = "Launch at Login could not be updated: \(error.localizedDescription)"
+        }
+    }
+
+    func openLoginItemsSettings() {
+        loginItemManager.openLoginItemsSettings()
+    }
+
+    func openSetupAssistant(step: OnboardingStep = .welcome) {
+        onOpenSetupAssistant?(step)
+    }
 
     func requestAccessibility() {
         _ = accessibility.isTrusted(prompt: true)
@@ -177,18 +261,10 @@ final class BarwiseSettingsModel: ObservableObject {
         syncFromCoordinators()
     }
 
-    // MARK: - Layout & Rules
+    // MARK: - Layout, Rules & Per-Display Reveal Mode
 
     func section(for target: VisibilityTarget) -> MenuBarSection {
-        if let rule = visibility.config.rules.first(where: { $0.target == target }) {
-            return rule.section
-        }
-        switch target {
-        case .app:
-            return visibility.config.newAppDefault == .hidden ? .hidden : .visible
-        case .systemControl:
-            return .visible
-        }
+        visibility.effectiveSection(for: target)
     }
 
     func showWhileFrontmost(for target: VisibilityTarget) -> Bool {
@@ -206,7 +282,7 @@ final class BarwiseSettingsModel: ObservableObject {
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func setShowWhileFrontmost(_ enabled: Bool, for target: VisibilityTarget) {
@@ -216,7 +292,7 @@ final class BarwiseSettingsModel: ObservableObject {
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func setNewAppDefault(_ rule: NewAppDefault) {
@@ -226,18 +302,96 @@ final class BarwiseSettingsModel: ObservableObject {
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
-    func setMainRevealMode(_ mode: RevealMode) {
+    func setDefaultRevealMode(_ mode: RevealMode) {
         do {
-            try visibility.updateDisplayRevealMode(displayID: visibility.activeDisplayID, mode: mode)
+            try visibility.updateDefaultRevealMode(mode)
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
+
+    func revealMode(forDisplayID displayID: String) -> RevealMode {
+        visibility.config.perDisplayRevealModes
+            .first(where: { $0.displayId == displayID })?.mode
+            ?? visibility.config.defaultRevealMode
+    }
+
+    func setRevealMode(_ mode: RevealMode, forDisplayID displayID: String) {
+        do {
+            try visibility.updateDisplayRevealMode(displayID: displayID, mode: mode)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    func clearDisplayRevealMode(displayID: String) {
+        do {
+            try visibility.clearDisplayRevealMode(displayID: displayID)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    func resetLayoutRulesToDefault() {
+        do {
+            try visibility.resetLayoutRulesToDefault()
+            backupNotice = "Reset layout rules to defaults and restored all Barwise-hidden items."
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    func applySlotReorderSteps(_ steps: [LayoutSlotReorderStep]) {
+        do {
+            for step in steps {
+                _ = try visibility.reorderSlot(
+                    movedKey: step.movedKey,
+                    rightNeighbor: step.rightNeighbor,
+                    leftNeighbor: step.leftNeighbor
+                )
+            }
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    func nudgeFineTuneSlotLeft(slotKey: String, in leftToRightSlots: [PositionEntry]) {
+        guard let idx = leftToRightSlots.firstIndex(where: { $0.key == slotKey }), idx > 0 else { return }
+        let rightNeighbor = leftToRightSlots[idx - 1].key
+        let leftNeighbor = (idx >= 2) ? leftToRightSlots[idx - 2].key : nil
+        applySlotReorderSteps([
+            LayoutSlotReorderStep(movedKey: slotKey, rightNeighbor: rightNeighbor, leftNeighbor: leftNeighbor)
+        ])
+    }
+
+    func nudgeFineTuneSlotRight(slotKey: String, in leftToRightSlots: [PositionEntry]) {
+        guard let idx = leftToRightSlots.firstIndex(where: { $0.key == slotKey }),
+              idx + 1 < leftToRightSlots.count,
+              leftToRightSlots[idx + 1].key != "module:Clock"
+        else {
+            return
+        }
+        let leftNeighbor = leftToRightSlots[idx + 1].key
+        let rightNeighbor = (idx + 2 < leftToRightSlots.count) ? leftToRightSlots[idx + 2].key : nil
+        applySlotReorderSteps([
+            LayoutSlotReorderStep(movedKey: slotKey, rightNeighbor: rightNeighbor, leftNeighbor: leftNeighbor)
+        ])
+    }
+
+    // MARK: - Quick Controls & Safety
 
     func setAutoPresentation(_ enabled: Bool) {
         do {
@@ -246,7 +400,7 @@ final class BarwiseSettingsModel: ObservableObject {
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func setAutoResync(_ enabled: Bool) {
@@ -256,60 +410,63 @@ final class BarwiseSettingsModel: ObservableObject {
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func togglePresentation() {
         presentation.toggleManualPresentation()
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func togglePaused() {
         visibility.dispatch(.setPaused(paused: !visibility.engineState.isPaused))
         overlay.recompute()
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func toggleInlineReveal(includeAlwaysHidden: Bool) {
         visibility.dispatch(.clickReveal(includeAlwaysHidden: includeAlwaysHidden))
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func restoreAll() {
         _ = visibility.restoreAllAndCloseJournal(pauseAfter: true)
         overlay.recompute()
-        syncFromCoordinators()
+        backupNotice = "Restored all Barwise-hidden menu bar items and paused Barwise."
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func resyncMenuBar() {
         _ = visibility.triggerMenuBarResync(forceManual: true)
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
-    // MARK: - Phase 2 Barwise Bar & Triggers
+    // MARK: - Barwise Bar & Triggers
 
     func updateBarwiseBar(_ mutate: (inout BarwiseBarConfig) -> Void) {
         var next = visibility.config.barwiseBar
         mutate(&next)
+        guard next != visibility.config.barwiseBar else { return }
         do {
             try visibility.updateBarwiseBarConfig(next)
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func updateEmptySpaceTriggers(_ mutate: (inout EmptySpaceTriggerConfig) -> Void) {
         var next = visibility.config.emptySpaceTriggers
         mutate(&next)
+        guard next != visibility.config.emptySpaceTriggers else { return }
         do {
             try visibility.updateEmptySpaceTriggers(next)
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func setHotkeyEnabled(_ action: HotkeyAction, enabled: Bool) {
@@ -324,7 +481,7 @@ final class BarwiseSettingsModel: ObservableObject {
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func setHotkeyPreset(_ action: HotkeyAction, preset: HotkeyPresetOption) {
@@ -343,7 +500,7 @@ final class BarwiseSettingsModel: ObservableObject {
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func resetDefaultHotkeys() {
@@ -354,58 +511,24 @@ final class BarwiseSettingsModel: ObservableObject {
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func openQuickSearch() { onOpenQuickSearch?() }
     func rebuildBoundsCache() { onRebuildBoundsCache?() }
+    func exportDiagnosticReport() { onExportDiagnosticReport?() }
 
-    func nudgeSlotLeft(at index: Int) {
-        guard index >= 0, index + 1 < preferredPositions.count else { return }
-        let moved = preferredPositions[index].key
-        let rightNeighbor = preferredPositions[index + 1].key
-        let leftNeighbor = (index + 2 < preferredPositions.count) ? preferredPositions[index + 2].key : nil
-        do {
-            _ = try visibility.reorderSlot(
-                movedKey: moved,
-                rightNeighbor: rightNeighbor,
-                leftNeighbor: leftNeighbor
-            )
-            lastErrorMessage = nil
-        } catch {
-            lastErrorMessage = error.localizedDescription
-        }
-        syncFromCoordinators()
-    }
-
-    func nudgeSlotRight(at index: Int) {
-        guard index > 0, index < preferredPositions.count else { return }
-        let moved = preferredPositions[index].key
-        let leftNeighbor = preferredPositions[index - 1].key
-        let rightNeighbor = (index - 2 >= 0) ? preferredPositions[index - 2].key : nil
-        do {
-            _ = try visibility.reorderSlot(
-                movedKey: moved,
-                rightNeighbor: rightNeighbor,
-                leftNeighbor: leftNeighbor
-            )
-            lastErrorMessage = nil
-        } catch {
-            lastErrorMessage = error.localizedDescription
-        }
-        syncFromCoordinators()
-    }
-
-    // MARK: - Phase 3 Appearance & Backup (.barwise.json)
+    // MARK: - Appearance & Backup (.barwise.json)
 
     func setMenuBarStylingEnabled(_ enabled: Bool) {
+        guard enabled != overlay.config.menuBarStylingEnabled else { return }
         do {
             try overlay.setStylingEnabled(enabled)
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func selectTheme(id: String) {
@@ -415,7 +538,7 @@ final class BarwiseSettingsModel: ObservableObject {
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func styleForEditing(darkMode: Bool) -> MenuBarStyle {
@@ -432,13 +555,14 @@ final class BarwiseSettingsModel: ObservableObject {
     }
 
     func updateActiveStyle(darkMode: Bool, style: MenuBarStyle) {
+        guard style != overlay.styleForEditing(darkMode: darkMode) else { return }
         do {
             try overlay.updateActiveStyle(forDarkMode: darkMode, style: style)
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func saveCurrentAsCustomTheme(name: String) {
@@ -448,7 +572,7 @@ final class BarwiseSettingsModel: ObservableObject {
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func deleteCustomTheme(id: String) {
@@ -458,17 +582,35 @@ final class BarwiseSettingsModel: ObservableObject {
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func updateBarwiseBarTheme(mode: BarwiseBarThemeMode, customTheme: CustomBarwiseBarTheme) {
+        guard mode != overlay.config.barwiseBarThemeMode
+            || customTheme != overlay.config.customBarwiseBarTheme
+        else {
+            return
+        }
         do {
             try overlay.updateBarwiseBarTheme(mode: mode, customTheme: customTheme)
             lastErrorMessage = nil
         } catch {
             lastErrorMessage = error.localizedDescription
         }
-        syncFromCoordinators()
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    func resetAppearanceToDefault(preserveCustomThemes: Bool) {
+        do {
+            try overlay.resetAppearanceToDefault(preserveCustomThemes: preserveCustomThemes)
+            backupNotice = preserveCustomThemes
+                ? "Reset appearance to defaults (kept custom themes)."
+                : "Reset appearance to defaults and removed custom themes."
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
     }
 
     func exportConfigBundleInteractive() {
@@ -520,7 +662,7 @@ final class BarwiseSettingsModel: ObservableObject {
 
 /// Hosts the native macOS vertical-sidebar Barwise Settings window.
 @MainActor
-final class BarwiseSettingsWindowController {
+final class BarwiseSettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     let model: BarwiseSettingsModel
 
@@ -528,6 +670,9 @@ final class BarwiseSettingsWindowController {
         visibility: VisibilityCoordinator,
         presentation: PresentationCoordinator,
         overlay: OverlayCoordinator,
+        permissionHealth: PermissionHealthCoordinator,
+        loginItemManager: any LoginItemManaging,
+        screenProvider: ScreenGeometryProvider,
         fileAccess: FileAccessManager,
         accessibility: AccessibilityBridge
     ) {
@@ -535,20 +680,38 @@ final class BarwiseSettingsWindowController {
             visibility: visibility,
             presentation: presentation,
             overlay: overlay,
+            permissionHealth: permissionHealth,
+            loginItemManager: loginItemManager,
+            screenProvider: screenProvider,
             fileAccess: fileAccess,
             accessibility: accessibility
         )
+        super.init()
     }
 
     var isVisible: Bool {
         window?.isVisible ?? false
     }
 
+    func scheduleSyncFromCoordinators(refreshSystemHealth: Bool = false) {
+        guard isVisible else { return }
+        model.scheduleSyncFromCoordinators(refreshSystemHealth: refreshSystemHealth)
+    }
+
+    func close() {
+        model.cancelPendingSync()
+        window?.orderOut(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        model.cancelPendingSync()
+    }
+
     func showOrFocus(tab: BarwiseSettingsTab? = nil) {
         if let tab {
             model.selectedTab = tab
         }
-        model.syncFromCoordinators()
+        model.syncFromCoordinators(refreshSystemHealth: true)
 
         if let existing = window {
             NSApp.activate()
@@ -560,11 +723,12 @@ final class BarwiseSettingsWindowController {
         let hosting = NSHostingController(rootView: view)
         let win = NSWindow(contentViewController: hosting)
         win.title = "Barwise Settings"
-        win.setContentSize(NSSize(width: 880, height: 640))
-        win.minSize = NSSize(width: 760, height: 540)
+        win.setContentSize(NSSize(width: 920, height: 670))
+        win.minSize = NSSize(width: 780, height: 560)
         win.styleMask = [.titled, .closable, .resizable, .miniaturizable]
         win.center()
         win.isReleasedWhenClosed = false
+        win.delegate = self
         window = win
 
         NSApp.activate()
@@ -576,7 +740,7 @@ final class BarwiseSettingsWindowController {
 
 private struct BarwiseSettingsRootView: View {
     @ObservedObject var model: BarwiseSettingsModel
-    @State private var layoutSubTab: Int = 0
+    @State private var confirmEmergencyRestore: Bool = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -584,21 +748,29 @@ private struct BarwiseSettingsRootView: View {
             Divider()
             detailPane
         }
-        .frame(minWidth: 760, minHeight: 540)
+        .frame(minWidth: 780, minHeight: 560)
+        .alert("Restore All Menu Bar Items?", isPresented: $confirmEmergencyRestore) {
+            Button("Cancel", role: .cancel) {}
+            Button("Restore All & Pause", role: .destructive) {
+                model.restoreAll()
+            }
+        } message: {
+            Text("Barwise will restore every menu bar app and system control it hid back to its original pre-Barwise state and pause itself.")
+        }
     }
 
     private var sidebarRail: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Image(systemName: "menubar.rectangle")
+                Image(systemName: model.permissionSnapshot.isDegraded ? "exclamationmark.triangle.fill" : "menubar.rectangle")
                     .font(.title3)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(model.permissionSnapshot.isDegraded ? .orange : Color.accentColor)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Barwise")
                         .font(.headline)
-                    Text(model.isPaused ? "Paused" : (model.isPresentationActive ? "Presentation" : "Active"))
+                    Text(sidebarStatusText)
                         .font(.caption2)
-                        .foregroundStyle(model.isPaused ? .orange : .secondary)
+                        .foregroundStyle(sidebarStatusColor)
                 }
             }
             .padding(.horizontal, 14)
@@ -612,13 +784,34 @@ private struct BarwiseSettingsRootView: View {
             .listStyle(.sidebar)
             .scrollContentBackground(.hidden)
         }
-        .frame(width: 215)
+        .frame(width: 220)
         .background(.regularMaterial)
+    }
+
+    private var sidebarStatusText: String {
+        if model.permissionSnapshot.isDegraded {
+            return "Degraded (\(model.permissionSnapshot.grantedCount)/3)"
+        }
+        if model.isPaused { return "Paused" }
+        if model.isPresentationActive { return "Presentation" }
+        return "Active"
+    }
+
+    private var sidebarStatusColor: Color {
+        if model.permissionSnapshot.isDegraded || model.isPaused {
+            return .orange
+        }
+        return .secondary
     }
 
     private var detailPane: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if model.lastErrorMessage != nil || model.recoveryNotice != nil || model.backupNotice != nil || !model.stallDetectedTargets.isEmpty {
+            if model.permissionSnapshot.isDegraded
+                || model.lastErrorMessage != nil
+                || model.recoveryNotice != nil
+                || model.backupNotice != nil
+                || !model.stallDetectedTargets.isEmpty
+            {
                 noticesHeader
                 Divider()
             }
@@ -628,7 +821,7 @@ private struct BarwiseSettingsRootView: View {
                 case .generalAndBackup:
                     generalAndBackupTab
                 case .menuBarLayout:
-                    menuBarLayoutTab
+                    VisualLayoutEditorView(model: model)
                 case .barwiseBarAndTriggers:
                     barwiseBarAndTriggersTab
                 case .appearance:
@@ -642,7 +835,31 @@ private struct BarwiseSettingsRootView: View {
     }
 
     private var noticesHeader: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
+            if model.permissionSnapshot.isDegraded {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.permissionSnapshot.degradedBannerTitle)
+                            .font(.caption.bold())
+                        Text(model.permissionSnapshot.degradedBannerDetail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Open Setup Assistant...") {
+                        let firstStep: OnboardingStep = model.permissionSnapshot.isAccessibilityGranted
+                            ? .menuBarFiles
+                            : .accessibility
+                        model.openSetupAssistant(step: firstStep)
+                    }
+                    .font(.caption)
+                }
+                .padding(8)
+                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
             if !model.stallDetectedTargets.isEmpty {
                 HStack {
                     Image(systemName: "exclamationmark.octagon.fill")
@@ -681,7 +898,32 @@ private struct BarwiseSettingsRootView: View {
 
     private var generalAndBackupTab: some View {
         Form {
-            SwiftUI.Section("Permissions") {
+            SwiftUI.Section("Startup") {
+                Toggle(
+                    "Launch Barwise at Login",
+                    isOn: Binding(
+                        get: { model.loginItemStatus.isEnabled },
+                        set: { model.setLaunchAtLogin($0) }
+                    )
+                )
+
+                HStack {
+                    Text("Login Item Status")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(model.loginItemStatus.displaySummary)
+                        .font(.caption)
+                        .foregroundStyle(model.loginItemStatus == .requiresApproval ? .orange : .secondary)
+                    if model.loginItemStatus == .requiresApproval {
+                        Button("Open Login Items...") {
+                            model.openLoginItemsSettings()
+                        }
+                        .font(.caption)
+                    }
+                }
+            }
+
+            SwiftUI.Section("Permissions & Setup") {
                 HStack(spacing: 10) {
                     permissionPill(title: "Accessibility", granted: model.isAccessibilityTrusted) {
                         model.requestAccessibility()
@@ -693,19 +935,27 @@ private struct BarwiseSettingsRootView: View {
                         model.grantSpecificPlist(.menuBarLayout)
                     }
                     Spacer()
-                    if !model.hasControlCenterGrant || !model.hasMenuBarLayoutGrant {
-                        Button("Grant Missing") { model.grantPlistAccess() }
-                    }
                     Button("Refresh") { model.refresh() }
+                }
+
+                HStack(spacing: 10) {
+                    Button("Re-run Setup Assistant...") {
+                        model.openSetupAssistant(step: .welcome)
+                    }
+                    if !model.hasControlCenterGrant || !model.hasMenuBarLayoutGrant {
+                        Button("Grant Missing Files...") {
+                            model.grantPlistAccess()
+                        }
+                    }
                 }
             }
 
-            SwiftUI.Section("Quick Controls") {
+            SwiftUI.Section("Quick Controls & Modes") {
                 HStack(spacing: 10) {
                     Button(model.isPaused ? "Resume Barwise" : "Pause Barwise") {
                         model.togglePaused()
                     }
-                    Button(model.isManualPresentation ? "Presentation: ON" : "Presentation: OFF") {
+                    Button(model.isManualPresentation ? "Exit Presentation Mode" : "Enter Presentation Mode") {
                         model.togglePresentation()
                     }
                     Button(model.isInlineRevealed ? "Conceal Revealed" : "Toggle Reveal") {
@@ -717,7 +967,7 @@ private struct BarwiseSettingsRootView: View {
                 }
 
                 Toggle(
-                    "Auto-Presentation on Display Mirroring / Screen Sharing (D3)",
+                    "Auto-Enable Presentation Mode on Display Mirroring or Screen Sharing",
                     isOn: Binding(
                         get: { model.isAutoPresentationEnabled },
                         set: { model.setAutoPresentation($0) }
@@ -733,7 +983,7 @@ private struct BarwiseSettingsRootView: View {
                 )
             }
 
-            SwiftUI.Section("Backup & Restore (.barwise.json — D5)") {
+            SwiftUI.Section("Backup, Restore & Diagnostics") {
                 Text("Export or import a schema-versioned .barwise.json bundle. Importing preserves rules for apps that are not currently installed.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -749,6 +999,22 @@ private struct BarwiseSettingsRootView: View {
                         model.importConfigBundleInteractive(mode: .themesOnly)
                     }
                 }
+
+                Divider()
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Diagnostic Support Report")
+                            .font(.subheadline.weight(.medium))
+                        Text("Exports recent Barwise Unified Logs and a path-redacted state summary.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Export Diagnostic Report...") {
+                        model.exportDiagnosticReport()
+                    }
+                }
             }
 
             SwiftUI.Section("Safety & Crash-Recovery Journal") {
@@ -757,178 +1023,14 @@ private struct BarwiseSettingsRootView: View {
                     LabeledContent("Tracked Baseline Entries", value: "\(snap.entryCount)")
                     LabeledContent("Recent Crash Recoveries (60s)", value: "\(snap.recentCrashCount)")
                 } else {
-                    Text("No journal loaded yet.")
+                    Text("No journal mutations recorded yet.")
                         .foregroundStyle(.secondary)
                 }
 
-                Button("Emergency: Restore All Menu Bar Items") {
-                    model.restoreAll()
+                Button("Emergency: Restore All Menu Bar Items...") {
+                    confirmEmergencyRestore = true
                 }
                 .tint(.red)
-            }
-        }
-        .formStyle(.grouped)
-    }
-
-    // MARK: - Tab 2: Menu Bar Layout
-
-    private var menuBarLayoutTab: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Picker("", selection: $layoutSubTab) {
-                    Text("Apps (\(model.discoveredApps.count))").tag(0)
-                    Text("System Controls").tag(1)
-                    Text("Order (\(model.preferredPositions.count))").tag(2)
-                    Text("Rules").tag(3)
-                }
-                .pickerStyle(.segmented)
-
-                Button("Refresh") { model.refresh() }
-            }
-            .padding([.top, .horizontal], 16)
-
-            Group {
-                switch layoutSubTab {
-                case 0: appsList
-                case 1: systemControlsList
-                case 2: positionsList
-                default: layoutRulesForm
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-    }
-
-    private var appsList: some View {
-        List {
-            ForEach(model.discoveredApps, id: \.key) { entry in
-                if let appID = entry.key.canonicalID {
-                    let target = VisibilityTarget.app(id: appID)
-                    let protected = model.isProtected(appID)
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(appID)
-                                .font(.body.monospaced())
-                                .lineLimit(1)
-                            HStack(spacing: 8) {
-                                Text(entry.isAllowed ? "isAllowed: true" : "isAllowed: false")
-                                    .font(.caption)
-                                    .foregroundStyle(entry.isAllowed ? .green : .secondary)
-                                if protected {
-                                    Text("Protected")
-                                        .font(.caption2)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(.blue.opacity(0.15), in: Capsule())
-                                }
-                            }
-                        }
-                        Spacer()
-
-                        Toggle(
-                            "Frontmost",
-                            isOn: Binding(
-                                get: { model.showWhileFrontmost(for: target) },
-                                set: { model.setShowWhileFrontmost($0, for: target) }
-                            )
-                        )
-                        .toggleStyle(.checkbox)
-                        .disabled(protected)
-
-                        Picker(
-                            "",
-                            selection: Binding(
-                                get: { model.section(for: target) },
-                                set: { model.setSection($0, for: target) }
-                            )
-                        ) {
-                            Text("Visible").tag(MenuBarSection.visible)
-                            Text("Hidden").tag(MenuBarSection.hidden)
-                            Text("Always Hidden").tag(MenuBarSection.alwaysHidden)
-                        }
-                        .frame(width: 130)
-                        .disabled(protected)
-                    }
-                }
-            }
-        }
-    }
-
-    private var systemControlsList: some View {
-        List {
-            ForEach(model.systemControls, id: \.id) { descriptor in
-                let target = VisibilityTarget.systemControl(control: descriptor.id)
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(descriptor.displayName)
-                        Text("\(descriptor.preferenceDomain) :: \(descriptor.preferenceKey)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Picker(
-                        "",
-                        selection: Binding(
-                            get: { model.section(for: target) },
-                            set: { model.setSection($0, for: target) }
-                        )
-                    ) {
-                        Text("Visible").tag(MenuBarSection.visible)
-                        Text("Hidden").tag(MenuBarSection.hidden)
-                        Text("Always Hidden").tag(MenuBarSection.alwaysHidden)
-                    }
-                    .frame(width: 130)
-                }
-            }
-        }
-    }
-
-    private var positionsList: some View {
-        List {
-            ForEach(Array(model.preferredPositions.enumerated()), id: \.element.key) { index, item in
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.key)
-                            .font(.body.monospaced())
-                        Text(String(format: "Distance from right edge: %.2f pt", item.position))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    let isClock = (item.key == "module:Clock")
-                    Button("← Left") { model.nudgeSlotLeft(at: index) }
-                        .disabled(isClock || index + 1 >= model.preferredPositions.count)
-                    Button("Right →") { model.nudgeSlotRight(at: index) }
-                        .disabled(isClock || index <= 0)
-                }
-            }
-        }
-    }
-
-    private var layoutRulesForm: some View {
-        Form {
-            SwiftUI.Section("Organization Rules") {
-                Picker(
-                    "New App Default (A6)",
-                    selection: Binding(
-                        get: { model.newAppDefault },
-                        set: { model.setNewAppDefault($0) }
-                    )
-                ) {
-                    Text("Visible").tag(NewAppDefault.visible)
-                    Text("Hidden").tag(NewAppDefault.hidden)
-                }
-
-                Picker(
-                    "Main Display Reveal Mode (A4)",
-                    selection: Binding(
-                        get: { model.mainRevealMode },
-                        set: { model.setMainRevealMode($0) }
-                    )
-                ) {
-                    Text("Barwise Bar").tag(RevealMode.barwiseBar)
-                    Text("Inline Expand").tag(RevealMode.inlineExpand)
-                }
             }
         }
         .formStyle(.grouped)
@@ -940,7 +1042,7 @@ private struct BarwiseSettingsRootView: View {
         Form {
             SwiftUI.Section("Barwise Bar Floating Panel") {
                 Picker(
-                    "Position (B4)",
+                    "Panel Position",
                     selection: Binding(
                         get: { model.barwiseBarConfig.position },
                         set: { newValue in model.updateBarwiseBar { $0.position = newValue } }
@@ -953,13 +1055,13 @@ private struct BarwiseSettingsRootView: View {
                 }
 
                 Picker(
-                    "Auto-Hide Strategy (B3)",
+                    "Auto-Hide Behavior",
                     selection: Binding(
                         get: { model.barwiseBarConfig.autoHide },
                         set: { newValue in model.updateBarwiseBar { $0.autoHide = newValue } }
                     )
                 ) {
-                    Text("Outside Click / Esc").tag(AutoHideStrategy.outsideClickOrEscape)
+                    Text("Outside Click or Esc").tag(AutoHideStrategy.outsideClickOrEscape)
                     Text("Pointer Leaves Panel").tag(AutoHideStrategy.pointerLeave)
                     Text("Delayed Timer").tag(AutoHideStrategy.delayedTimer)
                     Text("Manual Toggle Only").tag(AutoHideStrategy.manualToggle)
@@ -1002,7 +1104,7 @@ private struct BarwiseSettingsRootView: View {
                 )
 
                 Toggle(
-                    "Hover Anchor Icon to Reveal",
+                    "Hover Barwise Icon to Reveal",
                     isOn: Binding(
                         get: { model.barwiseBarConfig.hoverAnchorToReveal },
                         set: { val in model.updateBarwiseBar { $0.hoverAnchorToReveal = val } }
@@ -1024,7 +1126,7 @@ private struct BarwiseSettingsRootView: View {
                 }
             }
 
-            SwiftUI.Section("Empty Menu Bar Space Triggers (B6 — Opt-In)") {
+            SwiftUI.Section("Empty Menu Bar Space Triggers") {
                 Toggle(
                     "Click Empty Menu Bar Space to Reveal",
                     isOn: Binding(
@@ -1042,7 +1144,7 @@ private struct BarwiseSettingsRootView: View {
                 )
 
                 HStack {
-                    Text("Empty-Space Hover Delay: \(model.emptySpaceTriggers.hoverDelayMs) ms")
+                    Text("Hover Delay: \(model.emptySpaceTriggers.hoverDelayMs) ms")
                     Spacer()
                     Slider(
                         value: Binding(
@@ -1054,13 +1156,9 @@ private struct BarwiseSettingsRootView: View {
                     )
                     .frame(width: 210)
                 }
-
-                Button("Rebuild AX Bounds Cache") {
-                    model.rebuildBoundsCache()
-                }
             }
 
-            SwiftUI.Section("Global Hotkeys (Carbon — Zero Input Monitoring)") {
+            SwiftUI.Section("Global Keyboard Shortcuts") {
                 ForEach(model.hotkeys, id: \.action) { binding in
                     HStack {
                         Toggle(
@@ -1096,7 +1194,7 @@ private struct BarwiseSettingsRootView: View {
                     }
                 }
 
-                Button("Reset Default Hotkeys (⌃⌥B, ⌃⌥⇧B, ⌃⌥⌘K, ⌃⌥P)") {
+                Button("Reset Default Shortcuts (⌃⌥B, ⌃⌥⇧B, ⌃⌥⌘K, ⌃⌥P)") {
                     model.resetDefaultHotkeys()
                 }
             }
@@ -1108,13 +1206,30 @@ private struct BarwiseSettingsRootView: View {
 
     private var diagnosticsTab: some View {
         Form {
-            SwiftUI.Section("Overlay Engine Status") {
+            SwiftUI.Section("System & Overlay Status") {
+                LabeledContent("Permission Health", value: model.permissionSnapshot.isHealthy ? "Healthy (3/3)" : model.permissionSnapshot.degradedBannerTitle)
                 LabeledContent("Active Overlays", value: model.activeOverlaySummary)
                 LabeledContent("System Appearance", value: model.isSystemDarkMode ? "Dark Mode" : "Light Mode")
                 LabeledContent("Reduce Transparency", value: model.isReduceTransparencyEnabled ? "Enabled" : "Off")
+                LabeledContent("Connected Displays", value: "\(model.connectedDisplays.count)")
             }
 
-            SwiftUI.Section("Developer & VM Verification Tools") {
+            SwiftUI.Section("Support & Troubleshooting") {
+                Button("Export Diagnostic Report...") {
+                    model.exportDiagnosticReport()
+                }
+                Button("Rebuild AX Bounds Cache") {
+                    model.rebuildBoundsCache()
+                }
+                Button("Manual Re-sync MenuBarAgent") {
+                    model.resyncMenuBar()
+                }
+                Button("Copy Unified Log Command") {
+                    model.onCopyLogCommand?()
+                }
+            }
+
+            SwiftUI.Section("Developer & VM Verification Probes") {
                 Button("Open Overlay Level Probe HUD...") {
                     model.onOpenOverlayProbeHUD?()
                 }
@@ -1123,12 +1238,6 @@ private struct BarwiseSettingsRootView: View {
                 }
                 Button("Run UniFFI Round-Trip Check") {
                     model.onRunUniFFIRoundTrip?()
-                }
-                Button("Manual Re-sync MenuBarAgent") {
-                    model.resyncMenuBar()
-                }
-                Button("Copy Unified Log Command") {
-                    model.onCopyLogCommand?()
                 }
             }
         }

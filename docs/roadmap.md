@@ -163,10 +163,10 @@
 
 **Goal:** A calm, polished, native macOS 27 daily-driver experience with guided permissions setup, visual drag-and-drop layout editing, and near-zero runtime errors. *(Builds directly on the vertical-sidebar **Barwise Settings** window, Appearance Studio, Triggers, and `.barwise.json` Backup already shipped in Phase 3.)*
 
-- [ ] **4.1 Guided Onboarding & Degraded-Mode Permissions Flow**
+- [x] **4.1 Guided Onboarding & Degraded-Mode Permissions Flow**
   - Step-by-step first-launch setup: Welcome → Accessibility grant → guided 2-file `NSOpenPanel` grant (pre-navigated to each folder with only the target plist enabled) → live verification checklist, plus a "Re-run Setup Assistant..." action in General.
   - Clear degraded-mode state (warning anchor icon + actionable menu item & Settings banner) if Accessibility or plist bookmark permissions are missing or revoked.
-- [ ] **4.2 Vertical-Sidebar Barwise Settings Upgrades**
+- [x] **4.2 Vertical-Sidebar Barwise Settings Upgrades**
   - **Menu Bar Layout:** Upgrade the current bundle-ID list into a **Visual Drag-and-Drop Layout Editor (`A2`)** displaying crisp app icons + localized names, drag across `Visible` / `Hidden` / `Always Hidden` and drag-to-reorder visible slots, live search filter, and a **per-display reveal mode** list covering all connected displays (`Barwise Bar` vs. `Inline Expand`).
   - **General & Backup:** Add **Launch at Login (`SMAppService`, `D6`)** and **Diagnostic Log Export** (exports recent `com.barwise.app` Unified Logs + sanitized state summary alongside existing `.barwise.json` Export/Import and Emergency Restore All).
   - **Barwise Bar, Appearance & Diagnostics Polish:** Refine Presentation Mode / trigger grouping, add safe Reset-to-Defaults / custom-theme confirmation polish, and keep developer probes cleanly scoped inside Diagnostics.

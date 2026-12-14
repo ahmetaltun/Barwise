@@ -2,23 +2,115 @@
 
 A focused, native **macOS 27 (Golden Gate)** menu bar manager for **Apple Silicon (`arm64`)** Macs, built with **SwiftUI + AppKit + Rust**.
 
-## Core Pillars
+Barwise is designed around two high-craft pillars:
 
-1. **Menu Bar Customization** — Organize visible vs. tucked-away items cleanly without hijacking the mouse cursor, and style your menu bar with Liquid Glass, solid/gradient fills, borders, shadows, and Full / Rounded / Split-pill shapes (Light & Dark modes).
-2. **Toggleable Secondary Menu Bar ("Barwise Bar")** — A Liquid Glass floating bar summoned by click, hover, or global hotkey to access tucked-away items without cluttering the main menu bar—with **zero Screen Recording permission required in v1**.
+1. **Menu Bar Customization** — Organize icons across **Visible**, **Hidden**, and **Always Hidden** sections without breaking Clock, Notification Center, Focus, or privacy capsules; reorder menu bar slots without hijacking your mouse cursor; and style your menu bar with Liquid Glass, solid fills, gradients, borders, shadows, and **Full Width / Rounded / Split Pills** shapes (Light & Dark modes).
+2. **Toggleable Secondary Menu Bar ("Barwise Bar")** — A borderless, non-activating Liquid Glass floating panel summoned by click, hover, empty-space trigger, or global hotkey to invoke tucked-away menus and popovers cleanly—with **zero Screen Recording permission required in v1**.
+
+---
+
+## Feature Highlights (v1.0.0)
+
+### Menu Bar Organization & Control
+- **3-Section Unified Model:** Organize third-party apps and macOS system controls (`Wi-Fi`, `Bluetooth`, `AirDrop`, `Focus`, `Sound`, `Display`, `Screen Mirroring`, `Spotlight`, `Text Input`, `Time Machine`, `VPN`, etc.) into **Visible**, **Hidden**, and **Always Hidden** (`⌥`-click).
+- **Visual Drag-and-Drop Layout Editor:** Stacked horizontal trays with crisp app icons and localized names, drag between sections, drag left/right inside `Visible` to reorder real `TrailingItemPreferredPositions` slots, multi-icon badges with an expandable **Fine-Tune Individual Slots** drawer, live search filter, and **Per-Display Reveal Modes** (`Barwise Bar` vs. `Inline Expand`).
+- **Two-Way ⌘-Drag Direct-to-Drawer:** `⌘`-drag any item down from the top menu bar onto `Hidden` / `Always Hidden` pills, or drag items out of Barwise Bar onto a chosen menu bar slot via custom pointer tracking (zero Mission Control misfires).
+- **Show While Frontmost & New App Default:** Automatically reveal selected apps while active (500ms Rust dwell debounce to prevent `⌘-Tab` thrashing) and choose whether newly launched apps default to `Visible` or auto-tuck into `Hidden`.
+- **Crash-Safe WAL Recovery Journal:** Every menu bar switch mutation is atomically journaled (`fsync` + rename) *before* being applied and restored cleanly on quit, pause, `SIGTERM`/`SIGINT`, or relaunch after a crash.
+
+### Barwise Bar, Quick Search & Presentation Mode
+- **Zero-Flicker Invocation:** Mirrors hidden apps' native `AXMenu` directly beneath the clicked Barwise Bar tile or Quick Search row, with transient-reveal HID fallback for custom popovers and SwiftUI `MenuBarExtra(.window)`.
+- **Flexible Summon & Auto-Hide:** Anchor click, anchor hover, optional opt-in empty menu bar space click/hover (guarded by a Rust hover/click permission latch), and global Carbon hotkeys (zero Input Monitoring permission).
+- **Quick Keyboard Search:** Compact Liquid Glass palette powered by Rust `nucleo-matcher` fuzzy ranking across `Visible`, `Hidden`, and `Always Hidden`.
+- **Presentation / Clean Mode:** Manual toggle + optional Auto-Presentation on display mirroring or macOS Screen Sharing.
+
+### Menu Bar Visual Customization & Backup
+- **6 Built-In Curated Presets + Custom Themes:** *Clear Glass*, *Frosted*, *Notch Stealth Black*, *Split Pills*, *Soft Gradient*, and *Minimal Hairline*, plus unlimited saved custom themes with live WCAG contrast ratings and quick-switching from the menu bar right-click menu.
+- **Independent Barwise Bar Styling:** *Match Menu Bar* or *Custom Theme* with separate Light & Dark Mode configurations and automatic full-screen Space hiding.
+- **Backup, Launch at Login & Support:** Schema-versioned `.barwise.json` Export / Import (*Full Config* or *Themes Only*), native `SMAppService` Launch at Login, Guided Setup Assistant with partial Degraded Mode, and 1-click path-redacted **Diagnostic Report Export**.
+
+---
+
+## Default Keyboard Shortcuts
+
+All global shortcuts use Carbon `RegisterEventHotKey` (zero Input Monitoring permission) and can be customized or disabled in **Barwise Settings → Barwise Bar & Triggers**:
+
+| Shortcut | Action |
+| :--- | :--- |
+| `⌃⌥B` | Toggle Barwise Bar / Inline Reveal |
+| `⌃⌥⇧B` | Reveal + Always Hidden items |
+| `⌃⌥⌘K` | Open Quick Keyboard Search |
+| `⌃⌥P` | Toggle Presentation Mode |
+| `⌥` + Click Barwise Icon | Reveal including Always Hidden items |
+| Right-Click / `⌃`-Click Icon | Open Barwise management menu & theme switcher |
+
+---
+
+## Permissions & Privacy Model
+
+Barwise follows strict **least-privilege** design with **zero Screen Recording permission** and **zero Full Disk Access**:
+
+1. **Accessibility** — Used to observe `MenuBarAgent` layout changes, mirror hidden app menus without flicker, detect opt-in empty-space clicks/hovers and `⌘`-drags, and hug Split Pill overlays around live menu bar bounds.
+2. **Explicit 2-File Access (`NSOpenPanel` + Security-Scoped Bookmarks):**
+   - `~/Library/Group Containers/group.com.apple.controlcenter/Library/Preferences/group.com.apple.controlcenter.plist` (app visibility switches)
+   - `~/Library/Group Containers/com.apple.MenuBar/Library/Preferences/com.apple.MenuBar.plist` (cursor-free icon ordering)
+
+The **Guided Setup Assistant** walks through all three grants on first launch (and can be re-run anytime from **Settings → General & Backup**). If a permission is skipped or revoked later, Barwise enters a calm partial **Degraded Mode** (warning icon + actionable banner) while keeping unaffected features running.
+
+> **macOS 27 Visual Styling Note:** If macOS **Reduce transparency** (`System Settings → Accessibility → Display`) or opaque menu bar background is enabled, macOS's `Window Server` draws an opaque `layer = 24` surface over custom menu bar overlays. Barwise surfaces an actionable reminder with 1-click links to System Settings whenever Reduce Transparency is active.
+
+---
 
 ## Architecture Snapshot
 
-- **Rust Core (`rust/barwise-core`, via UniFFI):** Section & layout engine, surgical binary plist codec, atomic crash-recovery journal, theme & contrast math, and window-frame geometry filtering—100% unit-testable on the host.
-- **AppKit & SwiftUI (`macos/`, Pure SwiftPM):** Native macOS 27 integration (`NSStatusItem`, `VisibilityBackend`, `AXExtrasMenuBar` + `AXMenu` mirroring, non-activating `NSPanel`, per-display Liquid Glass overlays) and SwiftUI Settings / Barwise Bar UI.
-- **Build & Test Model:** Compiled and unit-tested on the host (`arm64`), packaged into `build/Barwise.app`, and tested exclusively inside a **macOS 27 UTM Virtual Machine** (never executed on the host).
+- **Rust Core (`rust/barwise-core`, via UniFFI 0.33):** `#![forbid(unsafe_code)]` domain logic compiled into a static `aarch64-apple-darwin` library — owns 3-section layout rules, tie-safe midpoint position solver, lossless binary plist codec, atomic crash-recovery WAL journal, deterministic FSMs, `nucleo-matcher` fuzzy search, theme/contrast math, overlay geometry, and `.barwise.json` schema validation.
+- **Swift Domain Layer (`macos/Sources/BarwiseKit`):** Swift 6 strict-concurrency protocol-injected coordinators (`VisibilityCoordinator`, `OverlayCoordinator`, `SecondaryBarCoordinator`, `ItemInvocationCoordinator`, `HoverClickController`, `DragDropCoordinator`, `SearchCoordinator`, `PermissionHealthCoordinator`, `LayoutBoardModel`, `DiagnosticReportBuilder`), 100% host-testable with a virtual `MockClock`.
+- **macOS App Layer (`macos/Sources/Barwise`):** Pure SwiftPM AppKit + SwiftUI host (`NSStatusItem`, `SystemSwitchVisibilityBackend`, `FileAccessManager`, `AccessibilityBridge`, non-activating `BarwiseFloatingPanel`, per-display `UnconstrainedOverlayPanel`, Guided Setup Assistant, Unified 3-Zone Visual Layout Editor, Appearance Studio, `SMAppService` Launch at Login, sleep/wake/lock self-healing).
+
+---
+
+## Development, Testing & Packaging Workflow
+
+> **Critical Safety Rule:** Never launch `Barwise.app` or touch menu bar plists on the development host (`macOS 15.8.3`). Compile, unit-test, and package on the host, then deploy and verify runtime behavior exclusively inside a **macOS 27 (`arm64`) UTM Virtual Machine**.
+
+### Prerequisites
+- Apple Silicon Mac (`arm64`)
+- Rust toolchain (`aarch64-apple-darwin`) + Xcode 26.3+ Swift 6 toolchain
+- Named local code-signing identity (e.g. `Apple Development` or self-signed `Barwise Dev` certificate configured in `local.env`) so macOS 27 TCC Accessibility & bookmark grants persist across rebuilds
+
+### Host Build & Fast Test Gate (< 10s)
+```bash
+# Run Tier 1 (Rust clippy -D warnings + 62 unit/proptest tests)
+# and Tier 2 (SwiftPM arm64 build + 39 Swift Testing mock/contract tests)
+./scripts/test-all.sh
+
+# Regenerate Rust staticlib + UniFFI Swift/C bindings after Rust API changes
+./scripts/build-rust.sh
+```
+
+### Packaging & Automated macOS 27 VM Verification
+```bash
+# Assemble and stably sign release build/Barwise.app & build/FakeItems.app on host
+./scripts/bundle-app.sh
+./scripts/bundle-fake-items.sh
+
+# Deploy from read-only VirtioFS share into macOS 27 UTM VM and run full automated verification
+./scripts/vm-verify.sh
+
+# Quick VM helpers
+./scripts/vm-run.sh deploy       # Redeploy to VM ~/Desktop + launch + startup logs
+./scripts/vm-run.sh logs 2m      # Inspect live com.barwise.app Unified Logs from VM
+./scripts/vm-run.sh status       # Check VM OS, PIDs, and bundle signature
+```
+
+---
 
 ## Project Documentation
 
 - [`AGENTS.md`](AGENTS.md) — Agent handbook & continuous learning protocol
-- [`docs/guard-rails.md`](docs/guard-rails.md) — Hard safety, privacy, and architecture guard-rails
+- [`docs/guard-rails.md`](docs/guard-rails.md) — Hard safety, privacy, and code-quality boundaries
 - [`docs/roadmap.md`](docs/roadmap.md) — Phased implementation plan (Phase 0 → Phase 4+)
-- [`docs/architecture.md`](docs/architecture.md) — System design, Swift/Rust boundaries, and ADRs
-- [`docs/macos27-research.md`](docs/macos27-research.md) — macOS 27 Golden Gate menu bar internals reference
+- [`docs/architecture.md`](docs/architecture.md) — System architecture, Swift/Rust boundaries, and ADRs
+- [`docs/macos27-research.md`](docs/macos27-research.md) — Grounded macOS 27 Golden Gate menu bar reference
 - [`docs/mistakes.md`](docs/mistakes.md) — Living post-mortem & known pitfalls log
 - [`docs/learnings.md`](docs/learnings.md) — Empirical VM & engineering discovery log

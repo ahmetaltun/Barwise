@@ -251,3 +251,76 @@ public protocol PresentationSignalProvider: Sendable {
     func startObserving(onSignalChanged: @escaping @Sendable (Bool) -> Void)
     func stopObserving()
 }
+
+/// Metadata describing a connected display for Per-Display Reveal Mode configuration (`A4`).
+public struct ConnectedDisplayInfo: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { displayID }
+    public var displayID: String
+    public var localizedName: String
+    public var widthPt: Int
+    public var heightPt: Int
+    public var hasNotch: Bool
+    public var isMain: Bool
+
+    public init(
+        displayID: String,
+        localizedName: String,
+        widthPt: Int,
+        heightPt: Int,
+        hasNotch: Bool,
+        isMain: Bool
+    ) {
+        self.displayID = displayID
+        self.localizedName = localizedName
+        self.widthPt = widthPt
+        self.heightPt = heightPt
+        self.hasNotch = hasNotch
+        self.isMain = isMain
+    }
+}
+
+/// Launch-at-Login registration state wrapping `SMAppService.mainApp` (`D6`).
+public enum LoginItemStatus: Equatable, Sendable {
+    case enabled
+    case notRegistered
+    case requiresApproval
+    case unavailable(String)
+
+    public var isEnabled: Bool {
+        self == .enabled
+    }
+
+    public var displaySummary: String {
+        switch self {
+        case .enabled:
+            return "Enabled"
+        case .notRegistered:
+            return "Off"
+        case .requiresApproval:
+            return "Needs approval in System Settings → Login Items"
+        case .unavailable(let reason):
+            return reason
+        }
+    }
+}
+
+/// Protocol abstracting `SMAppService` Launch at Login for host unit testing (`D6`).
+public protocol LoginItemManaging: Sendable {
+    func currentStatus() -> LoginItemStatus
+    func setEnabled(_ enabled: Bool) throws -> LoginItemStatus
+    func openLoginItemsSettings()
+}
+
+/// Persists whether the user has completed or dismissed first-launch onboarding (`4.1`).
+public protocol OnboardingStateStoring: Sendable {
+    var hasCompletedOnboarding: Bool { get set }
+}
+
+/// Protocol observing macOS sleep/wake and screen lock/unlock lifecycle transitions (`4.3`).
+public protocol PowerSessionObserving: Sendable {
+    func startObserving(
+        onWillSleepOrLock: @escaping @Sendable () -> Void,
+        onDidWakeOrUnlock: @escaping @Sendable () -> Void
+    )
+    func stopObserving()
+}

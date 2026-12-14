@@ -93,17 +93,18 @@ DEPLOY_OUT="$("$VM_RUN" exec "
   codesign --verify --deep --strict ~/Desktop/Barwise.app
   REQ=\$(codesign -d -r - ~/Desktop/Barwise.app 2>&1 || true)
   BUNDLE_ID=\$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' ~/Desktop/Barwise.app/Contents/Info.plist)
+  SHORT_VER=\$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' ~/Desktop/Barwise.app/Contents/Info.plist)
   MIN_OS=\$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' ~/Desktop/Barwise.app/Contents/Info.plist)
   UI_ELEM=\$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' ~/Desktop/Barwise.app/Contents/Info.plist)
   if [[ -d ~/Desktop/FakeItems.app ]]; then
     codesign --verify --deep --strict ~/Desktop/FakeItems.app
   fi
-  echo \"BUNDLE_ID=\$BUNDLE_ID MIN_OS=\$MIN_OS UI_ELEM=\$UI_ELEM\"
+  echo \"BUNDLE_ID=\$BUNDLE_ID SHORT_VER=\$SHORT_VER MIN_OS=\$MIN_OS UI_ELEM=\$UI_ELEM\"
   echo \"REQ=\$REQ\"
 ")"
 
-if [[ "$DEPLOY_OUT" == *"BUNDLE_ID=com.barwise.app"* && "$DEPLOY_OUT" == *"MIN_OS=27.0"* && "$DEPLOY_OUT" == *"UI_ELEM=true"* && "$DEPLOY_OUT" == *'identifier "com.barwise.app"'* ]]; then
-  pass "Deployed to ~/Desktop; strict codesign, designated requirement, and Info.plist valid"
+if [[ "$DEPLOY_OUT" == *"BUNDLE_ID=com.barwise.app"* && "$DEPLOY_OUT" == *"SHORT_VER=1.0.0"* && "$DEPLOY_OUT" == *"MIN_OS=27.0"* && "$DEPLOY_OUT" == *"UI_ELEM=true"* && "$DEPLOY_OUT" == *'identifier "com.barwise.app"'* ]]; then
+  pass "Deployed to ~/Desktop; strict codesign, designated requirement, and v1.0.0 Info.plist valid"
 else
   fail "Deploy/codesign verification failed: $DEPLOY_OUT"
 fi
@@ -146,7 +147,7 @@ check_log_line() {
   fi
 }
 
-check_log_line "Barwise launched" "Lifecycle launch logged"
+check_log_line "Barwise v1.0.0 launched" "Lifecycle v1.0.0 launch logged"
 check_log_line "Attached AXLayoutChanged observer to MenuBarAgent" "AXLayoutChanged observer attached to MenuBarAgent"
 check_log_line "Registered global hotkey ⌃⌥B" "Hotkey registered: Toggle Barwise Bar (⌃⌥B)"
 check_log_line "Registered global hotkey ⌃⌥⇧B" "Hotkey registered: Reveal + Always Hidden (⌃⌥⇧B)"
@@ -165,11 +166,12 @@ fi
 # ----------------------------------------------------------------------
 # 5. Persistent State & WAL Recovery Journal Validation
 # ----------------------------------------------------------------------
-echo "[5/8] Verifying layout-state.json & recovery-journal.json inside VM..."
+echo "[5/8] Verifying layout-state.json, appearance-state.json & recovery-journal.json inside VM..."
 STATE_OUT="$("$VM_RUN" exec '
   set -euo pipefail
   BASE="$HOME/Library/Application Support/Barwise"
   CFG="$BASE/layout-state.json"
+  APP_CFG="$BASE/appearance-state.json"
   JRN="$BASE/recovery-journal.json"
   CONFIG_OK=no
   SCHEMA=unknown
@@ -181,13 +183,22 @@ STATE_OUT="$("$VM_RUN" exec '
     HIDDEN_RULES=$(grep -cE "\"section\"[[:space:]]*:[[:space:]]*\"(Hidden|AlwaysHidden)\"" "$CFG" || true)
     [[ "$SCHEMA" != "unknown" ]] && CONFIG_OK=yes
   fi
+  APPEARANCE_OK=absent
+  if [[ -f "$APP_CFG" ]]; then
+    APP_SCHEMA=$(/usr/bin/plutil -extract schema_version raw -o - "$APP_CFG" 2>/dev/null || echo unknown)
+    if [[ "$APP_SCHEMA" == "1" ]]; then
+      APPEARANCE_OK=v1
+    else
+      APPEARANCE_OK="invalid($APP_SCHEMA)"
+    fi
+  fi
   JOURNAL_EXISTS=no
   STATUS=None
   if [[ -f "$JRN" ]]; then
     JOURNAL_EXISTS=yes
     STATUS=$(/usr/bin/plutil -extract status raw -o - "$JRN" 2>/dev/null || echo Unknown)
   fi
-  echo "CONFIG_OK=$CONFIG_OK SCHEMA=$SCHEMA REVEAL=$REVEAL HIDDEN_RULES=$HIDDEN_RULES JOURNAL_EXISTS=$JOURNAL_EXISTS STATUS=$STATUS"
+  echo "CONFIG_OK=$CONFIG_OK SCHEMA=$SCHEMA REVEAL=$REVEAL HIDDEN_RULES=$HIDDEN_RULES APPEARANCE_OK=$APPEARANCE_OK JOURNAL_EXISTS=$JOURNAL_EXISTS STATUS=$STATUS"
 ')"
 echo "      $STATE_OUT"
 
@@ -195,6 +206,12 @@ if [[ "$STATE_OUT" == *"CONFIG_OK=yes"* && "$STATE_OUT" == *"SCHEMA=1"* ]]; then
   pass "layout-state.json is valid schema v1"
 else
   fail "layout-state.json invalid: $STATE_OUT"
+fi
+
+if [[ "$STATE_OUT" == *"APPEARANCE_OK=v1"* || "$STATE_OUT" == *"APPEARANCE_OK=absent"* ]]; then
+  pass "appearance-state.json state valid ($STATE_OUT)"
+else
+  fail "appearance-state.json invalid: $STATE_OUT"
 fi
 
 if [[ "$STATE_OUT" == *"HIDDEN_RULES=0"* ]]; then

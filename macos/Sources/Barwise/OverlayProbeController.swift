@@ -33,13 +33,14 @@ final class OverlayProbeController: ObservableObject {
     private var overlayPanels: [NSPanel] = []
     private var overlayHostings: [NSHostingController<OverlayBackdropView>] = []
     private var hudPanel: NSPanel?
+    nonisolated(unsafe) private var screenObserverToken: NSObjectProtocol?
 
     var isProbeActive: Bool {
         config.isEnabled && overlayPanels.isEmpty == false
     }
 
     init() {
-        _ = NotificationCenter.default.addObserver(
+        screenObserverToken = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
             queue: .main
@@ -47,6 +48,12 @@ final class OverlayProbeController: ObservableObject {
             Task { @MainActor in
                 self?.screenParametersChanged()
             }
+        }
+    }
+
+    deinit {
+        if let token = screenObserverToken {
+            NotificationCenter.default.removeObserver(token)
         }
     }
 

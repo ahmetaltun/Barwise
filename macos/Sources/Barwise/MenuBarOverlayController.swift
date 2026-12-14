@@ -29,6 +29,7 @@ final class MenuBarOverlayController {
 
     private var panelsByDisplayID: [String: MenuBarOverlayPanel] = [:]
     private var hostingsByDisplayID: [String: NSHostingController<MenuBarOverlayBackdropView>] = [:]
+    private var appliedByDisplayID: [String: (state: MenuBarOverlayViewState, frame: NSRect)] = [:]
     private var lastLoggedSummary: String = ""
 
     init(coordinator: OverlayCoordinator) {
@@ -48,6 +49,7 @@ final class MenuBarOverlayController {
             panelsByDisplayID[existingID]?.orderOut(nil)
             panelsByDisplayID.removeValue(forKey: existingID)
             hostingsByDisplayID.removeValue(forKey: existingID)
+            appliedByDisplayID.removeValue(forKey: existingID)
         }
 
         var visibleCount = 0
@@ -55,7 +57,10 @@ final class MenuBarOverlayController {
         for plan in plans {
             let displayID = plan.display.displayId
             guard plan.isVisible, !plan.layout.rects.isEmpty else {
-                panelsByDisplayID[displayID]?.orderOut(nil)
+                if panelsByDisplayID[displayID]?.isVisible == true {
+                    panelsByDisplayID[displayID]?.orderOut(nil)
+                }
+                appliedByDisplayID.removeValue(forKey: displayID)
                 continue
             }
 
@@ -87,12 +92,21 @@ final class MenuBarOverlayController {
             )
 
             let panel = ensurePanel(for: displayID, initialFrame: cocoaFrame, initialState: viewModel)
+            if let applied = appliedByDisplayID[displayID],
+               panel.isVisible,
+               applied.state == viewModel,
+               applied.frame == cocoaFrame
+            {
+                continue
+            }
+
             if let hosting = hostingsByDisplayID[displayID] {
                 hosting.rootView = MenuBarOverlayBackdropView(state: viewModel)
             }
             panel.level = NSWindow.Level(rawValue: Int(24))
             panel.setFrame(cocoaFrame, display: true)
             panel.orderFrontRegardless()
+            appliedByDisplayID[displayID] = (state: viewModel, frame: cocoaFrame)
         }
 
         let rectsDesc = plans.flatMap { plan in
@@ -114,6 +128,7 @@ final class MenuBarOverlayController {
         }
         panelsByDisplayID.removeAll()
         hostingsByDisplayID.removeAll()
+        appliedByDisplayID.removeAll()
         lastLoggedSummary = ""
     }
 
@@ -200,6 +215,7 @@ struct MenuBarPillSurface: View {
     let borderColor: Color
     let shadowRadius: CGFloat
     let shadowOpacity: Double
+    var preferLightweightGlass: Bool = false
 
     var body: some View {
         let clipShape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
@@ -236,7 +252,7 @@ struct MenuBarPillSurface: View {
         switch fill {
         case .liquidGlass(let opacity, let tint, let tintOpacity):
             ZStack {
-                if #available(macOS 26.0, *) {
+                if !preferLightweightGlass, #available(macOS 26.0, *) {
                     Color.clear
                         .glassEffect(.regular, in: clipShape)
                         .opacity(opacity)

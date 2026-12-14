@@ -53,6 +53,10 @@ public final class OverlayCoordinator {
     public var onAppearanceStateChanged: (() -> Void)?
 
     private var isStarted = false
+    private var hasPublishedState = false
+    private var lastPublishedConfig: AppearanceConfig?
+    private var lastPublishedDarkMode: Bool = false
+    private var lastPublishedReduceTransparency: Bool = false
 
     public init(
         core: CoreBridge = CoreBridge(),
@@ -148,8 +152,16 @@ public final class OverlayCoordinator {
     // MARK: - Reactive Refresh Triggers
 
     public func handleSystemAppearanceChanged() {
-        isDarkMode = appearanceObserver.isDarkMode()
-        isReduceTransparencyEnabled = appearanceObserver.isReduceTransparencyEnabled()
+        let nextDarkMode = appearanceObserver.isDarkMode()
+        let nextReduceTransparency = appearanceObserver.isReduceTransparencyEnabled()
+        guard !hasPublishedState
+            || nextDarkMode != isDarkMode
+            || nextReduceTransparency != isReduceTransparencyEnabled
+        else {
+            return
+        }
+        isDarkMode = nextDarkMode
+        isReduceTransparencyEnabled = nextReduceTransparency
         recompute()
     }
 
@@ -159,7 +171,9 @@ public final class OverlayCoordinator {
         let barStyle = core.resolveActiveBarwiseBarStyle(config: config, isDarkMode: isDarkMode)
         let contrast = core.evaluateMenuBarContrast(style: style, isDarkMode: isDarkMode)
 
+        let styleChanged = (style != activeMenuBarStyle)
         let barStyleChanged = (barStyle != resolvedBarwiseBarStyle)
+        let contrastChanged = (contrast != activeContrast)
         activeMenuBarStyle = style
         resolvedBarwiseBarStyle = barStyle
         activeContrast = contrast
@@ -215,12 +229,27 @@ public final class OverlayCoordinator {
             }
         }
 
+        let plansChanged = (nextPlans != renderPlans)
+        let appearanceMetadataChanged = !hasPublishedState
+            || lastPublishedConfig != config
+            || lastPublishedDarkMode != isDarkMode
+            || lastPublishedReduceTransparency != isReduceTransparencyEnabled
+
         renderPlans = nextPlans
-        onOverlaysChanged?()
+        hasPublishedState = true
+        lastPublishedConfig = config
+        lastPublishedDarkMode = isDarkMode
+        lastPublishedReduceTransparency = isReduceTransparencyEnabled
+
+        if plansChanged || appearanceMetadataChanged {
+            onOverlaysChanged?()
+        }
         if barStyleChanged {
             onBarwiseBarThemeChanged?()
         }
-        onAppearanceStateChanged?()
+        if plansChanged || styleChanged || barStyleChanged || contrastChanged || appearanceMetadataChanged {
+            onAppearanceStateChanged?()
+        }
     }
 
     // MARK: - Theme Selection & Editing
@@ -292,6 +321,16 @@ public final class OverlayCoordinator {
             config: config,
             mode: mode,
             customTheme: customTheme
+        )
+        try persistAppearance(updated)
+        recompute()
+        onBarwiseBarThemeChanged?()
+    }
+
+    public func resetAppearanceToDefault(preserveCustomThemes: Bool) throws {
+        let updated = core.resetAppearanceToDefault(
+            config: config,
+            preserveCustomThemes: preserveCustomThemes
         )
         try persistAppearance(updated)
         recompute()

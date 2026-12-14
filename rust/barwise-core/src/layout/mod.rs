@@ -520,6 +520,12 @@ impl LayoutConfig {
         Ok(())
     }
 
+    /// Removes a per-display reveal mode override so `display_id` falls back to `default_reveal_mode`.
+    pub fn clear_display_reveal_mode(&mut self, display_id: &str) {
+        self.per_display_reveal_modes
+            .retain(|d| d.display_id != display_id);
+    }
+
     /// Returns the reveal mode configured for `display_id` (falling back to `default_reveal_mode`).
     pub fn reveal_mode_for_display(&self, display_id: &str) -> RevealMode {
         self.per_display_reveal_modes
@@ -681,6 +687,26 @@ pub fn layout_set_display_reveal_mode(
 ) -> Result<LayoutConfig, BarwiseError> {
     config.set_display_reveal_mode(display_id, mode)?;
     Ok(config)
+}
+
+/// Removes a per-display reveal mode override so `display_id` falls back to `default_reveal_mode`.
+#[uniffi::export]
+pub fn layout_clear_display_reveal_mode(
+    mut config: LayoutConfig,
+    display_id: String,
+) -> LayoutConfig {
+    config.clear_display_reveal_mode(&display_id);
+    config
+}
+
+/// Resets menu bar organization rules (`rules`, `new_app_default`, `barwise_bar_order`) to defaults
+/// while preserving hotkeys, Barwise Bar appearance/behavior, and per-display reveal modes.
+#[uniffi::export]
+pub fn layout_reset_rules_to_default(mut config: LayoutConfig) -> LayoutConfig {
+    config.rules.clear();
+    config.new_app_default = NewAppDefault::Visible;
+    config.barwise_bar_order.clear();
+    config
 }
 
 /// Returns an updated [`LayoutConfig`] with validated Phase 2 Barwise Bar settings.
@@ -986,5 +1012,35 @@ mod tests {
         assert!(!loaded.empty_space_triggers.click_enabled);
         assert!(!loaded.empty_space_triggers.hover_enabled);
         assert_eq!(loaded.hotkeys.len(), 4);
+    }
+
+    #[test]
+    fn clear_display_reveal_mode_and_reset_layout_rules() {
+        let mut cfg = default_layout_config();
+        cfg = layout_set_section(
+            cfg,
+            VisibilityTarget::App {
+                id: "com.example.tool".to_string(),
+            },
+            Section::Hidden,
+        )
+        .expect("set section");
+        cfg.new_app_default = NewAppDefault::Hidden;
+        cfg = layout_set_display_reveal_mode(cfg, "display-2".to_string(), RevealMode::InlineExpand)
+            .expect("set display mode");
+        cfg = layout_set_barwise_bar_order(cfg, vec!["app:com.example.tool#0".to_string()])
+            .expect("set bar order");
+
+        let cleared = layout_clear_display_reveal_mode(cfg.clone(), "display-2".to_string());
+        assert!(cleared.per_display_reveal_modes.is_empty());
+        assert_eq!(cleared.reveal_mode_for_display("display-2"), RevealMode::BarwiseBar);
+
+        let reset = layout_reset_rules_to_default(cfg);
+        assert!(reset.rules.is_empty());
+        assert_eq!(reset.new_app_default, NewAppDefault::Visible);
+        assert!(reset.barwise_bar_order.is_empty());
+        // Per-display reveal modes and hotkeys are preserved on rule reset.
+        assert_eq!(reset.per_display_reveal_modes.len(), 1);
+        assert_eq!(reset.hotkeys.len(), 4);
     }
 }

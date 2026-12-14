@@ -269,7 +269,8 @@ public enum BarwiseItemCatalog {
         }
 
         let orderIndexByID = Dictionary(
-            uniqueKeysWithValues: visibility.config.barwiseBarOrder.enumerated().map { ($0.element, $0.offset) }
+            visibility.config.barwiseBarOrder.enumerated().map { ($0.element, $0.offset) },
+            uniquingKeysWith: { first, _ in first }
         )
         return items.sorted { lhs, rhs in
             let lhsOrder = orderIndexByID[lhs.id]

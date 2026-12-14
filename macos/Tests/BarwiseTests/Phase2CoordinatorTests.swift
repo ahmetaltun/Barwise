@@ -520,6 +520,140 @@ func hoverClickEmptySpaceTriggersAndLatch() async throws {
     #expect(!visibility.engineState.isRevealed)
 }
 
+@Test("Empty menu bar click reveals Barwise Bar in Split Pills gap, skips same-click outside dismiss, and excludes anchor + hidden helpers")
+@MainActor
+func emptyMenuBarClickRevealsBarwiseBarWithoutSameClickDismissal() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Hidden outer app whose status item lives in a LoginItem helper (L-017 / M-004).
+    let hiddenWithHelper = TrackedAppEntry(
+        key: .bundle(bundleId: "com.example.outer"),
+        isAllowed: false,
+        location: nil,
+        menuItemLocations: [.bundle(bundleId: "com.example.outer.Helper")]
+    )
+    let backend = P2MockVisibilityBackend(
+        trackedApps: [
+            hiddenWithHelper,
+            trackedEntry("eu.exelban.Stats", allowed: true),
+        ]
+    )
+    let ax = P2MockAccessibilityClient()
+    // Simulate Split Pills menu bar: left app menus end at x=392; right visible items start at x=787.
+    ax.appMenuFrames = [
+        BarwiseRect(x: 10, y: 0, width: 382, height: 30),
+    ]
+    ax.visibleItems = [
+        // Stale macOS 27 AX frame from hidden LoginItem helper sitting in the empty middle gap (x=620).
+        AXMenuBarItemInfo(
+            bundleID: "com.example.outer.Helper",
+            pid: 510,
+            frame: BarwiseRect(x: 610, y: 0, width: 32, height: 30)
+        ),
+        // Visible right-pill item (e.g. CPU 37%).
+        AXMenuBarItemInfo(
+            bundleID: "eu.exelban.Stats",
+            pid: 520,
+            frame: BarwiseRect(x: 787, y: 0, width: 48, height: 30)
+        ),
+    ]
+
+    let screens = P2MockScreens()
+    screens.display = DisplayMenuBarGeometry(
+        displayId: "main",
+        screenBounds: BarwiseRect(x: 0, y: 0, width: 1262, height: 900),
+        menuBarHeight: 30,
+        notchRect: nil,
+        isFullscreenHidden: false
+    )
+    screens.anchorFrame = BarwiseRect(x: 1120, y: 0, width: 28, height: 30)
+    let clock = MockClock()
+
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    let secondaryBar = SecondaryBarCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        screens: screens,
+        clock: clock
+    )
+    let controller = HoverClickController(
+        visibility: visibility,
+        accessibility: ax,
+        screens: screens,
+        clock: clock
+    )
+
+    visibility.onStateDidChange = {
+        controller.rebuildBoundsCache()
+        secondaryBar.syncFromVisibility()
+    }
+    visibility.start()
+    try visibility.updateSection(target: .app(id: "com.example.outer"), section: .hidden)
+    try visibility.updateEmptySpaceTriggers(
+        EmptySpaceTriggerConfig(clickEnabled: true, hoverEnabled: false, hoverDelayMs: 200)
+    )
+
+    // Helper matching AppDelegate.handleGlobalPointerEvent ordering.
+    func dispatchLeftClick(at point: BarwisePoint, optionPressed: Bool = false) -> Bool {
+        let event = GlobalPointerEvent(
+            kind: .leftMouseDown,
+            location: point,
+            optionPressed: optionPressed
+        )
+        let handled = controller.handlePointerEvent(event)
+        if !handled && secondaryBar.isPanelVisible {
+            secondaryBar.handleOutsideClick()
+        }
+        return handled
+    }
+
+    // 1. Click in the Split Pills empty middle gap (including over the hidden helper's stale AX frame at x=620):
+    //    must return handled=true and keep Barwise Bar OPEN (not immediately dismissed!).
+    let opened = dispatchLeftClick(at: BarwisePoint(x: 620, y: 15))
+    #expect(opened)
+    #expect(controller.lastLeftClickHit == .emptySpace)
+    #expect(visibility.engineState.isRevealed)
+    #expect(secondaryBar.isPanelVisible)
+
+    // 2. Option-click in empty pill-cap padding (x=398, right after Help): keeps bar open and enables Always Hidden.
+    let switchedToAlwaysHidden = dispatchLeftClick(at: BarwisePoint(x: 398, y: 15), optionPressed: true)
+    #expect(switchedToAlwaysHidden)
+    #expect(visibility.engineState.isRevealed)
+    #expect(visibility.engineState.includeAlwaysHidden)
+    #expect(secondaryBar.isPanelVisible)
+
+    // 3. Normal click at top pixel edge y=0 in empty gap toggles back to normal reveal (since includeAlwaysHidden differed),
+    //    then another empty-space click toggles closed cleanly.
+    #expect(dispatchLeftClick(at: BarwisePoint(x: 520, y: 0)))
+    #expect(visibility.engineState.isRevealed)
+    #expect(!visibility.engineState.includeAlwaysHidden)
+    #expect(dispatchLeftClick(at: BarwisePoint(x: 520, y: 15)))
+    #expect(!visibility.engineState.isRevealed)
+    #expect(!secondaryBar.isPanelVisible)
+
+    // 4. Clicking Barwise's own anchor icon (x=1134, y=15) MUST NOT be treated as empty space
+    //    (prevents double-toggle with NSStatusItem's statusItemClicked).
+    let clickedAnchor = controller.handlePointerEvent(
+        GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 1134, y: 15))
+    )
+    #expect(!clickedAnchor)
+    #expect(controller.lastLeftClickHit == .overStatusItem)
+    #expect(!visibility.engineState.isRevealed)
+
+    // 5. Clicking empty space opens bar, and clicking below the menu bar dismisses it via outside-click.
+    #expect(dispatchLeftClick(at: BarwisePoint(x: 780, y: 15)))
+    #expect(secondaryBar.isPanelVisible)
+    #expect(!dispatchLeftClick(at: BarwisePoint(x: 500, y: 300)))
+    #expect(!secondaryBar.isPanelVisible)
+}
+
 @Test("DragDropCoordinator supports ⌘-drag-in with 50ms settle and custom drag-out midpoint reorder")
 @MainActor
 func dragDropTwoWayInAndOut() async throws {

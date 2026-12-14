@@ -10,6 +10,8 @@ struct AppearanceSettingsView: View {
     @State private var editingBarDarkMode: Bool = false
     @State private var newCustomThemeName: String = ""
     @State private var didInitMode = false
+    @State private var themePendingDelete: MenuBarTheme?
+    @State private var showResetAppearanceConfirm: Bool = false
 
     private var editedStyle: MenuBarStyle {
         model.styleForEditing(darkMode: editingDarkMode)
@@ -71,7 +73,7 @@ struct AppearanceSettingsView: View {
                 }
             }
 
-            SwiftUI.Section("Built-In Curated Presets (6)") {
+            SwiftUI.Section("Built-In Presets") {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 10)], spacing: 10) {
                     ForEach(model.builtinPresets, id: \.id) { preset in
                         presetCard(preset)
@@ -125,7 +127,7 @@ struct AppearanceSettingsView: View {
                             }
 
                             Button(role: .destructive) {
-                                model.deleteCustomTheme(id: custom.id)
+                                themePendingDelete = custom
                             } label: {
                                 Image(systemName: "trash")
                             }
@@ -162,7 +164,7 @@ struct AppearanceSettingsView: View {
                 .padding(.vertical, 4)
 
                 Picker(
-                    "Bar Shape (C1)",
+                    "Bar Shape",
                     selection: Binding(
                         get: { editedStyle.shape },
                         set: { newShape in updateEditedStyle { $0.shape = newShape } }
@@ -174,7 +176,7 @@ struct AppearanceSettingsView: View {
                 }
 
                 Picker(
-                    "Fill Material (C2)",
+                    "Fill Material",
                     selection: Binding(
                         get: { fillKind(editedStyle.fill) },
                         set: { newKind in
@@ -264,7 +266,7 @@ struct AppearanceSettingsView: View {
                 )
             }
 
-            SwiftUI.Section("Barwise Bar Independent Styling (C5)") {
+            SwiftUI.Section("Barwise Bar Independent Styling") {
                 Picker(
                     "Barwise Bar Theme",
                     selection: Binding(
@@ -290,8 +292,55 @@ struct AppearanceSettingsView: View {
                     barwiseBarCustomEditor
                 }
             }
+
+            SwiftUI.Section("Reset") {
+                HStack {
+                    Text("Restore default menu bar and Barwise Bar appearance.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reset Appearance to Defaults...") {
+                        showResetAppearanceConfirm = true
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
+        .alert(
+            "Delete Custom Theme?",
+            isPresented: Binding(
+                get: { themePendingDelete != nil },
+                set: { if !$0 { themePendingDelete = nil } }
+            ),
+            presenting: themePendingDelete
+        ) { theme in
+            Button("Cancel", role: .cancel) {
+                themePendingDelete = nil
+            }
+            Button("Delete \"\(theme.name)\"", role: .destructive) {
+                model.deleteCustomTheme(id: theme.id)
+                themePendingDelete = nil
+            }
+        } message: { theme in
+            Text("Custom theme \"\(theme.name)\" will be permanently removed. If it is currently active, Barwise will switch back to Clear Glass.")
+        }
+        .confirmationDialog(
+            "Reset Appearance to Defaults?",
+            isPresented: $showResetAppearanceConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Reset Active Style (Keep Custom Themes)") {
+                model.resetAppearanceToDefault(preserveCustomThemes: true)
+            }
+            if !model.appearanceConfig.customThemes.isEmpty {
+                Button("Reset Everything & Delete Custom Themes", role: .destructive) {
+                    model.resetAppearanceToDefault(preserveCustomThemes: false)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Menu bar visual styling will return to Off (Native macOS) and Barwise Bar will revert to Match Menu Bar.")
+        }
         .onAppear {
             if !didInitMode {
                 didInitMode = true
@@ -360,7 +409,8 @@ struct AppearanceSettingsView: View {
                         borderWidth: max(0.5, CGFloat(style.borderWidthPt)),
                         borderColor: style.borderColor.swiftUIColor,
                         shadowRadius: 0,
-                        shadowOpacity: 0
+                        shadowOpacity: 0,
+                        preferLightweightGlass: true
                     )
                     MenuBarPillSurface(
                         fill: style.fill,
@@ -369,7 +419,8 @@ struct AppearanceSettingsView: View {
                         borderWidth: max(0.5, CGFloat(style.borderWidthPt)),
                         borderColor: style.borderColor.swiftUIColor,
                         shadowRadius: 0,
-                        shadowOpacity: 0
+                        shadowOpacity: 0,
+                        preferLightweightGlass: true
                     )
                 }
                 .padding(.horizontal, 5)
@@ -382,7 +433,8 @@ struct AppearanceSettingsView: View {
                     borderWidth: CGFloat(style.borderWidthPt),
                     borderColor: style.borderColor.swiftUIColor,
                     shadowRadius: 0,
-                    shadowOpacity: 0
+                    shadowOpacity: 0,
+                    preferLightweightGlass: true
                 )
                 .padding(.horizontal, style.shape == .fullWidth ? 0 : 5)
                 .padding(.vertical, style.shape == .fullWidth ? 3 : 4)
@@ -413,7 +465,8 @@ struct AppearanceSettingsView: View {
                             borderWidth: CGFloat(style.borderWidthPt),
                             borderColor: style.borderColor.swiftUIColor,
                             shadowRadius: CGFloat(style.shadowRadiusPt * 0.5),
-                            shadowOpacity: style.shadowOpacity
+                            shadowOpacity: style.shadowOpacity,
+                            preferLightweightGlass: true
                         )
                         .frame(width: 175, height: 24)
 
@@ -426,7 +479,8 @@ struct AppearanceSettingsView: View {
                             borderWidth: CGFloat(style.borderWidthPt),
                             borderColor: style.borderColor.swiftUIColor,
                             shadowRadius: CGFloat(style.shadowRadiusPt * 0.5),
-                            shadowOpacity: style.shadowOpacity
+                            shadowOpacity: style.shadowOpacity,
+                            preferLightweightGlass: true
                         )
                         .frame(width: 165, height: 24)
                     }
@@ -439,7 +493,8 @@ struct AppearanceSettingsView: View {
                         borderWidth: CGFloat(style.borderWidthPt),
                         borderColor: style.borderColor.swiftUIColor,
                         shadowRadius: CGFloat(style.shadowRadiusPt * 0.5),
-                        shadowOpacity: style.shadowOpacity
+                        shadowOpacity: style.shadowOpacity,
+                        preferLightweightGlass: true
                     )
                     .frame(height: 26)
                     .padding(.horizontal, style.shape == .fullWidth ? 0 : 8)
@@ -722,18 +777,22 @@ struct AppearanceSettingsView: View {
     }
 
     private func updateEditedStyle(_ mutate: (inout MenuBarStyle) -> Void) {
-        var next = editedStyle
+        let current = editedStyle
+        var next = current
         mutate(&next)
+        guard next != current else { return }
         model.updateActiveStyle(darkMode: editingDarkMode, style: next)
     }
 
     private func updateBarwiseBarCustomStyle(_ mutate: (inout BarwiseBarStyle) -> Void) {
-        var theme = model.appearanceConfig.customBarwiseBarTheme
+        let current = model.appearanceConfig.customBarwiseBarTheme
+        var theme = current
         if editingBarDarkMode {
             mutate(&theme.dark)
         } else {
             mutate(&theme.light)
         }
+        guard theme != current || model.appearanceConfig.barwiseBarThemeMode != .custom else { return }
         model.updateBarwiseBarTheme(mode: .custom, customTheme: theme)
     }
 

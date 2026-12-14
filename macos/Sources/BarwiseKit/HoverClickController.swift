@@ -13,6 +13,7 @@ public final class HoverClickController {
     public private(set) var cachedAppMenuFrames: [BarwiseRect] = []
     public private(set) var cachedStatusItemFrames: [BarwiseRect] = []
     public private(set) var isPointerHoveringEmptySpace = false
+    public private(set) var lastLeftClickHit: EmptySpaceHitResult?
 
     /// Closure letting AppKit tell us if the pointer is currently inside the open Barwise Bar panel.
     public var isPointerOverBarwiseBar: () -> Bool = { false }
@@ -32,15 +33,21 @@ public final class HoverClickController {
     }
 
     /// Rebuilds the cached AX menu/status-item bounds (call on `AXLayoutChanged` or app switch).
-    /// Excludes apps whose `isAllowed == false` because macOS 27.2.1 keeps stale AX frames for hidden apps (`L-017`).
+    /// Excludes apps (and their LoginItem helpers) whose `isAllowed == false` because macOS 27.2.1
+    /// keeps stale AX frames for hidden apps (`L-017`).
     public func rebuildBoundsCache() {
         cachedAppMenuFrames = accessibility.frontmostAppMenuFrames()
-        let hiddenAppIDs = Set(
-            visibility.discoveredApps.compactMap { entry -> String? in
-                guard !entry.isAllowed else { return nil }
-                return entry.key.canonicalID
+        var hiddenAppIDs = Set<String>()
+        for entry in visibility.discoveredApps where !entry.isAllowed {
+            if let canonical = entry.key.canonicalID {
+                hiddenAppIDs.insert(canonical)
             }
-        )
+            for loc in entry.menuItemLocations {
+                if let helperID = loc.canonicalID {
+                    hiddenAppIDs.insert(helperID)
+                }
+            }
+        }
         cachedStatusItemFrames = accessibility
             .visibleExtraMenuBarItems()
             .filter { !hiddenAppIDs.contains($0.bundleID) }
@@ -48,12 +55,15 @@ public final class HoverClickController {
     }
 
     /// Processes a passive `CGEventTap` pointer event (`mouseMoved` / `leftMouseDown`).
-    public func handlePointerEvent(_ event: GlobalPointerEvent) {
+    /// Returns `true` if a `.leftMouseDown` was handled as an empty menu bar space click trigger
+    /// (so callers do not also treat the same click as an outside-click panel dismissal).
+    @discardableResult
+    public func handlePointerEvent(_ event: GlobalPointerEvent) -> Bool {
         let triggers = visibility.config.emptySpaceTriggers
         guard triggers.clickEnabled || triggers.hoverEnabled else {
             cancelHoverTask()
             isPointerHoveringEmptySpace = false
-            return
+            return false
         }
 
         // Suppress triggers while paused, in Presentation Mode, or during a ⌘-drag.
@@ -66,26 +76,36 @@ public final class HoverClickController {
         {
             cancelHoverTask()
             isPointerHoveringEmptySpace = false
-            return
+            return false
         }
 
         let display = screens.displayGeometry(containing: event.location)
+        var effectiveStatusFrames = cachedStatusItemFrames
+        if let anchorFrame = screens.anchorStatusItemFrame(),
+           anchorFrame.width > 0.5,
+           anchorFrame.height > 0.5
+        {
+            effectiveStatusFrames.append(anchorFrame)
+        }
+
         let hit = visibility.core.classifyMenuBarPoint(
             point: event.location,
             display: display,
             appMenuFrames: cachedAppMenuFrames,
-            statusItemFrames: cachedStatusItemFrames
+            statusItemFrames: effectiveStatusFrames
         )
 
         switch event.kind {
         case .leftMouseDown:
             cancelHoverTask()
-            guard triggers.clickEnabled, hit == .emptySpace else { return }
+            lastLeftClickHit = hit
+            guard triggers.clickEnabled, hit == .emptySpace else { return false }
             visibility.activeDisplayID = display.displayId
             visibility.dispatch(.clickReveal(includeAlwaysHidden: event.optionPressed))
+            return true
 
         case .mouseMoved:
-            guard triggers.hoverEnabled else { return }
+            guard triggers.hoverEnabled else { return false }
             if hit == .emptySpace {
                 if !isPointerHoveringEmptySpace {
                     isPointerHoveringEmptySpace = true
@@ -108,9 +128,11 @@ public final class HoverClickController {
                     visibility.dispatch(.hoverLeave)
                 }
             }
+            return false
 
         case .leftMouseDragged, .leftMouseUp, .escapePressed:
             cancelHoverTask()
+            return false
         }
     }
 

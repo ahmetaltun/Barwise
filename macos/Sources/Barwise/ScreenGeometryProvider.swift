@@ -9,6 +9,9 @@ import Foundation
 /// - `WindowListProviding`: public `CGWindowListCopyWindowInfo` metadata (zero Screen Recording).
 /// - `AppIconResolver`: crisp app bundle icons & localized display names (P0-5: zero Screen Recording).
 final class ScreenGeometryProvider: ScreenProviding, WindowListProviding, @unchecked Sendable {
+    private static let coreBridge = CoreBridge()
+    @MainActor private static var cachedDockPID: pid_t?
+
     private let anchorFrameProvider: @Sendable () -> BarwiseRect?
 
     init(anchorFrameProvider: @escaping @Sendable () -> BarwiseRect? = { nil }) {
@@ -77,11 +80,27 @@ final class ScreenGeometryProvider: ScreenProviding, WindowListProviding, @unche
 
     func displayGeometry(containing point: BarwisePoint) -> DisplayMenuBarGeometry {
         runOnMainSync {
-            let cocoaPoint = Self.topLeftToCocoa(point)
-            let screen = NSScreen.screens.first(where: { NSMouseInRect(cocoaPoint, $0.frame, false) })
+            let screen = NSScreen.screens.first(where: { screen in
+                let bounds = Self.cocoaToTopLeft(screen.frame)
+                return point.x >= bounds.x
+                    && point.x <= bounds.x + bounds.width
+                    && point.y >= bounds.y
+                    && point.y <= bounds.y + bounds.height
+            })
                 ?? NSScreen.main
                 ?? NSScreen.screens.first
-            let onscreen = Self.listOnScreenWindows()
+            // Fast path for high-frequency pointer moves (e.g., empty-space hover monitoring):
+            // skip expensive CGWindowListCopyWindowInfo IPC whenever the pointer is well below the menu bar band.
+            let nearMenuBar: Bool
+            if let screen {
+                let bandTopY = Self.cocoaToTopLeft(screen.frame).y
+                let rawMenuHeight = Double(max(0, screen.frame.maxY - screen.visibleFrame.maxY))
+                let checkBandHeight = max(rawMenuHeight, 44.0) + 24.0
+                nearMenuBar = (point.y >= bandTopY - 12.0 && point.y <= bandTopY + checkBandHeight)
+            } else {
+                nearMenuBar = true
+            }
+            let onscreen: [WindowSnapshot]? = nearMenuBar ? Self.listOnScreenWindows() : nil
             return Self.geometry(for: screen, onscreenWindows: onscreen)
         }
     }
@@ -94,6 +113,45 @@ final class ScreenGeometryProvider: ScreenProviding, WindowListProviding, @unche
                 return [Self.geometry(for: nil, onscreenWindows: onscreen)]
             }
             return screens.map { Self.geometry(for: $0, onscreenWindows: onscreen) }
+        }
+    }
+
+    func connectedDisplayInfos() -> [ConnectedDisplayInfo] {
+        runOnMainSync {
+            let screens = NSScreen.screens
+            if screens.isEmpty {
+                return [
+                    ConnectedDisplayInfo(
+                        displayID: "main",
+                        localizedName: "Main Display",
+                        widthPt: 1440,
+                        heightPt: 900,
+                        hasNotch: false,
+                        isMain: true
+                    )
+                ]
+            }
+            return screens.enumerated().map { index, screen in
+                let isPrimary = (index == 0)
+                let displayID: String
+                if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                    displayID = isPrimary ? "main" : "display-\(num.uint32Value)"
+                } else {
+                    displayID = isPrimary ? "main" : "display-\(index)"
+                }
+                let hasNotch = screen.safeAreaInsets.top > 0
+                    && screen.auxiliaryTopLeftArea != nil
+                    && screen.auxiliaryTopRightArea != nil
+                let name = screen.localizedName.trimmingCharacters(in: .whitespacesAndNewlines)
+                return ConnectedDisplayInfo(
+                    displayID: displayID,
+                    localizedName: name.isEmpty ? (isPrimary ? "Main Display" : "External Display \(index + 1)") : name,
+                    widthPt: Int(screen.frame.width.rounded()),
+                    heightPt: Int(screen.frame.height.rounded()),
+                    hasNotch: hasNotch,
+                    isMain: isPrimary
+                )
+            }
         }
     }
 
@@ -161,9 +219,26 @@ final class ScreenGeometryProvider: ScreenProviding, WindowListProviding, @unche
     // MARK: - Display Geometry Extraction
 
     @MainActor
+    private static func resolveDockPID() -> pid_t {
+        if let cached = cachedDockPID,
+           let app = NSRunningApplication(processIdentifier: cached),
+           !app.isTerminated
+        {
+            return cached
+        }
+        let pid = NSRunningApplication
+            .runningApplications(withBundleIdentifier: "com.apple.dock")
+            .first?.processIdentifier ?? -1
+        if pid > 0 {
+            cachedDockPID = pid
+        }
+        return pid
+    }
+
+    @MainActor
     private static func geometry(
         for screen: NSScreen?,
-        onscreenWindows: [WindowSnapshot]
+        onscreenWindows: [WindowSnapshot]?
     ) -> DisplayMenuBarGeometry {
         guard let screen else {
             return DisplayMenuBarGeometry(
@@ -184,16 +259,19 @@ final class ScreenGeometryProvider: ScreenProviding, WindowListProviding, @unche
 
         let topLeftBounds = cocoaToTopLeft(screen.frame)
         let rawMenuHeight = Double(max(0, screen.frame.maxY - screen.visibleFrame.maxY))
-        let dockPID = NSRunningApplication
-            .runningApplications(withBundleIdentifier: "com.apple.dock")
-            .first?.processIdentifier ?? -1
-        let barwisePID = ProcessInfo.processInfo.processIdentifier
-        let cgFullscreenOrHidden = CoreBridge().isDisplayFullscreenOrMenuHidden(
-            displayBounds: topLeftBounds,
-            onscreenWindows: onscreenWindows,
-            barwisePID: barwisePID,
-            dockPID: dockPID
-        )
+        let cgFullscreenOrHidden: Bool
+        if let onscreenWindows {
+            let dockPID = resolveDockPID()
+            let barwisePID = ProcessInfo.processInfo.processIdentifier
+            cgFullscreenOrHidden = coreBridge.isDisplayFullscreenOrMenuHidden(
+                displayBounds: topLeftBounds,
+                onscreenWindows: onscreenWindows,
+                barwisePID: barwisePID,
+                dockPID: dockPID
+            )
+        } else {
+            cgFullscreenOrHidden = false
+        }
         let isFullscreenHidden = (rawMenuHeight < 2.0) || cgFullscreenOrHidden
         let effectiveMenuBarHeight = rawMenuHeight < 2.0 ? 30.0 : rawMenuHeight
 
@@ -266,12 +344,26 @@ enum AppMetadataResolver {
     }
 
     static func icon(forItem item: BarwiseBarItem, size: CGFloat) -> NSImage {
-        if let symbol = item.sfSymbolName {
+        icon(
+            bundleID: item.bundleID,
+            sfSymbolName: item.sfSymbolName,
+            accessibilityDescription: item.fullDisplayName,
+            size: size
+        )
+    }
+
+    static func icon(
+        bundleID: String?,
+        sfSymbolName: String?,
+        accessibilityDescription: String,
+        size: CGFloat
+    ) -> NSImage {
+        if let symbol = sfSymbolName {
             let cacheKey = "\(symbol)-\(Int(size.rounded()))"
             if let cached = symbolCache[cacheKey] {
                 return cached
             }
-            if let symImage = NSImage(systemSymbolName: symbol, accessibilityDescription: item.fullDisplayName) {
+            if let symImage = NSImage(systemSymbolName: symbol, accessibilityDescription: accessibilityDescription) {
                 let config = NSImage.SymbolConfiguration(pointSize: max(13, size * 0.78), weight: .medium)
                 let resolved = symImage.withSymbolConfiguration(config) ?? symImage
                 symbolCache[cacheKey] = resolved
@@ -279,7 +371,7 @@ enum AppMetadataResolver {
             }
         }
 
-        if let bundleID = item.bundleID {
+        if let bundleID {
             if let cached = iconCache[bundleID] {
                 return cached
             }

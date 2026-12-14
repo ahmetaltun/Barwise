@@ -246,6 +246,27 @@ public final class VisibilityCoordinator {
         refreshAndReconcile()
     }
 
+    public func updateDefaultRevealMode(_ mode: RevealMode) throws {
+        var updated = config
+        updated.defaultRevealMode = mode
+        try persistConfig(updated)
+        refreshAndReconcile()
+    }
+
+    public func clearDisplayRevealMode(displayID: String) throws {
+        let updated = core.clearDisplayRevealMode(config: config, displayID: displayID)
+        try persistConfig(updated)
+        refreshAndReconcile()
+    }
+
+    /// Safely restores all Barwise-hidden items via the WAL journal and resets layout rules to defaults.
+    public func resetLayoutRulesToDefault() throws {
+        _ = restoreAllAndCloseJournal(pauseAfter: false)
+        let updated = core.resetLayoutRulesToDefault(config: config)
+        try persistConfig(updated)
+        refreshAndReconcile()
+    }
+
     public func updateAutoPresentationEnabled(_ enabled: Bool) throws {
         var updated = config
         updated.autoPresentationEnabled = enabled

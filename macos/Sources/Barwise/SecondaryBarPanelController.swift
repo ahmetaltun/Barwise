@@ -139,12 +139,21 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
     }
 
     func syncPanel() {
-        viewModel.items = coordinator.items
-        viewModel.barConfig = coordinator.barConfig
-        viewModel.includeAlwaysHidden = visibility.engineState.includeAlwaysHidden
+        if viewModel.items != coordinator.items {
+            viewModel.items = coordinator.items
+        }
+        if viewModel.barConfig != coordinator.barConfig {
+            viewModel.barConfig = coordinator.barConfig
+        }
+        let nextIncludeAlways = visibility.engineState.includeAlwaysHidden
+        if viewModel.includeAlwaysHidden != nextIncludeAlways {
+            viewModel.includeAlwaysHidden = nextIncludeAlways
+        }
 
         guard coordinator.isPanelVisible, let targetRect = coordinator.panelFrame else {
-            panel?.orderOut(nil)
+            if panel?.isVisible == true {
+                panel?.orderOut(nil)
+            }
             return
         }
 
@@ -154,7 +163,10 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
         let neededW = Double(coordinator.items.count) * tileW
             + Double(max(0, coordinator.items.count - 1)) * Double(cfg.itemSpacingPt)
             + 70.0
-        viewModel.needsHorizontalScroll = neededW > targetRect.width + 2.0
+        let nextScroll = neededW > targetRect.width + 2.0
+        if viewModel.needsHorizontalScroll != nextScroll {
+            viewModel.needsHorizontalScroll = nextScroll
+        }
 
         let activePanel = ensurePanel()
         activePanel.setFrame(cocoaFrame, display: true)

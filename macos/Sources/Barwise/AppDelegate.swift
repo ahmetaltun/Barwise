@@ -15,11 +15,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let hotkeyManager = CarbonHotkeyManager()
     private let signalHandler = TerminationSignalHandler()
     private let appearanceObserver = SystemAppearanceObserver()
+    private let loginItemManager = SystemLoginItemManager()
+    private let onboardingStore = UserDefaultsOnboardingStore()
+    private let powerSessionObserver = SystemPowerSessionObserver()
 
     private let plistProbeController = PlistProbeController()
     private let overlayProbeController = OverlayProbeController()
 
     private var screenProvider: ScreenGeometryProvider?
+    private var permissionHealthCoordinator: PermissionHealthCoordinator?
     private var visibilityCoordinator: VisibilityCoordinator?
     private var frontmostCoordinator: FrontmostAppCoordinator?
     private var presentationCoordinator: PresentationCoordinator?
@@ -36,13 +40,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var searchPaletteController: SearchPaletteController?
     private var menuBarOverlayController: MenuBarOverlayController?
     private var settingsWindowController: BarwiseSettingsWindowController?
+    private var onboardingWindowController: GuidedOnboardingWindowController?
 
     private var statusItem: NSStatusItem?
+    private var lastStatusIconKey: String = ""
     private var wasHoveringAnchorIcon = false
     private var wasSearchPaletteVisible = false
+    private var wakeRecoveryTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        logger.info("Barwise launched (Phase 3: Menu Bar Styling, Presets, Barwise Bar Theming & Settings)")
+        let health = coreBridge.health()
+        logger.info("Barwise v\(health.version, privacy: .public) launched (macOS 27 — Onboarding, Visual Layout Editor, Styling & Hardening)")
 
         let supportDir = Self.applicationSupportDirectory()
         let configPath = supportDir.appendingPathComponent("layout-state.json").path
@@ -150,14 +158,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             screens: screens
         )
         let menuBarOverlays = MenuBarOverlayController(coordinator: overlay)
+        let permissionHealth = PermissionHealthCoordinator(
+            accessibility: accessibilityBridge,
+            fileAccess: fileAccessManager,
+            onboardingStore: onboardingStore
+        )
         let settingsWindow = BarwiseSettingsWindowController(
             visibility: visibility,
             presentation: presentation,
             overlay: overlay,
+            permissionHealth: permissionHealth,
+            loginItemManager: loginItemManager,
+            screenProvider: screens,
             fileAccess: fileAccessManager,
             accessibility: accessibilityBridge
         )
+        let onboardingWindow = GuidedOnboardingWindowController(
+            permissionHealth: permissionHealth,
+            accessibility: accessibilityBridge,
+            core: coreBridge
+        )
 
+        permissionHealthCoordinator = permissionHealth
         visibilityCoordinator = visibility
         frontmostCoordinator = frontmost
         presentationCoordinator = presentation
@@ -172,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         searchPaletteController = searchPalette
         menuBarOverlayController = menuBarOverlays
         settingsWindowController = settingsWindow
+        onboardingWindowController = onboardingWindow
 
         // Wire reactive bridges cleanly
         secondaryBar.onPresentationChanged = { [weak self] in
@@ -209,6 +232,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             self.wasSearchPaletteVisible = nowVisible
         }
+        settingsWindow.model.onOpenSetupAssistant = { [weak self] step in
+            self?.onboardingWindowController?.show(initialStep: step)
+        }
+        settingsWindow.model.onExportDiagnosticReport = { [weak self] in
+            self?.exportDiagnosticReport(nil)
+        }
         settingsWindow.model.onOpenQuickSearch = { [weak search] in
             search?.open()
         }
@@ -231,6 +260,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.copyLogCommand(nil)
         }
 
+        onboardingWindow.model.onRequestAccessibility = { [weak self] in
+            guard let self else { return }
+            let trusted = self.accessibilityBridge.isTrusted(prompt: true)
+            if trusted {
+                self.globalEventMonitor.ensureTapActive()
+                self.hoverClickController?.rebuildBoundsCache()
+                self.dragDropCoordinator?.rebuildVisibleItemCache()
+            }
+            self.refreshPermissionHealthAndUI()
+        }
+        onboardingWindow.model.onOpenAccessibilitySettings = {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        onboardingWindow.model.onGrantPlistTarget = { [weak self] target in
+            guard let self else { return }
+            _ = self.fileAccessManager.grantInteractive(for: target)
+            self.visibilityCoordinator?.refreshAndReconcile()
+            self.refreshPermissionHealthAndUI()
+        }
+        onboardingWindow.model.onRefreshState = { [weak self] in
+            self?.accessibilityBridge.recheckTrustAndAttachIfNeeded()
+            self?.visibilityCoordinator?.refreshAndReconcile()
+            self?.refreshPermissionHealthAndUI()
+        }
+        onboardingWindow.model.onFinishAndOpenSettings = { [weak self] in
+            self?.onboardingWindowController?.close(markCompleted: true)
+            self?.settingsWindowController?.showOrFocus(tab: .generalAndBackup)
+        }
+        onboardingWindow.model.onClose = { [weak self] markCompleted in
+            guard let self else { return }
+            if markCompleted {
+                self.permissionHealthCoordinator?.markOnboardingCompleted()
+            }
+            self.refreshPermissionHealthAndUI()
+        }
+
+        permissionHealth.onHealthChanged = { [weak self] snapshot in
+            guard let self else { return }
+            self.logger.info("Permission health updated: \(snapshot.isHealthy ? "Healthy (3/3)" : snapshot.degradedBannerTitle, privacy: .public)")
+            self.refreshStatusIcon()
+            self.settingsWindowController?.scheduleSyncFromCoordinators(refreshSystemHealth: true)
+            if self.onboardingWindowController?.isVisible == true {
+                self.onboardingWindowController?.model.refreshLiveChecks()
+            }
+        }
+
+        accessibilityBridge.setOnTrustStateChanged { [weak self] trusted in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.globalEventMonitor.ensureTapActive()
+                if trusted {
+                    self.hoverClickController?.rebuildBoundsCache()
+                    self.dragDropCoordinator?.rebuildVisibleItemCache()
+                }
+                self.refreshPermissionHealthAndUI()
+            }
+        }
+
+        powerSessionObserver.startObserving(
+            onWillSleepOrLock: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleWillSleepOrLock()
+                }
+            },
+            onDidWakeOrUnlock: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleDidWakeOrUnlock()
+                }
+            }
+        )
+
         overlay.onOverlaysChanged = { [weak menuBarOverlays] in
             menuBarOverlays?.syncOverlays()
         }
@@ -239,18 +341,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             barPanel?.applyResolvedTheme(overlay.resolvedBarwiseBarStyle)
         }
         overlay.onAppearanceStateChanged = { [weak self] in
-            if self?.settingsWindowController?.isVisible == true {
-                self?.settingsWindowController?.model.syncFromCoordinators()
-            }
+            self?.settingsWindowController?.scheduleSyncFromCoordinators(refreshSystemHealth: false)
         }
         frontmost.onFrontmostAppChanged = { [weak self] _ in
             guard let self else { return }
+            var needsAXRefresh = false
             if self.overlayCoordinator?.config.menuBarStylingEnabled == true {
                 // Re-evaluate full-screen space state and refresh AX menu frames for Split Pills.
                 self.overlayCoordinator?.scheduleSpaceTransitionRecompute()
                 if self.overlayCoordinator?.activeMenuBarStyle.shape == .split {
-                    self.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+                    needsAXRefresh = true
                 }
+            }
+            if let triggers = self.visibilityCoordinator?.config.emptySpaceTriggers,
+               triggers.clickEnabled || triggers.hoverEnabled
+            {
+                needsAXRefresh = true
+            }
+            if needsAXRefresh {
+                self.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
             }
         }
 
@@ -290,12 +399,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             self.refreshStatusIcon()
             self.syncPriorityBundleIDs()
+            self.hoverClickController?.rebuildBoundsCache()
             self.secondaryBarCoordinator?.syncFromVisibility()
             self.overlayCoordinator?.recompute()
             self.updateMouseMovedTracking()
-            if self.settingsWindowController?.isVisible == true {
-                self.settingsWindowController?.model.syncFromCoordinators()
-            }
+            self.settingsWindowController?.scheduleSyncFromCoordinators(refreshSystemHealth: false)
             if self.visibilityCoordinator?.transientRevealTarget != nil {
                 // During transient reveal, refresh background AX snapshot so the newly revealed frame is found fast.
                 self.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
@@ -321,7 +429,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         registerConfiguredHotkeys()
         startGlobalPointerMonitoring()
         updateMouseMovedTracking()
+
+        let launchHealth = permissionHealth.refresh()
         refreshStatusIcon()
+        if launchHealth.shouldAutoPresentOnboardingOnLaunch {
+            logger.info("First launch with missing permissions detected; presenting Guided Setup Assistant")
+            onboardingWindow.show(initialStep: .welcome)
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -330,6 +444,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func performCleanShutdown() {
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = nil
+        onboardingWindowController?.close(markCompleted: false)
+        settingsWindowController?.close()
+        powerSessionObserver.stopObserving()
         hotkeyManager.unregisterAllHotkeys()
         globalEventMonitor.stopMonitoring()
         itemInvocationCoordinator?.cancelActiveTransientReveal()
@@ -345,6 +464,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         presentationCoordinator?.stop()
         frontmostCoordinator?.stop()
         visibilityCoordinator?.handleCleanQuit()
+    }
+
+    // MARK: - Sleep/Wake, Lock/Unlock & Live Permission Self-Healing (4.1 / 4.3)
+
+    private func refreshPermissionHealthAndUI() {
+        _ = permissionHealthCoordinator?.refresh()
+        refreshStatusIcon()
+        settingsWindowController?.scheduleSyncFromCoordinators(refreshSystemHealth: true)
+        if onboardingWindowController?.isVisible == true {
+            onboardingWindowController?.model.refreshLiveChecks()
+        }
+    }
+
+    private func handleWillSleepOrLock() {
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = nil
+        dragDropCoordinator?.cancelAllDrags()
+        searchCoordinator?.dismiss()
+        secondaryBarCoordinator?.handleEscape()
+    }
+
+    private func handleDidWakeOrUnlock() {
+        wakeRecoveryTask?.cancel()
+        wakeRecoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, let self else { return }
+            self.logger.info("Running wake/unlock self-healing pass")
+            self.accessibilityBridge.recheckTrustAndAttachIfNeeded()
+            self.globalEventMonitor.ensureTapActive()
+            self.refreshPermissionHealthAndUI()
+            self.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+            self.visibilityCoordinator?.refreshAndReconcile()
+            self.overlayCoordinator?.scheduleSpaceTransitionRecompute()
+        }
     }
 
     // MARK: - Global Hotkeys & Passive Pointer Monitoring
@@ -418,7 +571,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleGlobalPointerEvent(_ event: GlobalPointerEvent) {
-        hoverClickController?.handlePointerEvent(event)
+        let handledEmptySpaceClick = hoverClickController?.handlePointerEvent(event) ?? false
         dragDropCoordinator?.handleGlobalEvent(event)
 
         switch event.kind {
@@ -437,6 +590,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
         case .leftMouseDown:
+            if handledEmptySpaceClick {
+                let revealed = visibilityCoordinator?.engineState.isRevealed ?? false
+                logger.info(
+                    "Empty menu bar space click at (\(Int(event.location.x.rounded()), privacy: .public),\(Int(event.location.y.rounded()), privacy: .public)) -> revealed=\(revealed, privacy: .public)"
+                )
+                return
+            }
             if let barPanel = secondaryBarPanelController, barPanel.isPanelVisible {
                 let overBar = barPanel.containsTopLeftPoint(event.location)
                 let overAnchor = currentAnchorFrameTopLeft().map { rect in
@@ -467,26 +627,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Anchor Icon & Management Menu (Decision 1, M-007 Safe)
 
     private func refreshStatusIcon() {
+        let isDegraded = permissionHealthCoordinator?.snapshot.isDegraded ?? false
         let isPresentation = presentationCoordinator?.isPresentationActive ?? false
         let isPaused = visibilityCoordinator?.engineState.isPaused ?? false
         let isRevealed = visibilityCoordinator?.engineState.isRevealed ?? false
         let hasStall = !(visibilityCoordinator?.stallDetectedTargets.isEmpty ?? true)
 
         let symbolName: String
-        if hasStall {
+        let description: String
+        if isDegraded {
             symbolName = "exclamationmark.triangle"
+            description = "Barwise — Permissions Needed"
+        } else if hasStall {
+            symbolName = "exclamationmark.triangle"
+            description = "Barwise — MenuBarAgent Stall Detected"
         } else if isPresentation {
             symbolName = "eye.slash"
+            description = "Barwise — Presentation Mode"
         } else if isPaused {
             symbolName = "pause.circle"
+            description = "Barwise — Paused"
         } else if isRevealed {
             symbolName = "menubar.dock.rectangle"
+            description = "Barwise — Revealed"
         } else {
             symbolName = "menubar.rectangle"
+            description = "Barwise"
         }
 
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Barwise")
+        let iconKey = "\(symbolName)|\(description)"
+        guard iconKey != lastStatusIconKey else { return }
+        lastStatusIconKey = iconKey
+
+        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: description)
         statusItem?.button?.image = image
+        statusItem?.button?.toolTip = description
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -519,11 +694,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func buildMenu() -> NSMenu {
+        // Re-check live permission health on menu open so revocation/recovery is reflected immediately.
+        accessibilityBridge.recheckTrustAndAttachIfNeeded()
+        let permSnapshot = permissionHealthCoordinator?.refresh()
+
         let menu = NSMenu(title: "Barwise")
 
         let health = coreBridge.health()
         let statusLine: String
-        if presentationCoordinator?.isPresentationActive == true {
+        if let permSnapshot, permSnapshot.isDegraded {
+            statusLine = "Barwise v\(health.version) — Degraded (\(permSnapshot.grantedCount)/3 Permissions)"
+        } else if presentationCoordinator?.isPresentationActive == true {
             statusLine = "Barwise v\(health.version) — Presentation Mode"
         } else if visibilityCoordinator?.engineState.isPaused == true {
             statusLine = "Barwise v\(health.version) — Paused"
@@ -533,6 +714,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let header = NSMenuItem(title: statusLine, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
+
+        if let permSnapshot, permSnapshot.isDegraded {
+            let setupAlert = NSMenuItem(
+                title: permSnapshot.menuActionTitle,
+                action: #selector(openSetupAssistantForMissingPermissions(_:)),
+                keyEquivalent: ""
+            )
+            setupAlert.target = self
+            menu.addItem(setupAlert)
+        }
         menu.addItem(.separator())
 
         let quickSearch = NSMenuItem(
@@ -682,9 +873,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        // Diagnostics submenu preserving Phase 0/1 tools cleanly
+        // Diagnostics submenu keeping support & developer probes cleanly scoped
         let diagItem = NSMenuItem(title: "Diagnostics", action: nil, keyEquivalent: "")
         let diagMenu = NSMenu(title: "Diagnostics")
+
+        let setupAssistant = NSMenuItem(
+            title: "Setup Assistant...",
+            action: #selector(openSetupAssistant(_:)),
+            keyEquivalent: ""
+        )
+        setupAssistant.target = self
+        diagMenu.addItem(setupAssistant)
+
+        let exportDiag = NSMenuItem(
+            title: "Export Diagnostic Report...",
+            action: #selector(exportDiagnosticReport(_:)),
+            keyEquivalent: ""
+        )
+        exportDiag.target = self
+        diagMenu.addItem(exportDiag)
 
         let grantFiles = NSMenuItem(
             title: "Grant 2-File Plist Access...",
@@ -770,6 +977,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindowController?.showOrFocus(tab: .appearance)
     }
 
+    @objc private func openSetupAssistant(_ sender: Any?) {
+        onboardingWindowController?.show(initialStep: .welcome)
+    }
+
+    @objc private func openSetupAssistantForMissingPermissions(_ sender: Any?) {
+        let snapshot = permissionHealthCoordinator?.refresh()
+        let firstMissingStep: OnboardingStep = (snapshot?.isAccessibilityGranted == false)
+            ? .accessibility
+            : .menuBarFiles
+        onboardingWindowController?.show(initialStep: firstMissingStep)
+    }
+
+    @objc private func exportDiagnosticReport(_ sender: Any?) {
+        DiagnosticLogExporter.exportInteractive(
+            inputBuilder: { [weak self] logs, logSource in
+                guard let self,
+                      let visibility = self.visibilityCoordinator,
+                      let overlay = self.overlayCoordinator,
+                      let permissionHealth = self.permissionHealthCoordinator
+                else {
+                    let health = CoreBridge().health()
+                    return DiagnosticReportInput(
+                        appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? health.version,
+                        buildNumber: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "100",
+                        coreVersion: health.version,
+                        targetArch: health.targetArch,
+                        osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+                        generatedAtISO8601: ISO8601DateFormatter().string(from: Date()),
+                        permissionSnapshot: PermissionHealthSnapshot(
+                            isAccessibilityGranted: false,
+                            hasControlCenterPlistAccess: false,
+                            hasMenuBarLayoutPlistAccess: false,
+                            hasCompletedOnboarding: false
+                        ),
+                        loginItemStatus: .notRegistered,
+                        isPaused: false,
+                        isPresentationActive: false,
+                        isDarkMode: false,
+                        isReduceTransparencyEnabled: false,
+                        displays: [],
+                        activeOverlaySummary: "Unavailable",
+                        journalSnapshot: nil,
+                        layoutConfig: CoreBridge().defaultLayoutConfig(),
+                        appearanceConfig: CoreBridge().defaultAppearanceConfig(),
+                        discoveredAppCount: 0,
+                        preferredPositionCount: 0,
+                        lastErrorMessage: nil,
+                        recoveryNotice: nil,
+                        unifiedLogs: logs,
+                        logSourceDescription: logSource,
+                        homeDirectoryPath: FileManager.default.homeDirectoryForCurrentUser.path
+                    )
+                }
+
+                let health = self.coreBridge.health()
+                let visibleOverlays = overlay.renderPlans.filter(\.isVisible).count
+                let overlaySummary = "\(visibleOverlays) / \(overlay.renderPlans.count) display(s) styled — \(overlay.activeThemeDisplayName())"
+                return DiagnosticReportInput(
+                    appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? health.version,
+                    buildNumber: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "100",
+                    coreVersion: health.version,
+                    targetArch: health.targetArch,
+                    osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+                    generatedAtISO8601: ISO8601DateFormatter().string(from: Date()),
+                    permissionSnapshot: permissionHealth.refresh(),
+                    loginItemStatus: self.loginItemManager.currentStatus(),
+                    isPaused: visibility.engineState.isPaused,
+                    isPresentationActive: self.presentationCoordinator?.isPresentationActive ?? false,
+                    isDarkMode: overlay.isDarkMode,
+                    isReduceTransparencyEnabled: overlay.isReduceTransparencyEnabled,
+                    displays: self.screenProvider?.connectedDisplayInfos() ?? [],
+                    activeOverlaySummary: overlaySummary,
+                    journalSnapshot: visibility.journalSnapshot,
+                    layoutConfig: visibility.config,
+                    appearanceConfig: overlay.config,
+                    discoveredAppCount: visibility.discoveredApps.count,
+                    preferredPositionCount: visibility.preferredPositions.count,
+                    lastErrorMessage: overlay.lastErrorMessage ?? visibility.lastErrorMessage,
+                    recoveryNotice: visibility.recoveryNotice,
+                    unifiedLogs: logs,
+                    logSourceDescription: logSource,
+                    homeDirectoryPath: FileManager.default.homeDirectoryForCurrentUser.path
+                )
+            },
+            onComplete: { [weak self] result in
+                switch result {
+                case .success(let outcome):
+                    self?.settingsWindowController?.model.backupNotice =
+                        "Exported diagnostic report to \(outcome.savedFileName) (\(outcome.logSource))."
+                    self?.settingsWindowController?.model.lastErrorMessage = nil
+                case .failure(let error):
+                    self?.settingsWindowController?.model.lastErrorMessage =
+                        "Failed to export diagnostic report: \(error.localizedDescription)"
+                }
+            }
+        )
+    }
+
     @objc private func openDisplayAccessibilitySettings(_ sender: Any?) {
         if let url = URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?Seeing_Display") {
             NSWorkspace.shared.open(url)
@@ -813,15 +1118,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func grantTwoFileAccess(_ sender: Any?) {
         _ = fileAccessManager.grantAllMissingInteractive()
         visibilityCoordinator?.refreshAndReconcile()
+        refreshPermissionHealthAndUI()
     }
 
     @objc private func requestAccessibility(_ sender: Any?) {
         let trusted = accessibilityBridge.isTrusted(prompt: true)
         if trusted {
-            globalEventMonitor.refreshMonitorMode()
+            globalEventMonitor.ensureTapActive()
             hoverClickController?.rebuildBoundsCache()
             dragDropCoordinator?.rebuildVisibleItemCache()
         }
+        refreshPermissionHealthAndUI()
         showAlert(
             title: "Accessibility Permission",
             message: trusted
