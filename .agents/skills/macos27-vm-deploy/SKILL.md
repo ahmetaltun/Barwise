@@ -34,8 +34,8 @@ Use this runbook whenever producing a `Barwise.app` bundle for the user to test 
      codesign -d -r - build/Barwise.app
      ```
 3. **Transfer to the macOS 27 UTM VM:**
-   - Run `./scripts/deploy-vm.sh` (copies `build/Barwise.app` to the configured UTM VirtioFS shared folder or SSH target).
-   - Remind the user of the **VM installation rule**: inside the macOS 27 VM, always copy `Barwise.app` into `/Applications/Barwise.app` before launching (LaunchServices / `MenuBarAgent` requirement).
+   - Run `./scripts/deploy-vm.sh` (or manual transfer to `~/Desktop` inside the VM).
+   - **User VM testing workflow preference:** The user keeps and runs test builds directly on `~/Desktop` inside the VM (`~/Desktop/Barwise.app` and `~/Desktop/FakeItems.app`), NOT in `/Applications`. Always tailor all VM commands to `~/Desktop/...` (note `L-013`: running from `~/Desktop` records `adhocBinary` in `menuItemLocations` and `status:Barwise::Item-0` in `TrailingItemPreferredPositions`, which Barwise handles cleanly).
 4. **Provide a concise VM Verification Checklist to the user:**
    - List exact behaviors to test in the VM (e.g., menu bar anchor icon, `NSOpenPanel` 2-file grant, hiding/revealing, Barwise Bar toggle, overlay layering).
    - Provide the exact macOS unified log command for diagnostics if anything fails:

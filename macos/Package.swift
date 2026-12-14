@@ -14,7 +14,8 @@ let package = Package(
     ],
     products: [
         .library(name: "BarwiseKit", targets: ["BarwiseKit"]),
-        .executable(name: "Barwise", targets: ["Barwise"])
+        .executable(name: "Barwise", targets: ["Barwise"]),
+        .executable(name: "FakeItems", targets: ["FakeItems"])
     ],
     targets: [
         .target(
@@ -45,6 +46,10 @@ let package = Package(
                 .target(name: "BarwiseKit")
             ],
             path: "Sources/Barwise"
+        ),
+        .executableTarget(
+            name: "FakeItems",
+            path: "Sources/FakeItems"
         ),
         .testTarget(
             name: "BarwiseTests",

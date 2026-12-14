@@ -150,3 +150,21 @@ A living registry of mistakes encountered during development and high-severity m
 - **Root Cause:** On macOS 27.2.1 (Build 26B131), the container directory is `~/Library/Group Containers/com.apple.MenuBar` (without a `group.` prefix), whereas Control Center uses `group.com.apple.controlcenter`.
 - **Fix:** Updated `MenuBarPlistTarget.menuBarLayout.relativeDirectoryPath` and docs to `Library/Group Containers/com.apple.MenuBar/Library/Preferences`.
 - **Prevention Rule:** Verify all Apple container directory names empirically on the target macOS 27 VM build before locking them into Phase 1 `plist_store`.
+
+### M-015 — Unarchived `.app` bundle transfer to UTM VM dropped `Contents/MacOS/Barwise`
+- **Date:** 2026-12-14
+- **Source:** `[VM Test — macOS 27.2.1 (26B131)]`
+- **Area:** `Build/VM`
+- **Symptom:** Opening `~/Desktop/Barwise.app` inside the VM failed with Finder's *"You can't open the application 'Barwise' because it may be damaged or incomplete"*, and `ls -laR` revealed an empty `Contents/MacOS/` directory.
+- **Root Cause:** Dragging/copying a raw `.app` directory directly into the UTM VM silently dropped the 2.88 MB Mach-O binary during transfer/overwrite.
+- **Fix:** Archive bundles into a single `.zip` (`build/Barwise-VM-Transfer.zip`) before transfer, delete any stale `~/Desktop/Barwise.app` first, and extract cleanly onto `~/Desktop` inside the VM.
+- **Prevention Rule:** Always transfer `.app` bundles to the UTM VM inside a verified `.zip` archive (or via `rsync`/`ditto` over VirtioFS) and verify `codesign --verify --deep --strict ~/Desktop/Barwise.app` before launching.
+
+### M-016 — Rejecting `stale == true` bookmarks broke plist access right after `cfprefsd` atomic writes
+- **Date:** 2026-12-14
+- **Source:** `[VM Test — macOS 27.2.1 (26B131)]`
+- **Area:** `PlistStore`
+- **Symptom:** After granting 2-file access and successfully patching `trackedApplications` (`changed=4, notFound=0`), subsequent reads failed within seconds with `Stored bookmark for group.com.apple.controlcenter.plist is stale or mismatched`.
+- **Root Cause:** `cfprefsd` atomically rewrites plist files via temp-file + `rename()`, changing the file's inode. On the next `URL(resolvingBookmarkData:bookmarkDataIsStale:)`, macOS resolves the valid URL cleanly **but sets `stale = true`**. `FileAccessManager.resolveURL` checked `stale == false` and rejected the resolved URL instead of accepting and refreshing the bookmark.
+- **Fix:** Accept any resolved `url` matching `target.matches(url:)` even when `stale == true`, immediately regenerate and re-save fresh bookmark data from `url`, and retain the active security-scoped `URL` in memory for the session.
+- **Prevention Rule:** Never discard a resolved `URL` solely because `bookmarkDataIsStale == true`; always refresh the bookmark in place and keep active security-scoped URLs cached for the session.

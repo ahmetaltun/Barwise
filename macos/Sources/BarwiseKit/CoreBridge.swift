@@ -1,5 +1,8 @@
-import BarwiseCoreBindings
+@_exported import BarwiseCoreBindings
 import Foundation
+
+/// Disambiguated alias for Rust `Section` when importing `SwiftUI` (which also defines `Section`).
+public typealias MenuBarSection = BarwiseCoreBindings.Section
 
 /// Swift-side snapshot of the Rust core health report.
 public struct CoreHealthSnapshot: Equatable, Hashable, Sendable {
@@ -18,24 +21,55 @@ public struct CoreHealthSnapshot: Equatable, Hashable, Sendable {
     }
 }
 
-/// Errors surfaced by `CoreBridge`, mapped from the UniFFI `BarwiseError`.
+/// Errors surfaced by `CoreBridge`, mapped exhaustively from UniFFI `BarwiseError`.
 public enum CoreBridgeError: Error, LocalizedError, Equatable, Sendable {
     case invalidInput(String)
+    case plistParse(String)
+    case plistPatch(String)
+    case entryNotFound(target: String, message: String)
+    case protectedTarget(target: String, message: String)
+    case moveBudgetExceeded(required: UInt32, budget: UInt32, message: String)
+    case journalIO(String)
+    case journalCorrupt(String)
+    case statePersistence(String)
     case internalError(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidInput(let message):
             return "Invalid input: \(message)"
+        case .plistParse(let message):
+            return "Failed to parse macOS menu bar plist: \(message)"
+        case .plistPatch(let message):
+            return "Failed to patch macOS menu bar plist: \(message)"
+        case .entryNotFound(let target, let message):
+            return "Menu bar entry '\(target)' was not found: \(message)"
+        case .protectedTarget(let target, let message):
+            return "Protected menu bar item '\(target)' cannot be modified: \(message)"
+        case .moveBudgetExceeded(let required, let budget, let message):
+            return "Reorder exceeded move budget (\(required) > \(budget)): \(message)"
+        case .journalIO(let message):
+            return "Crash-recovery journal I/O error: \(message)"
+        case .journalCorrupt(let message):
+            return "Crash-recovery journal is corrupt: \(message)"
+        case .statePersistence(let message):
+            return "Failed to load or save Barwise layout settings: \(message)"
         case .internalError(let message):
             return "Internal core error: \(message)"
         }
     }
 }
 
-/// Thin, `Sendable` wrapper around the generated UniFFI bindings.
+/// Thin, `Sendable` Swift wrapper around the generated UniFFI bindings for `barwise-core`.
 public struct CoreBridge: Sendable {
+    public static let defaultMoveBudget: UInt32 = 16
+    public static let frontmostDwellMilliseconds: UInt64 = 500
+    public static let stallCheckDelayMilliseconds: UInt64 = 1_500
+    public static let resyncCooldownMilliseconds: UInt64 = 30_000
+
     public init() {}
+
+    // MARK: - Health
 
     public func version() -> String {
         BarwiseCoreBindings.coreVersion()
@@ -60,17 +94,343 @@ public struct CoreBridge: Sendable {
 
     /// Trims and returns `message` via the Rust core, rejecting empty input.
     public func echoChecked(message: String) throws -> String {
+        try mapError {
+            try BarwiseCoreBindings.echoChecked(message: message)
+        }
+    }
+
+    // MARK: - Plist Store (1.1)
+
+    public func parseTrackedApplicationsBlob(_ blob: Data) throws -> [TrackedAppEntry] {
+        try mapError {
+            try BarwiseCoreBindings.parseTrackedApplicationsBlob(blob: blob)
+        }
+    }
+
+    public func patchTrackedApplicationsBlob(
+        _ blob: Data,
+        patches: [TrackedAppPatch]
+    ) throws -> TrackedPatchResult {
+        try mapError {
+            try BarwiseCoreBindings.patchTrackedApplicationsBlob(blob: blob, patches: patches)
+        }
+    }
+
+    public func parseControlCenterPlist(_ plistBytes: Data) throws -> [TrackedAppEntry] {
+        try mapError {
+            try BarwiseCoreBindings.parseControlCenterPlist(plistBytes: plistBytes)
+        }
+    }
+
+    public func patchControlCenterPlist(
+        _ plistBytes: Data,
+        patches: [TrackedAppPatch]
+    ) throws -> TrackedPatchResult {
+        try mapError {
+            try BarwiseCoreBindings.patchControlCenterPlist(plistBytes: plistBytes, patches: patches)
+        }
+    }
+
+    public func parsePreferredPositionsPlist(_ plistBytes: Data) throws -> [PositionEntry] {
+        try mapError {
+            try BarwiseCoreBindings.parsePreferredPositionsPlist(plistBytes: plistBytes)
+        }
+    }
+
+    public func parsePreferredPositionsDictBlob(_ blob: Data) throws -> [PositionEntry] {
+        try mapError {
+            try BarwiseCoreBindings.parsePreferredPositionsDictBlob(blob: blob)
+        }
+    }
+
+    public func patchPreferredPositionsPlist(
+        _ plistBytes: Data,
+        patches: [PositionEntry]
+    ) throws -> Data {
+        try mapError {
+            try BarwiseCoreBindings.patchPreferredPositionsPlist(plistBytes: plistBytes, patches: patches)
+        }
+    }
+
+    public func patchPreferredPositionsDictBlob(
+        _ blob: Data,
+        patches: [PositionEntry]
+    ) throws -> Data {
+        try mapError {
+            try BarwiseCoreBindings.patchPreferredPositionsDictBlob(blob: blob, patches: patches)
+        }
+    }
+
+    // MARK: - Layout & Midpoint Solver (1.2)
+
+    public func allSystemControls() -> [SystemControlDescriptor] {
+        BarwiseCoreBindings.allSystemControls()
+    }
+
+    public func isProtectedAppID(_ id: String) -> Bool {
+        BarwiseCoreBindings.isProtectedAppId(id: id)
+    }
+
+    public func defaultLayoutConfig() -> LayoutConfig {
+        BarwiseCoreBindings.defaultLayoutConfig()
+    }
+
+    public func setSection(
+        config: LayoutConfig,
+        target: VisibilityTarget,
+        section: Section
+    ) throws -> LayoutConfig {
+        try mapError {
+            try BarwiseCoreBindings.layoutSetSection(config: config, target: target, section: section)
+        }
+    }
+
+    public func setShowWhileFrontmost(
+        config: LayoutConfig,
+        target: VisibilityTarget,
+        enabled: Bool
+    ) throws -> LayoutConfig {
+        try mapError {
+            try BarwiseCoreBindings.layoutSetShowWhileFrontmost(
+                config: config,
+                target: target,
+                enabled: enabled
+            )
+        }
+    }
+
+    public func setDisplayRevealMode(
+        config: LayoutConfig,
+        displayID: String,
+        mode: RevealMode
+    ) throws -> LayoutConfig {
+        try mapError {
+            try BarwiseCoreBindings.layoutSetDisplayRevealMode(
+                config: config,
+                displayId: displayID,
+                mode: mode
+            )
+        }
+    }
+
+    public func loadLayoutConfig(path: String) throws -> LayoutConfig {
+        try mapError {
+            try BarwiseCoreBindings.loadLayoutConfig(path: path)
+        }
+    }
+
+    public func saveLayoutConfig(path: String, config: LayoutConfig) throws {
+        try mapError {
+            try BarwiseCoreBindings.saveLayoutConfig(path: path, config: config)
+        }
+    }
+
+    public func solveMidpointReorder(
+        currentPositions: [PositionEntry],
+        movedKey: String,
+        rightNeighbor: String?,
+        leftNeighbor: String?,
+        moveBudget: UInt32 = CoreBridge.defaultMoveBudget
+    ) throws -> SolveOrderResult {
+        try mapError {
+            try BarwiseCoreBindings.solveMidpointReorder(
+                currentPositions: currentPositions,
+                movedKey: movedKey,
+                rightNeighbor: rightNeighbor,
+                leftNeighbor: leftNeighbor,
+                moveBudget: moveBudget
+            )
+        }
+    }
+
+    // MARK: - State Machine (1.2)
+
+    public func defaultEngineState() -> EngineState {
+        BarwiseCoreBindings.defaultEngineState()
+    }
+
+    public func reduceEngineState(
+        state: EngineState,
+        event: EngineEvent,
+        config: LayoutConfig
+    ) -> EngineState {
+        BarwiseCoreBindings.reduceEngineState(state: state, event: event, config: config)
+    }
+
+    public func isPresentationActive(state: EngineState, config: LayoutConfig) -> Bool {
+        BarwiseCoreBindings.engineIsPresentationActive(state: state, config: config)
+    }
+
+    public func nextDeadlineMs(state: EngineState) -> UInt64? {
+        BarwiseCoreBindings.engineNextDeadlineMs(state: state)
+    }
+
+    public func canResync(state: EngineState, nowMs: UInt64) -> Bool {
+        BarwiseCoreBindings.engineCanResync(state: state, nowMs: nowMs)
+    }
+
+    public func computeDesiredVisibility(
+        config: LayoutConfig,
+        state: EngineState,
+        targets: [VisibilityTarget],
+        activeDisplayMode: RevealMode
+    ) -> [TargetVisibilityDecision] {
+        BarwiseCoreBindings.computeDesiredVisibility(
+            config: config,
+            state: state,
+            targets: targets,
+            activeDisplayMode: activeDisplayMode
+        )
+    }
+
+    // MARK: - Atomic Crash-Recovery Journal (1.3)
+
+    public func journalInspectOnLaunch(
+        journalPath: String,
+        nowUnixMs: UInt64
+    ) throws -> LaunchRecoveryInspection {
+        try mapError {
+            try BarwiseCoreBindings.journalInspectOnLaunch(
+                journalPath: journalPath,
+                nowUnixMs: nowUnixMs
+            )
+        }
+    }
+
+    public func journalRecordBeforeMutate(
+        journalPath: String,
+        entries: [JournalEntry],
+        nowUnixMs: UInt64
+    ) throws -> JournalSnapshot {
+        try mapError {
+            try BarwiseCoreBindings.journalRecordBeforeMutate(
+                journalPath: journalPath,
+                entries: entries,
+                nowUnixMs: nowUnixMs
+            )
+        }
+    }
+
+    public func journalRestorePlan(journalPath: String) throws -> RestorePlan {
+        try mapError {
+            try BarwiseCoreBindings.journalRestorePlan(journalPath: journalPath)
+        }
+    }
+
+    public func journalMarkCleanlyClosed(
+        journalPath: String,
+        nowUnixMs: UInt64
+    ) throws -> JournalSnapshot {
+        try mapError {
+            try BarwiseCoreBindings.journalMarkCleanlyClosed(
+                journalPath: journalPath,
+                nowUnixMs: nowUnixMs
+            )
+        }
+    }
+
+    public func journalCompleteCrashRecovery(
+        journalPath: String,
+        nowUnixMs: UInt64
+    ) throws -> JournalSnapshot {
+        try mapError {
+            try BarwiseCoreBindings.journalCompleteCrashRecovery(
+                journalPath: journalPath,
+                nowUnixMs: nowUnixMs
+            )
+        }
+    }
+
+    public func journalSnapshot(
+        journalPath: String,
+        nowUnixMs: UInt64
+    ) throws -> JournalSnapshot {
+        try mapError {
+            try BarwiseCoreBindings.journalSnapshot(journalPath: journalPath, nowUnixMs: nowUnixMs)
+        }
+    }
+
+    // MARK: - Error Mapping
+
+    private func mapError<T>(_ body: () throws -> T) throws -> T {
         do {
-            return try BarwiseCoreBindings.echoChecked(message: message)
+            return try body()
         } catch let error as BarwiseError {
             switch error {
             case .InvalidInput(let message):
                 throw CoreBridgeError.invalidInput(message)
+            case .PlistParse(let message):
+                throw CoreBridgeError.plistParse(message)
+            case .PlistPatch(let message):
+                throw CoreBridgeError.plistPatch(message)
+            case .EntryNotFound(let target, let message):
+                throw CoreBridgeError.entryNotFound(target: target, message: message)
+            case .ProtectedTarget(let target, let message):
+                throw CoreBridgeError.protectedTarget(target: target, message: message)
+            case .MoveBudgetExceeded(let required, let budget, let message):
+                throw CoreBridgeError.moveBudgetExceeded(
+                    required: required,
+                    budget: budget,
+                    message: message
+                )
+            case .JournalIo(let message):
+                throw CoreBridgeError.journalIO(message)
+            case .JournalCorrupt(let message):
+                throw CoreBridgeError.journalCorrupt(message)
+            case .StatePersistence(let message):
+                throw CoreBridgeError.statePersistence(message)
             case .Internal(let message):
                 throw CoreBridgeError.internalError(message)
             }
         } catch {
             throw CoreBridgeError.internalError(error.localizedDescription)
+        }
+    }
+}
+
+public extension AppKeyKind {
+    /// Canonical string ID matching Rust `AppKeyKind::canonical_id()`.
+    var canonicalID: String? {
+        switch self {
+        case .bundle(let bundleId):
+            return bundleId
+        case .adhocBinary(let relativeUrl):
+            return relativeUrl
+        case .unknown:
+            return nil
+        }
+    }
+}
+
+public extension VisibilityTarget {
+    /// Canonical deduplication key matching Rust `VisibilityTarget::canonical_key()`.
+    var canonicalKey: String {
+        switch self {
+        case .app(let id):
+            return "app:\(id)"
+        case .systemControl(let control):
+            return "sys:\(control.stableKey)"
+        }
+    }
+}
+
+public extension SystemControlId {
+    var stableKey: String {
+        switch self {
+        case .wifi: return "WiFi"
+        case .bluetooth: return "Bluetooth"
+        case .airDrop: return "AirDrop"
+        case .focusModes: return "FocusModes"
+        case .screenMirroring: return "ScreenMirroring"
+        case .display: return "Display"
+        case .sound: return "Sound"
+        case .nowPlaying: return "NowPlaying"
+        case .userSwitcher: return "UserSwitcher"
+        case .timer: return "Timer"
+        case .timeMachine: return "TimeMachine"
+        case .vpn: return "VPN"
+        case .spotlight: return "Spotlight"
+        case .textInput: return "TextInput"
         }
     }
 }

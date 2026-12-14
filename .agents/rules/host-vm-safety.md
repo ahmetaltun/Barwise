@@ -17,4 +17,4 @@ description: Enforces host safety and UTM macOS 27 VM testing boundaries for Bar
    - `scripts/build-rust.sh`, `scripts/bundle-app.sh`, `scripts/deploy-vm.sh` (transfer only)
 4. **Target hygiene:**
    - Build exclusively for Apple Silicon (`aarch64-apple-darwin` / `arm64`) targeting macOS 27 (`LSMinimumSystemVersion = 27.0`).
-   - Always bundle with a stable code-signing designated requirement (`identifier "com.barwise.app"`) and instruct installation into `/Applications/Barwise.app` inside the VM.
+   - Always bundle with a stable code-signing designated requirement (`identifier "com.barwise.app"` or configured Apple Development identity). Note: the user keeps and runs VM test bundles on `~/Desktop` (`~/Desktop/Barwise.app`, `~/Desktop/FakeItems.app`), NOT in `/Applications` — tailor all VM commands accordingly.

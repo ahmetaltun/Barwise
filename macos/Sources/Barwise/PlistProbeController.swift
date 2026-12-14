@@ -53,8 +53,8 @@ final class PlistProbeController: NSObject, NSOpenSavePanelDelegate {
                     relativeTo: nil,
                     bookmarkDataIsStale: &stale
                 ))
-            if let url = resolvedURL, stale == false, target.matches(url: url) {
-                logger.info("Resolved bookmark for \(target.fileName, privacy: .public)")
+            if let url = resolvedURL, target.matches(url: url) {
+                logger.info("Resolved bookmark for \(target.fileName, privacy: .public) (stale=\(stale, privacy: .public))")
                 return url
             }
             logger.warning("Bookmark for \(target.fileName, privacy: .public) is missing or stale; asking user to select")

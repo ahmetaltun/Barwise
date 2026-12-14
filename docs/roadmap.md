@@ -79,11 +79,11 @@
 
 **Goal:** Bulletproof, crash-safe hiding, revealing, cursor-free ordering, Presentation Mode, and Show While Frontmost on macOS 27.
 
-- [ ] **1.1 Rust Binary Plist Codec (`barwise-core::plist_store`)**
+- [x] **1.1 Rust Binary Plist Codec (`barwise-core::plist_store`)**
   - Surgical read/patch of `trackedApplications` (`isAllowed` only, preserving unknown fields verbatim; supporting direct bundles, `adhocBinary`, and LoginItem helper `menuItemLocations`).
   - Read/patch of `TrailingItemPreferredPositions`.
   - Unit tests with real binary plist fixtures + bounded `proptest` verifying lossless preservation of unrelated entries/fields.
-- [ ] **1.2 Rust Layout, Sections & Deterministic State Machines (`barwise-core::layout`, `barwise-core::state`)**
+- [x] **1.2 Rust Layout, Sections & Deterministic State Machines (`barwise-core::layout`, `barwise-core::state`)**
   - 3-Section Unified Model (`Visible`, `Hidden`, `AlwaysHidden`), per-display reveal mode (`BarwiseBar` vs. `InlineExpand`), and New App Default rule (`A6`).
   - Midpoint position solver (`A2`) + anti-thrashing move budget.
   - Deterministic state machines for:
@@ -91,15 +91,15 @@
     - **Show While Frontmost (`A7`)** with 500ms dwell debounce.
     - **Hover / Click Permission Latch (`B6`)** ensuring click-reveal and hover-reveal never conflict.
   - Bounded `proptest` transition invariants ensuring no illegal/stuck visibility states.
-- [ ] **1.3 Rust Atomic Crash-Recovery Journal (`barwise-core::journal`)**
+- [x] **1.3 Rust Atomic Crash-Recovery Journal (`barwise-core::journal`)**
   - Atomic write-ahead log (`fsync` + rename) recording original app `isAllowed` and `com.apple.controlcenter` values prior to mutation.
   - Fault-injection unit + property tests (simulated partial writes, crashes, already-disabled user switches preserved untouched).
-- [ ] **1.4 Swift `VisibilityBackend`, `AccessibilityBridge` & Coordinators**
+- [x] **1.4 Swift `VisibilityBackend`, `AccessibilityBridge` & Coordinators**
   - Protocol-injected `SystemSwitchVisibilityBackend` (`CFPreferencesAppSynchronize` + file-path CFPreferences + system keys), `FileAccessManager` (`NSOpenPanel` + bookmarks), `AccessibilityBridge` (`AXExtrasMenuBar`, `AXLayoutChanged` on `MenuBarAgent`, `DispatchSourceProcess` restart watcher).
   - `VisibilityCoordinator`, `PresentationCoordinator` (manual + optional auto-detect for display mirroring / macOS Screen Sharing), and `FrontmostAppCoordinator` (debounced via virtual `Clock`).
   - Clean-quit restoration (`applicationWillTerminate`, `SIGTERM`, `SIGINT`) + launch-time crash recovery.
   - Host Swift Testing suite covering all coordinators with protocol mocks and virtual clock (0ms waits).
-- [ ] **1.5 `FakeItems` Fixture App & VM Verification**
+- [x] **1.5 `FakeItems` Fixture App & VM Verification**
   - Build `FakeItems` test fixture (static menu, dynamic `menuNeedsUpdate` menu, popover, SwiftUI `MenuBarExtra(.window)`).
   - Verify hide/reveal (`Barwise Bar` & `Inline Expand`), `Always Hidden`, reorder, `Show While Frontmost`, `Presentation Mode`, and `kill -9` crash recovery in the macOS 27 VM.
 

@@ -36,9 +36,9 @@ A curated log of technical facts, architecture insights, and verified macOS 27 U
 
 ### L-002 — System menu bar controls are toggled via `com.apple.controlcenter` keys
 - **Date:** 2026-12-14
-- **Confidence:** `[Research]`
+- **Confidence:** `[Verified in VM — macOS 27.2.1 (26B131)]`
 - **Area:** `PlistStore`
-- **Finding:** Built-in menu extras (`WiFi`, `Bluetooth`, `AirDrop`, `FocusModes`, `ScreenMirroring`, `Display`, `Sound`, `NowPlaying`, `UserSwitcher`, `Timer`, `TimeMachine`, `VPN`) are controlled by integer values in `com.apple.controlcenter` (`currentHost`): `8` = hide, `2` = show when active, `18` = always show, missing = default. Spotlight uses `MenuItemHidden` (bool) in `com.apple.Spotlight`; Text Input uses `visible` (bool) in `com.apple.TextInputMenu`. Clock and Control Center cannot be switched off.
+- **Finding:** Built-in menu extras (`WiFi`, `Bluetooth`, `AirDrop`, `FocusModes`, `ScreenMirroring`, `Display`, `Sound`, `NowPlaying`, `UserSwitcher`, `Timer`, `TimeMachine`, `VPN`) are controlled by integer values in `com.apple.controlcenter` (`currentHost`): `8` = hide, `2` = show when active, `18` = always show, missing = default. Spotlight uses `MenuItemHidden` (bool) in `com.apple.Spotlight`; Text Input uses `visible` (bool) in `com.apple.TextInputMenu`. Clock and Control Center cannot be switched off. Confirmed visually in Phase 1.5 VM testing.
 - **Impact on Barwise:** We can manage system controls alongside third-party apps while storing their exact prior integer/missing state in the Rust recovery journal.
 
 ### L-003 — Hidden apps still expose live `AXExtrasMenuBar` menus
@@ -50,10 +50,10 @@ A curated log of technical facts, architecture insights, and verified macOS 27 U
 
 ### L-004 — `MenuBarAgent` emits `AXLayoutChanged` on its application element
 - **Date:** 2026-12-14
-- **Confidence:** `[Research]`
+- **Confidence:** `[Verified in VM — macOS 27.2.1 (26B131)]`
 - **Area:** `Accessibility`
-- **Finding:** Subscribing to `AXLayoutChanged` on `MenuBarAgent`'s application `AXUIElement` fires whenever items appear, disappear, or resize (whereas subscribing on individual menu bar windows delivers nothing, and clock ticks emit value/title notifications instead). Also, `NSWorkspace` does not notify when `MenuBarAgent` restarts; watch its PID via a `DispatchSourceProcess` to reattach cleanly.
-- **Impact on Barwise:** Gives us low-CPU, event-driven menu bar observation with zero polling timers.
+- **Finding:** Subscribing to `AXLayoutChanged` on `MenuBarAgent`'s application `AXUIElement` attaches cleanly on macOS 27.2.1 (`26B131`). Watching `MenuBarAgent`'s PID with `DispatchSourceProcess` empirically detected exit (`PID 1579`) within 32ms of a re-sync and automatically reattached `AXLayoutChanged` to the relaunched `MenuBarAgent` (`PID 1694`) 1.0s later.
+- **Impact on Barwise:** Confirms low-CPU, event-driven menu bar observation with automatic restart recovery and zero polling timers.
 
 ### L-005 — Host Xcode 26.3 SDK compatibility with macOS 27 runtime
 - **Date:** 2026-12-14
@@ -124,4 +124,25 @@ A curated log of technical facts, architecture insights, and verified macOS 27 U
   2. **Position ties exist in real plists:** two different items (`app-02::Item-0` and `app-03::Network_speed`) both held `210.5`, so the midpoint solver must handle equal neighbor values cleanly (perturbing/re-spacing safely instead of producing colliding midpoints).
   3. **Known system keys:** `module:Clock` (`0.0`), `module:BentoBox-0` (Control Center, `117.5`), `status:com.apple.campo::Item-0` (Spotlight, `143.5`), `status:com.apple.TextInputMenuAgent::Item-0` (Text Input, `175.5`).
   4. **Running outside `/Applications` changes identity:** launching `Barwise.app` from Desktop recorded `adhocBinary._0.relative` inside `menuItemLocations` and keyed `TrailingItemPreferredPositions` by process name (`status:Barwise::Item-0`) rather than bundle ID (`status:com.barwise.app::Item-0`).
-- **Impact on Barwise:** Directly guides Phase 1 `barwise-core::layout` (bundle-grouped visibility vs. per-item ordering, tie-safe midpoint solver) and reinforces `M-006` (`/Applications` install).
+- **Impact on Barwise:** Directly guides Phase 1 `barwise-core::layout` (bundle-grouped visibility vs. per-item ordering, tie-safe midpoint solver) and confirms our `adhocBinary` + `status:Barwise::Item-0` protection works when the user tests directly from `~/Desktop/Barwise.app` in the VM.
+
+### L-014 — User VM Testing Workflow: `~/Desktop` (not `/Applications`)
+- **Date:** 2026-12-14
+- **Confidence:** `[Verified in VM — User Preference]`
+- **Area:** `Build/VM`
+- **Finding:** During UTM macOS 27 VM testing, the user keeps and runs `Barwise.app` and `FakeItems.app` directly on `~/Desktop` inside the VM rather than installing them into `/Applications`.
+- **Impact on Barwise:** All VM diagnostic, launch, signing, and verification commands must target `~/Desktop/Barwise.app` and `~/Desktop/FakeItems.app`, and Barwise must continue handling `adhocBinary` `menuItemLocations` and `status:<ProcessName>::Item-0` keys seamlessly.
+
+### L-015 — `cfprefsd` atomic plist rewrites mark file bookmarks `stale == true` on macOS 27.2.1
+- **Date:** 2026-12-14
+- **Confidence:** `[Verified in VM — macOS 27.2.1 (26B131)]`
+- **Area:** `PlistStore`
+- **Finding:** Live Phase 1 VM testing confirmed `SystemSwitchVisibilityBackend` successfully patched `trackedApplications` (`changed=4, notFound=0` and `changed=1, notFound=0`) via `CFPreferencesSetAppValue` + `CFPreferencesAppSynchronize`. Immediately after `cfprefsd` flushed the plist to disk via atomic rename (new inode), `URL(resolvingBookmarkData:bookmarkDataIsStale:)` still resolved the URL but set `bookmarkDataIsStale = true`.
+- **Impact on Barwise:** `FileAccessManager` must accept resolved URLs when `stale == true`, immediately re-save fresh bookmark data, and keep session-cached security-scoped URLs alive.
+
+### L-016 — Phase 1 Option A hiding, cursor-free ordering, and WAL crash recovery verified end-to-end on macOS 27.2.1
+- **Date:** 2026-12-14
+- **Confidence:** `[Verified in VM — macOS 27.2.1 (26B131)]`
+- **Area:** `MenuBar`
+- **Finding:** On macOS 27.2.1 (`26B131`), patching `trackedApplications` via `barwise-core::plist_store` + `CFPreferencesSetAppValue` + `CFPreferencesAppSynchronize` hides and reveals `FakeItems` (all 4 icons) and other apps **immediately on its own without restarting `MenuBarAgent`**. System controls (`com.apple.controlcenter` / Spotlight / TextInput), cursor-free midpoint reordering (`TrailingItemPreferredPositions`), Show While Frontmost (500ms dwell), Inline Expand (`⌥`-click Always Hidden), Presentation Mode, Clean Quit restoration, and `kill -9` WAL crash recovery all verified visually with Clock → Notification Center and Focus intact. Using `panel.allowedContentTypes = [.propertyList]` and clearing `NSNavLastRootDirectory` eliminated Powerbox greyed-out `.plist` selection bugs across back-to-back pickers.
+- **Impact on Barwise:** Phase 1 core architecture (ADR-001, ADR-006, ADR-010) is empirically proven on macOS 27.2.1, unblocking Phase 2 (`Barwise Bar`, AX Menu Mirroring, ⌘-Drag, Quick Search).

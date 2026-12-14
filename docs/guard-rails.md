@@ -42,9 +42,10 @@ Hard technical, operational, and quality boundaries for all work in this reposit
 9. **Journal before mutate.**
    - Before toggling any app's `isAllowed` flag or any `com.apple.controlcenter` system control key, `barwise-core::journal` MUST durably record the original value (atomic write + fsync + rename).
    - Never overwrite a user's already-disabled switch when restoring—restore only what Barwise itself changed.
-10. **Surgical plist patching only.**
+10. **Surgical plist patching & stale-bookmark durability.**
     - Always call `CFPreferencesAppSynchronize` before reading `group.com.apple.controlcenter.plist` or `com.apple.MenuBar.plist`.
     - Never synthesize new `trackedApplications` entries from scratch; only flip `isAllowed` on existing entries and preserve all unknown keys/fields verbatim.
+    - Never discard a resolved plist `URL` solely because `bookmarkDataIsStale == true` after `cfprefsd` atomic rewrites (`M-016`); accept it, refresh the bookmark in place, and cache active security-scoped URLs per session.
 11. **Fail safe, never silent.**
     - Every error across Rust (`thiserror`) and Swift (`LocalizedError`) must carry an explanatory, actionable message (what failed, why, and what the user or developer can do).
     - If a macOS 27 point update changes an internal plist schema or breaks backend assumptions, fail gracefully (leave all items visible, show a clear diagnostic notice, preserve the recovery journal) rather than corrupting preferences.
