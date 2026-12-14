@@ -1,0 +1,379 @@
+[
+  {
+    "root": {
+      "dictionary": {
+        "_0": {
+          "trackedApplications": {
+            "nestedPlist": {
+              "_0": {
+                "array": {
+                  "_0": [
+                    {
+                      "dictionary": {
+                        "_0": {
+                          "bundle": {
+                            "dictionary": {
+                              "_0": {
+                                "_0": {
+                                  "string": {
+                                    "_0": "com.thirdparty.app-01"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "dictionary": {
+                        "_0": {
+                          "isAllowed": {
+                            "bool": {
+                              "_0": true
+                            }
+                          },
+                          "location": {
+                            "dictionary": {
+                              "_0": {
+                                "bundle": {
+                                  "dictionary": {
+                                    "_0": {
+                                      "_0": {
+                                        "string": {
+                                          "_0": "com.thirdparty.app-01"
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          "menuItemLocations": {
+                            "array": {
+                              "_0": [
+                                {
+                                  "dictionary": {
+                                    "_0": {
+                                      "bundle": {
+                                        "dictionary": {
+                                          "_0": {
+                                            "_0": {
+                                              "string": {
+                                                "_0": "com.thirdparty.app-01"
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "dictionary": {
+                        "_0": {
+                          "bundle": {
+                            "dictionary": {
+                              "_0": {
+                                "_0": {
+                                  "string": {
+                                    "_0": "com.thirdparty.app-02"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "dictionary": {
+                        "_0": {
+                          "isAllowed": {
+                            "bool": {
+                              "_0": true
+                            }
+                          },
+                          "location": {
+                            "dictionary": {
+                              "_0": {
+                                "bundle": {
+                                  "dictionary": {
+                                    "_0": {
+                                      "_0": {
+                                        "string": {
+                                          "_0": "com.thirdparty.app-02"
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          "menuItemLocations": {
+                            "array": {
+                              "_0": [
+                                {
+                                  "dictionary": {
+                                    "_0": {
+                                      "bundle": {
+                                        "dictionary": {
+                                          "_0": {
+                                            "_0": {
+                                              "string": {
+                                                "_0": "com.thirdparty.app-02"
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "dictionary": {
+                        "_0": {
+                          "bundle": {
+                            "dictionary": {
+                              "_0": {
+                                "_0": {
+                                  "string": {
+                                    "_0": "com.thirdparty.app-03"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "dictionary": {
+                        "_0": {
+                          "isAllowed": {
+                            "bool": {
+                              "_0": true
+                            }
+                          },
+                          "location": {
+                            "dictionary": {
+                              "_0": {
+                                "bundle": {
+                                  "dictionary": {
+                                    "_0": {
+                                      "_0": {
+                                        "string": {
+                                          "_0": "com.thirdparty.app-03"
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          "menuItemLocations": {
+                            "array": {
+                              "_0": [
+                                {
+                                  "dictionary": {
+                                    "_0": {
+                                      "bundle": {
+                                        "dictionary": {
+                                          "_0": {
+                                            "_0": {
+                                              "string": {
+                                                "_0": "com.thirdparty.app-03"
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "dictionary": {
+                        "_0": {
+                          "bundle": {
+                            "dictionary": {
+                              "_0": {
+                                "_0": {
+                                  "string": {
+                                    "_0": "com.barwise.app"
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "dictionary": {
+                        "_0": {
+                          "isAllowed": {
+                            "bool": {
+                              "_0": true
+                            }
+                          },
+                          "location": {
+                            "dictionary": {
+                              "_0": {
+                                "bundle": {
+                                  "dictionary": {
+                                    "_0": {
+                                      "_0": {
+                                        "string": {
+                                          "_0": "com.barwise.app"
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          },
+                          "menuItemLocations": {
+                            "array": {
+                              "_0": [
+                                {
+                                  "dictionary": {
+                                    "_0": {
+                                      "adhocBinary": {
+                                        "dictionary": {
+                                          "_0": {
+                                            "_0": {
+                                              "dictionary": {
+                                                "_0": {
+                                                  "relative": {
+                                                    "string": {
+                                                      "_0": "file:///Users/<redacted>/Desktop/Barwise.app/Contents/MacOS/Barwise"
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "target": "controlCenter"
+  },
+  {
+    "root": {
+      "dictionary": {
+        "_0": {
+          "TrailingItemPreferredPositions": {
+            "dictionary": {
+              "_0": {
+                "module:BentoBox-0": {
+                  "double": {
+                    "_0": 117.5
+                  }
+                },
+                "module:Clock": {
+                  "double": {
+                    "_0": 0
+                  }
+                },
+                "status:Barwise::Item-0": {
+                  "double": {
+                    "_0": 285.5
+                  }
+                },
+                "status:com.apple.TextInputMenuAgent::Item-0": {
+                  "double": {
+                    "_0": 175.5
+                  }
+                },
+                "status:com.apple.campo::Item-0": {
+                  "double": {
+                    "_0": 143.5
+                  }
+                },
+                "status:com.thirdparty.app-01::Item-0": {
+                  "double": {
+                    "_0": 248.5
+                  }
+                },
+                "status:com.thirdparty.app-02::Item-0": {
+                  "double": {
+                    "_0": 210.5
+                  }
+                },
+                "status:com.thirdparty.app-03::CPU_mini": {
+                  "double": {
+                    "_0": 469.5
+                  }
+                },
+                "status:com.thirdparty.app-03::Disk_mini": {
+                  "double": {
+                    "_0": 328.5
+                  }
+                },
+                "status:com.thirdparty.app-03::GPU_mini": {
+                  "double": {
+                    "_0": 422.5
+                  }
+                },
+                "status:com.thirdparty.app-03::Network_speed": {
+                  "double": {
+                    "_0": 210.5
+                  }
+                },
+                "status:com.thirdparty.app-03::RAM_mini": {
+                  "double": {
+                    "_0": 375.5
+                  }
+                },
+                "status:com.thirdparty.app-03::Sensors_mini": {
+                  "double": {
+                    "_0": 281.5
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "target": "menuBarLayout"
+  }
+]

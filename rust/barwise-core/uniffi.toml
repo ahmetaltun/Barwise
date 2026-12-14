@@ -1,0 +1,3 @@
+[bindings.swift]
+ffi_module_name = "CBarwiseCoreFFI"
+ffi_module_filename = "barwise_coreFFI"

@@ -1,0 +1,18 @@
+[package]
+name = "barwise-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Barwise Rust core: platform-independent domain logic exposed to Swift via UniFFI."
+
+[lib]
+name = "barwise_core"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+uniffi = { workspace = true, features = ["macro-scaffolding"] }
+thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

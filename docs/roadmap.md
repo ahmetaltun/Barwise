@@ -1,0 +1,186 @@
+# Barwise — Implementation Roadmap
+
+> **Locked-in Architectural & Feature Decisions:**
+> - **Platform:** Apple Silicon (`arm64`) + **macOS 27 (Golden Gate)** only.
+> - **Hiding Backend:** Option A — macOS 27 System Switches (`group.com.apple.controlcenter.plist` + `com.apple.controlcenter` keys) + Layout Order (`com.apple.MenuBar.plist`) behind a swappable `VisibilityBackend` protocol, backed by a Rust atomic crash-recovery journal.
+> - **Section & Reveal Model:** **3-Section Unified Model** (`Visible` / `Hidden` / `Always Hidden`) + **per-display reveal mode** (`Barwise Bar` floating panel vs. `Inline Expand` on top bar; `⌥`-click or shortcut reveals `Always Hidden`).
+> - **Build & Test Loop:** Host compilation (`macOS 15.8.3`, `Xcode 26.3`, `Rust 1.99.1`) using **Pure SwiftPM + `scripts/bundle-app.sh`** → manual transfer from `build/Barwise.app` (with `local.env`-configurable `scripts/deploy-vm.sh` for future VirtioFS/SSH) → tested **only inside the macOS 27 UTM VM**.
+> - **Visual Customization:** Per-display Liquid Glass / Core Animation overlay windows (Full, Rounded, Split/Paired pills, tint, gradients, borders, shadows, Light/Dark modes), **6 built-in curated presets + custom themes** (appearance-only, quick-switchable), and independent Barwise Bar theming.
+> - **v1 Privacy:** **Zero Screen Recording permission** (crisp app icons + SF Symbols in Barwise Bar & Quick Search).
+> - **Quality & Testing Gate:** **Fast 3-Tier Test Pyramid** (`scripts/test-all.sh`, target **< 5–8s** after every improvement): Rust unit + bounded `proptest` invariants + `clippy -D warnings`, Swift Testing with virtual-clock protocol mocks + UniFFI contract tests, plus `FakeItems` VM verification at milestones.
+
+---
+
+## Locked-In v1 Feature Matrix
+
+### Menu Bar Organization & Control
+- **A1** Visible / Hidden sections for third-party apps + supported system controls (`Wi-Fi`, `Bluetooth`, `AirDrop`, `Focus`, `Sound`, `Display`, `Screen Mirroring`, `Spotlight`, etc.)
+- **A2** Visual Drag-and-Drop Layout Editor (writes `TrailingItemPreferredPositions`, zero cursor hijacking)
+- **A3** Third **Always Hidden** section (hidden from both top bar and Barwise Bar; revealed via `⌥`-click or Settings)
+- **A4** **Inline Expand** reveal mode (configurable per display alongside Barwise Bar)
+- **A5** **Two-way ⌘-Drag Direct-to-Drawer** (⌘-drag down reveals dual drop pills `Hidden` / `Always Hidden`; drag out of Barwise Bar via custom pointer tracking or right-click returns item to chosen bar position without triggering Mission Control)
+- **A6** **New App Default Rule** (newly launched menu bar apps default to `Visible` or auto-tuck into `Hidden`)
+- **A7** **Show While Frontmost** per app (500ms Rust dwell debounce to prevent `⌘-Tab` thrashing)
+- **A8** Clean restore on quit + Rust atomic crash-recovery WAL journal + "Restore All" panic button
+
+### Toggleable Secondary Bar ("Barwise Bar")
+- **B1** Non-activating Liquid Glass floating `NSPanel` with multi-row wrap
+- **B2** Summon triggers: click anchor icon, hover anchor icon (with delay), global hotkey
+- **B3** Auto-hide strategies: outside click/`Esc`, pointer leaves, delayed timer, or manual toggle
+- **B4** Positioning: under Barwise icon, centered under notch, right edge, or at cursor
+- **B5** Seamless invocation: AX Menu Mirroring (zero top-bar flicker) + transient-reveal popover / `MenuBarExtra(.window)` fallback
+- **B6** **Click or Hover Empty Menu Bar Space** (independent opt-in toggles, both OFF by default, following display reveal mode, guarded by Rust hover/click permission latch)
+- **B9** Adjustable icon size, spacing, and app-name tooltips/labels (crisp app icons + SF Symbols)
+
+### Menu Bar Visual Customization
+- **C1** Bar shapes: `Full Width`, `Rounded`, `Split / Paired Pills`
+- **C2** Fills & materials: `Liquid Glass` (opacity + tint), `Solid Color` (including Notch Stealth Black), `Linear Gradient`
+- **C3** Details: border stroke, drop shadow, corner radius, horizontal/vertical insets
+- **C4** Separate Light Mode & Dark Mode styles
+- **C5** Independent Barwise Bar styling (*Match Menu Bar* or *Custom Theme*)
+- **C6** **6 Built-in Curated Presets + Custom Saved Themes** (appearance-only, quick-switchable from right-click menu)
+- **C8** Auto-hide overlays in full-screen apps + multi-display / Spaces awareness
+
+### Focused Power-User Utilities
+- **D1** **Quick Keyboard Search** (standalone compact Liquid Glass palette via global hotkey, Rust `nucleo-matcher` fuzzy search across `Visible` + `Hidden` + `Always Hidden` with section badges, `↑`/`↓` + `Return` invokes real menu/popover)
+- **D3** **Presentation / Clean Mode** (manual menu + hotkey toggle, plus optional Auto-Presentation toggle OFF by default for display mirroring / macOS Screen Sharing; overrides `Show While Frontmost` and suppresses hover)
+- **D5** **Schema-Versioned JSON Export / Import** (`.barwise.json` with *Full Config* or *Themes Only* import choice; safely preserves unknown/uninstalled apps)
+- **D6** Launch at Login (`SMAppService`) & "Pause Barwise" toggle
+
+---
+
+## Phase 0 — Environment, Test Harness, Scaffolding & VM Smoke Test
+
+**Goal:** Prove the Host-Build → UniFFI → Fast Test Runner → `Barwise.app` → macOS 27 UTM VM pipeline end-to-end before writing feature logic.
+
+- [x] **0.1 Rust Workspace, UniFFI & Test Harness**
+  - Create `rust/Cargo.toml` and `rust/barwise-core` (`staticlib` + `cdylib` for `uniffi-bindgen`) with `#![forbid(unsafe_code)]`, `thiserror`, `serde`, `proptest` (dev-dependency).
+  - Export minimal health-check UniFFI API (`core_version()`, `BarwiseError`).
+  - Verify `cargo clippy --all-targets -- -D warnings` and `cargo test` run cleanly in < 1s.
+- [x] **0.2 Pure SwiftPM Package, Virtual-Clock Test Harness & UniFFI Contract Tests**
+  - Create `macos/Package.swift` linking `libbarwise_core.a` + `CBarwiseCoreFFI` + `BarwiseCoreBindings` with Swift 6 strict concurrency enabled.
+  - Create minimal `Barwise` app target (`LSUIElement = true`, single `NSStatusItem` anchor icon) and `BarwiseTests` (Swift Testing) with `MockClock` + UniFFI round-trip contract test.
+- [x] **0.3 Build, Test & Packaging Scripts**
+  - `scripts/build-rust.sh` (`aarch64-apple-darwin` build + UniFFI Swift/C generation).
+  - `scripts/test-all.sh` (fast Tier 1 + Tier 2 gate: Rust clippy + `cargo test` + Swift build + `swift test`, target < 5–8s).
+  - `scripts/bundle-app.sh` (assemble `build/Barwise.app` with `Info.plist`, `LSMinimumSystemVersion = 27.0`, `LSUIElement = true`, pinned designated requirement `identifier "com.barwise.app"`).
+  - `scripts/deploy-vm.sh` (manual output instructions by default; optional `local.env` hooks for future VirtioFS or SSH transfer; **never executes on host**).
+- [x] **0.4 Phase 0 VM Smoke Test (Empirical Validation)**
+  - Copy `build/Barwise.app` into VM `/Applications/Barwise.app` and verify clean launch + UniFFI call.
+  - Verify `NSOpenPanel` + security-scoped bookmark access to `group.com.apple.controlcenter.plist` and `com.apple.MenuBar.plist`; capture sanitized fixture structure.
+  - Empirically measure exact `CGWindowLevel` for an overlay window sitting cleanly behind `MenuBarAgent` text/icons across Spaces.
+  - Record verified facts in `docs/learnings.md` (`[Verified in VM]`).
+
+**Exit Criteria:** `scripts/test-all.sh` passes in < 5–8s; `scripts/bundle-app.sh` produces a stably signed `build/Barwise.app`; Phase 0 VM smoke test observations logged in `docs/learnings.md`.
+
+---
+
+## Phase 1 — Rust Core (`barwise-core`), Safe Hiding Engine & Core State Machines
+
+**Goal:** Bulletproof, crash-safe hiding, revealing, cursor-free ordering, Presentation Mode, and Show While Frontmost on macOS 27.
+
+- [ ] **1.1 Rust Binary Plist Codec (`barwise-core::plist_store`)**
+  - Surgical read/patch of `trackedApplications` (`isAllowed` only, preserving unknown fields verbatim; supporting direct bundles, `adhocBinary`, and LoginItem helper `menuItemLocations`).
+  - Read/patch of `TrailingItemPreferredPositions`.
+  - Unit tests with real binary plist fixtures + bounded `proptest` verifying lossless preservation of unrelated entries/fields.
+- [ ] **1.2 Rust Layout, Sections & Deterministic State Machines (`barwise-core::layout`, `barwise-core::state`)**
+  - 3-Section Unified Model (`Visible`, `Hidden`, `AlwaysHidden`), per-display reveal mode (`BarwiseBar` vs. `InlineExpand`), and New App Default rule (`A6`).
+  - Midpoint position solver (`A2`) + anti-thrashing move budget.
+  - Deterministic state machines for:
+    - **Presentation Mode (`D3`)** overriding `Show While Frontmost` and hover triggers.
+    - **Show While Frontmost (`A7`)** with 500ms dwell debounce.
+    - **Hover / Click Permission Latch (`B6`)** ensuring click-reveal and hover-reveal never conflict.
+  - Bounded `proptest` transition invariants ensuring no illegal/stuck visibility states.
+- [ ] **1.3 Rust Atomic Crash-Recovery Journal (`barwise-core::journal`)**
+  - Atomic write-ahead log (`fsync` + rename) recording original app `isAllowed` and `com.apple.controlcenter` values prior to mutation.
+  - Fault-injection unit + property tests (simulated partial writes, crashes, already-disabled user switches preserved untouched).
+- [ ] **1.4 Swift `VisibilityBackend`, `AccessibilityBridge` & Coordinators**
+  - Protocol-injected `SystemSwitchVisibilityBackend` (`CFPreferencesAppSynchronize` + file-path CFPreferences + system keys), `FileAccessManager` (`NSOpenPanel` + bookmarks), `AccessibilityBridge` (`AXExtrasMenuBar`, `AXLayoutChanged` on `MenuBarAgent`, `DispatchSourceProcess` restart watcher).
+  - `VisibilityCoordinator`, `PresentationCoordinator` (manual + optional auto-detect for display mirroring / macOS Screen Sharing), and `FrontmostAppCoordinator` (debounced via virtual `Clock`).
+  - Clean-quit restoration (`applicationWillTerminate`, `SIGTERM`, `SIGINT`) + launch-time crash recovery.
+  - Host Swift Testing suite covering all coordinators with protocol mocks and virtual clock (0ms waits).
+- [ ] **1.5 `FakeItems` Fixture App & VM Verification**
+  - Build `FakeItems` test fixture (static menu, dynamic `menuNeedsUpdate` menu, popover, SwiftUI `MenuBarExtra(.window)`).
+  - Verify hide/reveal (`Barwise Bar` & `Inline Expand`), `Always Hidden`, reorder, `Show While Frontmost`, `Presentation Mode`, and `kill -9` crash recovery in the macOS 27 VM.
+
+**Exit Criteria:** `scripts/test-all.sh` green (< 5–8s); items hide, reveal, reorder, and survive crashes in VM with Clock → Notification Center, Focus, and privacy indicators untouched.
+
+---
+
+## Phase 2 — Barwise Bar, ⌘-Drag Direct-to-Drawer & Quick Keyboard Search
+
+**Goal:** Instant, flicker-free access to tucked-away items via Barwise Bar, empty-space triggers, direct two-way ⌘-drag, and fuzzy keyboard search.
+
+- [ ] **2.1 Non-Activating Barwise Bar (`SecondaryBarPanelController` + `BarwiseBarView`)**
+  - Borderless, non-activating Liquid Glass `NSPanel` at `.popUpMenu` level with multi-row wrapping, configurable icon size/spacing/tooltips, positioning (`Under Icon`, `Under Notch`, `Right Edge`, `At Cursor`), triggers (`Click`, `Hover` with delay, `Global Hotkey`), and auto-hide modes.
+  - `⌥`-click / shortcut support to include `Always Hidden` items (`A3`).
+- [ ] **2.2 Seamless Item Invocation (`B5`)**
+  - Primary: **AX Menu Mirroring** (`AXExtrasMenuBar` → `AXMenu` triggering `menuNeedsUpdate` → native `NSMenu` under clicked icon → `AXPress`, zero top-bar flicker).
+  - Fallback: Transient reveal + HID-sourced click for popovers and `MenuBarExtra(.window)`, using Rust `barwise-core::geometry` to filter `< 4×4` pt / `< 0.05` opacity utility overlays and unwrap symmetric padded menu wrapper frames.
+- [ ] **2.3 Empty Menu Bar Space Hover & Click (`B6`)**
+  - Passive `CGEventTap` + cached AX bounds lookup (rebuilt on `AXLayoutChanged`, excluding app menus, status items, notch, and full-screen hidden bars) driven by the Rust hover/click latch.
+  - Independent opt-in toggles (both OFF by default), routing to the display's reveal mode (`Barwise Bar` or `Inline Expand`).
+- [ ] **2.4 Two-Way ⌘-Drag Direct-to-Drawer (`A5`)**
+  - Drag-in: Global `⌘`-mouse-down monitor in menu bar → drop panel beneath anchor icon showing `Hidden` and `Always Hidden` pills → reads dragged item (with drag-image window fallback) → waits ~50ms after drop before flipping switch.
+  - Drag-out: Custom pointer-tracked drag from Barwise Bar onto the menu bar (never `NSDraggingSession`, preventing Mission Control activation) with insertion marker → writes midpoint to `TrailingItemPreferredPositions` and switches item back on; plus right-click context menu.
+- [ ] **2.5 Quick Keyboard Search (`D1`)**
+  - Rust `barwise-core::search` powered by `nucleo-matcher` (fuzzy matching across `Visible` + `Hidden` + `Always Hidden` with unit + benchmark tests).
+  - Standalone compact Liquid Glass search palette (`SearchPaletteController`) triggered by global hotkey: live ranking, section badges, `↑`/`↓` + `Return` invokes real menu/popover, `Esc` dismisses.
+- [ ] **2.6 Host Tests & VM Verification**
+  - Virtual-clock Swift tests for `SecondaryBarCoordinator`, `HoverClickController`, `DragDropCoordinator`, `SearchCoordinator`; Rust unit + property tests for `geometry` and `search`.
+  - VM verification with `FakeItems` + real apps across static menus, dynamic menus, popovers, ⌘-drag in/out, empty-space triggers, and Quick Search.
+
+**Exit Criteria:** All interactions work smoothly with zero focus theft, zero Mission Control misfires, and `scripts/test-all.sh` green in < 5–8s.
+
+---
+
+## Phase 3 — Menu Bar Visual Customization & Presets
+
+**Goal:** Make the macOS 27 menu bar readable, cohesive, and deeply personal—with instant preset switching and independent Barwise Bar styling.
+
+- [ ] **3.1 Rust Theme, Presets & Schema-Versioned Config (`barwise-core::theme`, `barwise-core::config`)**
+  - Shapes: `FullWidth`, `Rounded`, `Split` (notch-aware paired pills).
+  - Fills: `LiquidGlass` (opacity + tint), `SolidColor`, `LinearGradient`.
+  - Details: border width/color, shadow radius/opacity, corner radius, horizontal/vertical insets.
+  - Separate Light Mode & Dark Mode configurations + WCAG contrast/luminance helpers.
+  - Independent Barwise Bar theme (*Match Menu Bar* vs. *Custom Theme*).
+  - **6 Built-in Curated Presets** (`C6`: *Clear Glass*, *Frosted*, *Notch Stealth Black*, *Split Pills*, *Soft Gradient*, *Minimal Hairline*) + user-saved custom themes (appearance-only).
+  - **Schema-Versioned JSON Export / Import (`D5`)** (`.barwise.json`) supporting *Full Config* or *Themes Only* import, strict validation, and graceful handling of uninstalled bundle IDs.
+- [ ] **3.2 AppKit Per-Display Overlay Engine (`MenuBarOverlayController`)**
+  - One click-through overlay `NSWindow` per active display at the Phase 0 VM-verified `CGWindowLevel`.
+  - Reacts to display connect/disconnect, resolution changes, notch geometry, Spaces, Light/Dark changes, and full-screen apps (auto-hides in full-screen).
+  - Quick theme preset switcher in Barwise anchor right-click menu.
+- [ ] **3.3 Host Tests & VM Verification**
+  - Rust unit + property tests for theme validation, contrast math, split-pill geometry, and JSON export/import round-trips (including corrupt/future-version schema error handling).
+  - Swift virtual-clock tests for `OverlayCoordinator` (display/full-screen/appearance transitions).
+  - VM verification across all 3 shapes, 6 presets, Light ↔ Dark mode, Spaces, and full-screen video/apps.
+
+**Exit Criteria:** Flicker-free overlays across Spaces & full-screen apps, instant preset switching, validated JSON export/import, and `scripts/test-all.sh` green.
+
+---
+
+## Phase 4 — Settings UI, Onboarding & v1 Release Hardening
+
+**Goal:** A calm, polished, native macOS 27 daily-driver experience with near-zero runtime errors.
+
+- [ ] **4.1 Guided Onboarding & Permissions Flow**
+  - Step-by-step setup: Accessibility grant + guided 2-file `NSOpenPanel` grant (pre-navigated to each folder with only the target plist enabled) + live verification checklist.
+  - Clear degraded-mode state (warning symbol + actionable menu item) if a permission is revoked.
+- [ ] **4.2 Native SwiftUI Settings Window**
+  - **Layout:** Drag-and-drop editor across `Visible` / `Hidden` / `Always Hidden`, per-app `Show While Frontmost` toggle, New App Default rule, per-display reveal mode (`Barwise Bar` vs. `Inline Expand`), search filter.
+  - **Barwise Bar & Triggers:** Click/hover/hotkey settings, positioning, auto-hide strategy, icon size/spacing, Empty Menu Bar Space toggles (`B6`), Quick Search hotkey (`D1`), Presentation Mode hotkey & optional auto-detect toggle (`D3`).
+  - **Appearance:** Live Styling Studio (shapes, fills, Light/Dark tabs, 6 presets + custom themes, independent Barwise Bar theme).
+  - **General & Backup:** Launch at Login (`SMAppService`), Pause Barwise, Export/Import `.barwise.json` (`Full Config` / `Themes Only`), Emergency "Restore All Menu Bar Items" button, Diagnostic Log export.
+- [ ] **4.3 Full VM Regression & Hardening Pass**
+  - Test sleep/wake, screen lock/unlock, `MenuBarAgent` restart, `kill -9` crash recovery, rebuild/reinstall with pinned signing identity, and `.barwise.json` round-trip restore in the macOS 27 VM.
+  - Finalize `README.md` and release packaging verification.
+
+---
+
+## Post-v1 Backlog (Explicitly Deferred)
+
+- Optional `ScreenCaptureKit` Retina strip capture + Rust `glyph` cropping/template-inversion pipeline (for users who opt into real menu bar icon previews).
+- Custom anchor icon picker & hidden-item counter badge.
+- Liquid Glass shape-merge animation.
+- Contextual layout profiles & conditional hardware/network triggers.
+- Alternative `VisibilityBackend` fallback if a future macOS 27.x / 28 update changes system plist mechanics.

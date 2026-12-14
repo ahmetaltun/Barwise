@@ -1,0 +1,46 @@
+# macOS / Finder
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Rust
+/rust/target/
+**/*.rs.bk
+
+# SwiftPM / Xcode
+/macos/.build/
+/macos/.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+*.dSYM/
+*.dSYM
+
+# Build & Packaging Outputs
+/build/
+/dist/
+*.dmg
+*.zip
+*.app/
+
+# Generated UniFFI artifacts (regenerated via scripts/build-rust.sh)
+/macos/Artifacts/
+/macos/Sources/BarwiseCoreBindings/*.swift
+/macos/Sources/CBarwiseCoreFFI/*.h
+/macos/Sources/CBarwiseCoreFFI/*.modulemap
+
+# Local environment / signing overrides (never commit secrets or local VM paths)
+local.env
+local.mk
+*.p12
+*.cer
+*.mobileprovision
+
+# Logs & temporary files
+*.log
+/tmp/
+
+# Graphify
+graphify-out/
+
