@@ -729,11 +729,22 @@ public struct CoreBridge: Sendable {
         BarwiseCoreBindings.contrastRatio(foreground: foreground, background: background)
     }
 
+    public func foregroundVeilOpacity(_ foregroundContrast: Double) -> Double {
+        BarwiseCoreBindings.foregroundVeilOpacity(foregroundContrast: foregroundContrast)
+    }
+
     public func evaluateMenuBarContrast(
         style: MenuBarStyle,
         isDarkMode: Bool
     ) -> ContrastEvaluation {
         BarwiseCoreBindings.evaluateMenuBarContrast(style: style, isDarkMode: isDarkMode)
+    }
+
+    public func evaluateBarwiseBarContrast(
+        style: BarwiseBarStyle,
+        isDarkMode: Bool
+    ) -> ContrastEvaluation {
+        BarwiseCoreBindings.evaluateBarwiseBarContrast(style: style, isDarkMode: isDarkMode)
     }
 
     public func computeMenuBarOverlayLayout(

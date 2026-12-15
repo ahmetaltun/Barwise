@@ -114,8 +114,15 @@ def verify(dmg,layout=None,capture=None,source_app=None):
     finally:
         detach_target=str(root) if root else (devices[-1] if devices else None)
         if detach_target:
-            detached=command(['hdiutil','detach',detach_target],timeout=120)
-            result['detached']='PASS' if detached.returncode==0 else 'FAIL'
+            import time
+            detached=None
+            for attempt in range(3):
+                cmd_args=['hdiutil','detach',detach_target] if attempt<2 else ['hdiutil','detach','-force',detach_target]
+                detached=command(cmd_args,timeout=120)
+                if detached.returncode==0:
+                    break
+                time.sleep(2.0)
+            result['detached']='PASS' if (detached and detached.returncode==0) else 'FAIL'
         else:result['detached']='NOT_CHECKED'
     return result
 

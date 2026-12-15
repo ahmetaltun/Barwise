@@ -29,10 +29,26 @@ pub const PRESET_MINIMAL_HAIRLINE_ID: &str = "builtin-minimal-hairline";
 pub const SPLIT_PILL_MIN_CENTER_GAP_PT: f64 = 16.0;
 /// Minimum width (in points) for each Split Pill.
 pub const SPLIT_PILL_MIN_WIDTH_PT: f64 = 72.0;
+/// Minimum allowed foreground contrast/brightness (`45%`) so menu bar text can never be blacked out.
+pub const MIN_FOREGROUND_CONTRAST: f64 = 0.45;
+/// Maximum allowed foreground contrast/brightness (`100%`, native full brightness).
+pub const MAX_FOREGROUND_CONTRAST: f64 = 1.0;
+/// Minimum allowed icon opacity (`45%`) inside the floating Barwise Bar.
+pub const MIN_BAR_ICON_OPACITY: f64 = 0.45;
+/// Maximum allowed icon opacity (`100%`, full brightness) inside the floating Barwise Bar.
+pub const MAX_BAR_ICON_OPACITY: f64 = 1.0;
 /// Horizontal breathing padding (in points) around AX menu/status content in Split Pills.
 const SPLIT_PILL_CONTENT_PADDING_PT: f64 = 10.0;
 /// Margin (in points) maintained between a Split Pill and a hardware notch.
 const SPLIT_PILL_NOTCH_CLEARANCE_PT: f64 = 6.0;
+
+fn default_foreground_contrast() -> f64 {
+    MAX_FOREGROUND_CONTRAST
+}
+
+fn default_bar_icon_opacity() -> f64 {
+    MAX_BAR_ICON_OPACITY
+}
 
 /// sRGB color with alpha channel in `[0.0, 1.0]`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, uniffi::Record)]
@@ -152,6 +168,10 @@ pub struct MenuBarStyle {
     pub corner_radius_pt: f64,
     pub horizontal_inset_pt: f64,
     pub vertical_inset_pt: f64,
+    /// Foreground text/icon contrast brightness in `[0.45, 1.0]` (`1.0` = full native brightness,
+    /// lower values apply a click-through `layer = 25` softening veil matching the bar fill).
+    #[serde(default = "default_foreground_contrast")]
+    pub foreground_contrast: f64,
 }
 
 impl MenuBarStyle {
@@ -184,6 +204,12 @@ impl MenuBarStyle {
             10.0,
             &format!("{field}.vertical_inset_pt"),
         )?;
+        validate_range(
+            self.foreground_contrast,
+            MIN_FOREGROUND_CONTRAST,
+            MAX_FOREGROUND_CONTRAST,
+            &format!("{field}.foreground_contrast"),
+        )?;
         Ok(())
     }
 }
@@ -197,6 +223,15 @@ pub struct BarwiseBarStyle {
     pub shadow_radius_pt: f64,
     pub shadow_opacity: f64,
     pub corner_radius_pt: f64,
+    /// Foreground text, separator, and template-symbol brightness in `[0.45, 1.0]` (`1.0` = native).
+    #[serde(default = "default_foreground_contrast")]
+    pub foreground_contrast: f64,
+    /// Optional custom foreground text/symbol color (`None` = automatic high-contrast Light/Dark).
+    #[serde(default)]
+    pub text_color: Option<RgbaColor>,
+    /// Icon brightness/opacity multiplier in `[0.45, 1.0]` (`1.0` = full brightness).
+    #[serde(default = "default_bar_icon_opacity")]
+    pub icon_opacity: f64,
 }
 
 impl BarwiseBarStyle {
@@ -217,6 +252,21 @@ impl BarwiseBarStyle {
             28.0,
             &format!("{field}.corner_radius_pt"),
         )?;
+        validate_range(
+            self.foreground_contrast,
+            MIN_FOREGROUND_CONTRAST,
+            MAX_FOREGROUND_CONTRAST,
+            &format!("{field}.foreground_contrast"),
+        )?;
+        if let Some(text_color) = &self.text_color {
+            text_color.validate(&format!("{field}.text_color"))?;
+        }
+        validate_range(
+            self.icon_opacity,
+            MIN_BAR_ICON_OPACITY,
+            MAX_BAR_ICON_OPACITY,
+            &format!("{field}.icon_opacity"),
+        )?;
         Ok(())
     }
 
@@ -227,6 +277,11 @@ impl BarwiseBarStyle {
         } else {
             14.0
         };
+        let contrast = safe_clamp(
+            style.foreground_contrast,
+            MIN_FOREGROUND_CONTRAST,
+            MAX_FOREGROUND_CONTRAST,
+        );
         Self {
             fill: style.fill.clone(),
             border_width_pt: style.border_width_pt.max(0.5),
@@ -234,6 +289,9 @@ impl BarwiseBarStyle {
             shadow_radius_pt: style.shadow_radius_pt.max(8.0),
             shadow_opacity: style.shadow_opacity.max(0.22),
             corner_radius_pt: corner,
+            foreground_contrast: contrast,
+            text_color: None,
+            icon_opacity: contrast,
         }
     }
 }
@@ -268,6 +326,9 @@ impl Default for CustomBarwiseBarTheme {
                 shadow_radius_pt: 12.0,
                 shadow_opacity: 0.18,
                 corner_radius_pt: 14.0,
+                foreground_contrast: MAX_FOREGROUND_CONTRAST,
+                text_color: None,
+                icon_opacity: MAX_BAR_ICON_OPACITY,
             },
             dark: BarwiseBarStyle {
                 fill: MenuBarFill::LiquidGlass {
@@ -280,6 +341,9 @@ impl Default for CustomBarwiseBarTheme {
                 shadow_radius_pt: 14.0,
                 shadow_opacity: 0.34,
                 corner_radius_pt: 14.0,
+                foreground_contrast: MAX_FOREGROUND_CONTRAST,
+                text_color: None,
+                icon_opacity: MAX_BAR_ICON_OPACITY,
             },
         }
     }
@@ -487,6 +551,9 @@ pub struct ResolvedBarwiseBarStyle {
     /// When `true`, render stock native macOS Liquid Glass (Match Menu Bar while menu bar styling is Off).
     pub use_native_liquid_glass: bool,
     pub style: BarwiseBarStyle,
+    /// Effective foreground RGBA (already incorporating custom `text_color` or surface-aware auto
+    /// light/dark foreground multiplied by `foreground_contrast`).
+    pub resolved_foreground_color: RgbaColor,
 }
 
 // MARK: - 6 Curated Built-In Presets (C6)
@@ -523,6 +590,7 @@ fn preset_clear_glass() -> MenuBarTheme {
             corner_radius_pt: 10.0,
             horizontal_inset_pt: 6.0,
             vertical_inset_pt: 2.0,
+            foreground_contrast: MAX_FOREGROUND_CONTRAST,
         },
         dark: MenuBarStyle {
             shape: MenuBarShape::Rounded,
@@ -538,6 +606,7 @@ fn preset_clear_glass() -> MenuBarTheme {
             corner_radius_pt: 10.0,
             horizontal_inset_pt: 6.0,
             vertical_inset_pt: 2.0,
+            foreground_contrast: MAX_FOREGROUND_CONTRAST,
         },
     }
 }
@@ -561,6 +630,7 @@ fn preset_frosted() -> MenuBarTheme {
             corner_radius_pt: 0.0,
             horizontal_inset_pt: 0.0,
             vertical_inset_pt: 0.0,
+            foreground_contrast: MAX_FOREGROUND_CONTRAST,
         },
         dark: MenuBarStyle {
             shape: MenuBarShape::FullWidth,
@@ -576,6 +646,7 @@ fn preset_frosted() -> MenuBarTheme {
             corner_radius_pt: 0.0,
             horizontal_inset_pt: 0.0,
             vertical_inset_pt: 0.0,
+            foreground_contrast: MAX_FOREGROUND_CONTRAST,
         },
     }
 }
@@ -593,6 +664,7 @@ fn preset_notch_stealth_black() -> MenuBarTheme {
         corner_radius_pt: 0.0,
         horizontal_inset_pt: 0.0,
         vertical_inset_pt: 0.0,
+        foreground_contrast: MAX_FOREGROUND_CONTRAST,
     };
     MenuBarTheme {
         id: PRESET_NOTCH_STEALTH_BLACK_ID.to_string(),
@@ -622,6 +694,7 @@ fn preset_split_pills() -> MenuBarTheme {
             corner_radius_pt: 11.0,
             horizontal_inset_pt: 6.0,
             vertical_inset_pt: 2.0,
+            foreground_contrast: MAX_FOREGROUND_CONTRAST,
         },
         dark: MenuBarStyle {
             shape: MenuBarShape::Split,
@@ -637,6 +710,7 @@ fn preset_split_pills() -> MenuBarTheme {
             corner_radius_pt: 11.0,
             horizontal_inset_pt: 6.0,
             vertical_inset_pt: 2.0,
+            foreground_contrast: MAX_FOREGROUND_CONTRAST,
         },
     }
 }
@@ -660,6 +734,7 @@ fn preset_soft_gradient() -> MenuBarTheme {
             corner_radius_pt: 10.0,
             horizontal_inset_pt: 6.0,
             vertical_inset_pt: 2.0,
+            foreground_contrast: MAX_FOREGROUND_CONTRAST,
         },
         dark: MenuBarStyle {
             shape: MenuBarShape::Rounded,
@@ -675,6 +750,7 @@ fn preset_soft_gradient() -> MenuBarTheme {
             corner_radius_pt: 10.0,
             horizontal_inset_pt: 6.0,
             vertical_inset_pt: 2.0,
+            foreground_contrast: MAX_FOREGROUND_CONTRAST,
         },
     }
 }
@@ -698,6 +774,7 @@ fn preset_minimal_hairline() -> MenuBarTheme {
             corner_radius_pt: 0.0,
             horizontal_inset_pt: 0.0,
             vertical_inset_pt: 0.0,
+            foreground_contrast: MAX_FOREGROUND_CONTRAST,
         },
         dark: MenuBarStyle {
             shape: MenuBarShape::FullWidth,
@@ -713,6 +790,7 @@ fn preset_minimal_hairline() -> MenuBarTheme {
             corner_radius_pt: 0.0,
             horizontal_inset_pt: 0.0,
             vertical_inset_pt: 0.0,
+            foreground_contrast: MAX_FOREGROUND_CONTRAST,
         },
     }
 }
@@ -746,9 +824,23 @@ pub fn contrast_ratio(foreground: RgbaColor, background: RgbaColor) -> f64 {
     (lighter + 0.05) / (darker + 0.05)
 }
 
-/// Evaluates expected menu bar icon/label readability against `style` in Light or Dark mode.
+/// Returns the `layer = 25` softening veil opacity in `[0.0, 0.55]` for a given
+/// `foreground_contrast` in `[0.45, 1.0]`. Returns `0.0` at native full brightness (`>= 0.999`).
 #[uniffi::export]
-pub fn evaluate_menu_bar_contrast(style: MenuBarStyle, is_dark_mode: bool) -> ContrastEvaluation {
+pub fn foreground_veil_opacity(foreground_contrast: f64) -> f64 {
+    let clamped = safe_clamp(
+        foreground_contrast,
+        MIN_FOREGROUND_CONTRAST,
+        MAX_FOREGROUND_CONTRAST,
+    );
+    if clamped >= 0.999 {
+        0.0
+    } else {
+        (1.0 - clamped).clamp(0.0, 1.0 - MIN_FOREGROUND_CONTRAST)
+    }
+}
+
+fn effective_fill_background(fill: &MenuBarFill, is_dark_mode: bool) -> RgbaColor {
     // Representative neutral desktop wallpaper baseline for translucent fills.
     let wallpaper_baseline = if is_dark_mode {
         RgbaColor::new(0.14, 0.16, 0.20, 1.0)
@@ -756,7 +848,7 @@ pub fn evaluate_menu_bar_contrast(style: MenuBarStyle, is_dark_mode: bool) -> Co
         RgbaColor::new(0.86, 0.88, 0.92, 1.0)
     };
 
-    let effective_background = match &style.fill {
+    match fill {
         MenuBarFill::SolidColor { color } => color.composite_over(wallpaper_baseline),
         MenuBarFill::LinearGradient {
             start_color,
@@ -795,33 +887,123 @@ pub fn evaluate_menu_bar_contrast(style: MenuBarStyle, is_dark_mode: bool) -> Co
                 after_glass
             }
         }
-    };
+    }
+}
 
-    // macOS switches menu bar foreground glyphs dynamically based on wallpaper/mode luminance.
+fn auto_foreground_for_background(effective_background: RgbaColor, is_dark_mode: bool) -> RgbaColor {
     let bg_lum = relative_luminance(effective_background);
-    let assumed_foreground = if is_dark_mode || bg_lum < 0.35 {
+    if is_dark_mode || bg_lum < 0.35 {
         RgbaColor::new(1.0, 1.0, 1.0, 1.0)
     } else {
         RgbaColor::new(0.08, 0.08, 0.10, 1.0)
+    }
+}
+
+fn resolve_barwise_bar_foreground_rgba(style: &BarwiseBarStyle, is_dark_mode: bool) -> RgbaColor {
+    let contrast = safe_clamp(
+        style.foreground_contrast,
+        MIN_FOREGROUND_CONTRAST,
+        MAX_FOREGROUND_CONTRAST,
+    );
+    let base = match style.text_color {
+        Some(custom) => custom,
+        None => {
+            let effective_bg = effective_fill_background(&style.fill, is_dark_mode);
+            let bg_lum = relative_luminance(effective_bg);
+            // For the floating bar, decide purely from surface luminance so a dark custom/stealth
+            // bar in Light Mode gets readable light foreground (and a light bar in Dark Mode gets dark).
+            if bg_lum < 0.35 {
+                RgbaColor::new(1.0, 1.0, 1.0, 1.0)
+            } else {
+                RgbaColor::new(0.08, 0.08, 0.10, 1.0)
+            }
+        }
+    };
+    RgbaColor::new(base.r, base.g, base.b, (base.a * contrast).clamp(0.0, 1.0))
+}
+
+/// Evaluates expected menu bar icon/label readability against `style` in Light or Dark mode,
+/// including any active `layer = 25` foreground contrast softening veil.
+#[uniffi::export]
+pub fn evaluate_menu_bar_contrast(style: MenuBarStyle, is_dark_mode: bool) -> ContrastEvaluation {
+    let base_background = effective_fill_background(&style.fill, is_dark_mode);
+    // macOS switches menu bar foreground glyphs dynamically based on wallpaper/mode luminance.
+    let raw_foreground = auto_foreground_for_background(base_background, is_dark_mode);
+
+    let veil_alpha = foreground_veil_opacity(style.foreground_contrast);
+    let (effective_background, assumed_foreground) = if veil_alpha > 0.001 {
+        let veil_rgb = match &style.fill {
+            MenuBarFill::SolidColor { .. } | MenuBarFill::LinearGradient { .. } => base_background,
+            MenuBarFill::LiquidGlass { tint, tint_opacity, .. } => {
+                let neutral = if is_dark_mode || relative_luminance(base_background) < 0.35 {
+                    RgbaColor::new(0.06, 0.07, 0.09, 1.0)
+                } else {
+                    RgbaColor::new(0.96, 0.97, 0.98, 1.0)
+                };
+                if let Some(tint_color) = tint {
+                    RgbaColor::new(
+                        tint_color.r,
+                        tint_color.g,
+                        tint_color.b,
+                        (tint_color.a * tint_opacity * 0.5).clamp(0.0, 0.5),
+                    )
+                    .composite_over(neutral)
+                } else {
+                    neutral
+                }
+            }
+        };
+        let veil = RgbaColor::new(veil_rgb.r, veil_rgb.g, veil_rgb.b, veil_alpha);
+        let eff_bg = match &style.fill {
+            // Solid/gradient fill composited over itself leaves background color unchanged.
+            MenuBarFill::SolidColor { .. } | MenuBarFill::LinearGradient { .. } => base_background,
+            MenuBarFill::LiquidGlass { .. } => veil.composite_over(base_background),
+        };
+        let eff_fg = veil.composite_over(raw_foreground);
+        (eff_bg, eff_fg)
+    } else {
+        (base_background, raw_foreground)
     };
 
     let ratio = contrast_ratio(assumed_foreground, effective_background);
+    let contrast_pct = (safe_clamp(
+        style.foreground_contrast,
+        MIN_FOREGROUND_CONTRAST,
+        MAX_FOREGROUND_CONTRAST,
+    ) * 100.0)
+        .round() as i32;
+    let softened = veil_alpha > 0.001;
+
     let (rating, advisory) = if ratio >= 7.0 {
         (
             ContrastRating::Aaa,
-            format!("WCAG AAA ({ratio:.1}:1) — crisp menu bar readability."),
+            if softened {
+                format!("WCAG AAA ({ratio:.1}:1) — softened foreground ({contrast_pct}%), crisp readability.")
+            } else {
+                format!("WCAG AAA ({ratio:.1}:1) — crisp menu bar readability.")
+            },
         )
     } else if ratio >= 4.5 {
         (
             ContrastRating::Aa,
-            format!("WCAG AA ({ratio:.1}:1) — clear menu bar readability."),
+            if softened {
+                format!("WCAG AA ({ratio:.1}:1) — softened foreground ({contrast_pct}%), clear readability.")
+            } else {
+                format!("WCAG AA ({ratio:.1}:1) — clear menu bar readability.")
+            },
         )
     } else {
         (
             ContrastRating::LowContrast,
-            format!(
-                "Low contrast ({ratio:.1}:1) — consider increasing opacity or choosing a darker/lighter tint."
-            ),
+            if softened {
+                format!(
+                    "Low contrast ({ratio:.1}:1) — raise Foreground Brightness above {contrast_pct}% or adjust fill."
+                )
+            } else {
+                format!(
+                    "Low contrast ({ratio:.1}:1) — consider increasing opacity or choosing a darker/lighter tint."
+                )
+            },
         )
     };
 
@@ -830,6 +1012,46 @@ pub fn evaluate_menu_bar_contrast(style: MenuBarStyle, is_dark_mode: bool) -> Co
         rating,
         effective_background,
         assumed_foreground,
+        advisory,
+    }
+}
+
+/// Evaluates WCAG readability of the floating Barwise Bar foreground (`text_color` +
+/// `foreground_contrast`) against its resolved surface fill.
+#[uniffi::export]
+pub fn evaluate_barwise_bar_contrast(
+    style: BarwiseBarStyle,
+    is_dark_mode: bool,
+) -> ContrastEvaluation {
+    let effective_background = effective_fill_background(&style.fill, is_dark_mode);
+    let fg_rgba = resolve_barwise_bar_foreground_rgba(&style, is_dark_mode);
+    let perceived_foreground = fg_rgba.composite_over(effective_background);
+    let ratio = contrast_ratio(perceived_foreground, effective_background);
+
+    let (rating, advisory) = if ratio >= 7.0 {
+        (
+            ContrastRating::Aaa,
+            format!("WCAG AAA ({ratio:.1}:1) — crisp floating bar readability."),
+        )
+    } else if ratio >= 4.5 {
+        (
+            ContrastRating::Aa,
+            format!("WCAG AA ({ratio:.1}:1) — clear floating bar readability."),
+        )
+    } else {
+        (
+            ContrastRating::LowContrast,
+            format!(
+                "Low contrast ({ratio:.1}:1) — adjust text color or brightness for clearer labels."
+            ),
+        )
+    };
+
+    ContrastEvaluation {
+        contrast_ratio: ratio,
+        rating,
+        effective_background,
+        assumed_foreground: perceived_foreground,
         advisory,
     }
 }
@@ -1071,9 +1293,11 @@ pub fn resolve_active_barwise_bar_style(
             } else {
                 config.custom_barwise_bar_theme.light
             };
+            let resolved_foreground_color = resolve_barwise_bar_foreground_rgba(&style, is_dark_mode);
             ResolvedBarwiseBarStyle {
                 use_native_liquid_glass: false,
                 style,
+                resolved_foreground_color,
             }
         }
         BarwiseBarThemeMode::MatchMenuBar => {
@@ -1084,15 +1308,22 @@ pub fn resolve_active_barwise_bar_style(
                 } else {
                     fallback.light
                 };
+                let resolved_foreground_color =
+                    resolve_barwise_bar_foreground_rgba(&style, is_dark_mode);
                 ResolvedBarwiseBarStyle {
                     use_native_liquid_glass: true,
                     style,
+                    resolved_foreground_color,
                 }
             } else {
                 let active_bar_style = resolve_active_menu_bar_style(config, is_dark_mode);
+                let style = BarwiseBarStyle::from_menu_bar_style(&active_bar_style);
+                let resolved_foreground_color =
+                    resolve_barwise_bar_foreground_rgba(&style, is_dark_mode);
                 ResolvedBarwiseBarStyle {
                     use_native_liquid_glass: false,
-                    style: BarwiseBarStyle::from_menu_bar_style(&active_bar_style),
+                    style,
+                    resolved_foreground_color,
                 }
             }
         }
@@ -1704,5 +1935,156 @@ mod tests {
             Some("Nope".to_string()),
         );
         assert!(matches!(protected_err, Err(BarwiseError::ProtectedTarget { .. })));
+    }
+
+    #[test]
+    fn foreground_contrast_softens_stealth_black_and_validates_bounds() {
+        let mut stealth = preset_notch_stealth_black().dark;
+        assert!((foreground_veil_opacity(1.0) - 0.0).abs() < 1e-9);
+        assert!((foreground_veil_opacity(0.75) - 0.25).abs() < 1e-9);
+
+        stealth.foreground_contrast = 0.75;
+        assert!(stealth.validate("stealth").is_ok());
+        let eval_75 = evaluate_menu_bar_contrast(stealth.clone(), true);
+        assert_eq!(eval_75.rating, ContrastRating::Aaa);
+        assert!(eval_75.contrast_ratio > 10.5 && eval_75.contrast_ratio < 12.0);
+        assert!((eval_75.assumed_foreground.r - 0.75).abs() < 1e-6);
+        assert!(eval_75.advisory.contains("75%"));
+
+        stealth.foreground_contrast = 0.50;
+        let eval_50 = evaluate_menu_bar_contrast(stealth.clone(), true);
+        assert_eq!(eval_50.rating, ContrastRating::Aa);
+        assert!(eval_50.contrast_ratio >= 5.0 && eval_50.contrast_ratio < 6.0);
+
+        stealth.foreground_contrast = MIN_FOREGROUND_CONTRAST;
+        let eval_min = evaluate_menu_bar_contrast(stealth.clone(), true);
+        assert_eq!(eval_min.rating, ContrastRating::LowContrast);
+        assert!(eval_min.contrast_ratio >= 4.2 && eval_min.contrast_ratio < 4.5);
+        assert!(eval_min.advisory.contains("raise Foreground Brightness"));
+
+        // Out-of-bounds contrast must fail validation.
+        stealth.foreground_contrast = 0.20;
+        assert!(matches!(
+            stealth.validate("stealth"),
+            Err(BarwiseError::InvalidInput { .. })
+        ));
+        stealth.foreground_contrast = 1.10;
+        assert!(matches!(
+            stealth.validate("stealth"),
+            Err(BarwiseError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn barwise_bar_inherits_foreground_contrast_and_evaluates_custom_text_color() {
+        let mut cfg = appearance_select_theme(
+            default_appearance_config(),
+            PRESET_NOTCH_STEALTH_BLACK_ID.to_string(),
+            true,
+        )
+        .expect("select stealth");
+        let mut dark = resolve_active_menu_bar_style(cfg.clone(), true);
+        dark.foreground_contrast = 0.70;
+        cfg = appearance_update_active_style(cfg, true, dark).expect("update active style");
+
+        // In MatchMenuBar mode, Barwise Bar automatically inherits foreground_contrast + icon_opacity.
+        let matched = resolve_active_barwise_bar_style(cfg.clone(), true);
+        assert!(!matched.use_native_liquid_glass);
+        assert!((matched.style.foreground_contrast - 0.70).abs() < 1e-6);
+        assert!((matched.style.icon_opacity - 0.70).abs() < 1e-6);
+        assert!((matched.resolved_foreground_color.a - 0.70).abs() < 1e-6);
+
+        // Even in Light Mode, Notch Stealth Black resolves a light foreground for the floating bar!
+        let matched_light_mode = resolve_active_barwise_bar_style(cfg, false);
+        assert!(matched_light_mode.resolved_foreground_color.r > 0.9);
+
+        // Custom text color on black floating bar: soft off-white is AAA, dark gray is LowContrast.
+        let mut custom = CustomBarwiseBarTheme::default().dark;
+        custom.fill = MenuBarFill::SolidColor {
+            color: RgbaColor::new(0.0, 0.0, 0.0, 1.0),
+        };
+        custom.text_color = Some(RgbaColor::new(0.72, 0.74, 0.78, 1.0));
+        custom.foreground_contrast = 1.0;
+        let eval_good = evaluate_barwise_bar_contrast(custom.clone(), true);
+        assert_eq!(eval_good.rating, ContrastRating::Aaa);
+        assert!(eval_good.contrast_ratio > 9.5);
+
+        custom.text_color = Some(RgbaColor::new(0.20, 0.22, 0.25, 1.0));
+        let eval_low = evaluate_barwise_bar_contrast(custom.clone(), true);
+        assert_eq!(eval_low.rating, ContrastRating::LowContrast);
+        assert!(eval_low.contrast_ratio < 4.5);
+
+        // Out-of-bounds icon_opacity fails validation.
+        custom.icon_opacity = 0.10;
+        assert!(matches!(
+            custom.validate("custom"),
+            Err(BarwiseError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn legacy_appearance_json_without_foreground_fields_deserializes_with_defaults() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "menu_bar_styling_enabled": true,
+            "active_theme_id": "builtin-notch-stealth-black",
+            "active_style_override": null,
+            "custom_themes": [
+                {
+                    "id": "custom-legacy",
+                    "name": "Legacy Black",
+                    "is_built_in": false,
+                    "light": {
+                        "shape": "FullWidth",
+                        "fill": { "SolidColor": { "color": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 } } },
+                        "border_width_pt": 0.5,
+                        "border_color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 0.1 },
+                        "shadow_radius_pt": 0.0,
+                        "shadow_opacity": 0.0,
+                        "corner_radius_pt": 0.0,
+                        "horizontal_inset_pt": 0.0,
+                        "vertical_inset_pt": 0.0
+                    },
+                    "dark": {
+                        "shape": "FullWidth",
+                        "fill": { "SolidColor": { "color": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 } } },
+                        "border_width_pt": 0.5,
+                        "border_color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 0.1 },
+                        "shadow_radius_pt": 0.0,
+                        "shadow_opacity": 0.0,
+                        "corner_radius_pt": 0.0,
+                        "horizontal_inset_pt": 0.0,
+                        "vertical_inset_pt": 0.0
+                    }
+                }
+            ],
+            "barwise_bar_theme_mode": "Custom",
+            "custom_barwise_bar_theme": {
+                "light": {
+                    "fill": { "SolidColor": { "color": { "r": 0.95, "g": 0.95, "b": 0.95, "a": 1.0 } } },
+                    "border_width_pt": 1.0,
+                    "border_color": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 0.1 },
+                    "shadow_radius_pt": 8.0,
+                    "shadow_opacity": 0.2,
+                    "corner_radius_pt": 14.0
+                },
+                "dark": {
+                    "fill": { "SolidColor": { "color": { "r": 0.0, "g": 0.0, "b": 0.0, "a": 1.0 } } },
+                    "border_width_pt": 1.0,
+                    "border_color": { "r": 1.0, "g": 1.0, "b": 1.0, "a": 0.1 },
+                    "shadow_radius_pt": 8.0,
+                    "shadow_opacity": 0.3,
+                    "corner_radius_pt": 14.0
+                }
+            }
+        }"#;
+
+        let parsed: AppearanceConfig =
+            serde_json::from_str(legacy_json).expect("legacy json deserializes");
+        assert!(parsed.validate().is_ok());
+        assert!((parsed.custom_themes[0].dark.foreground_contrast - 1.0).abs() < 1e-9);
+        assert!((parsed.custom_barwise_bar_theme.dark.foreground_contrast - 1.0).abs() < 1e-9);
+        assert_eq!(parsed.custom_barwise_bar_theme.dark.text_color, None);
+        assert!((parsed.custom_barwise_bar_theme.dark.icon_opacity - 1.0).abs() < 1e-9);
     }
 }

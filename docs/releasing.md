@@ -74,12 +74,12 @@ Pushing a `vX.Y.Z` tag triggers a single fast `macos-26` (`arm64`) workflow job 
 
 1. Verifies tag `vX.Y.Z` matches `rust/Cargo.toml`, `macos/Resources/Info.plist`, non-empty `SUPublicEDKey`, and all 7 required secrets.
 2. Runs `./scripts/test-all.sh` (Rust clippy + tests, UniFFI sync, SwiftPM `arm64` tests).
-3. Imports `APPLE_CERTIFICATE` into an ephemeral Keychain (deleted in `if: always()`).
+3. Imports `APPLE_CERTIFICATE` and Apple's `DeveloperIDG2CA.cer` intermediate into an ephemeral Keychain (configured with `codesign:` partition access and deleted in `if: always()`).
 4. Builds `build/Barwise.app` with `--distribution`, embeds `Sparkle.framework`, strips unused sandbox XPC services, and signs inside-out with Hardened Runtime + Apple timestamp.
-5. Notarizes and staples `build/Barwise.app` via `xcrun notarytool` + `xcrun stapler`.
-6. Packages `dist/Barwise-X.Y.Z-arm64.dmg` via `./scripts/package-dmg.sh` (preserving `Barwise.app` signature untouched) and verifies structural integrity (`verify_dmg.py`).
+5. Notarizes and staples `build/Barwise.app` via `scripts/notarize-and-staple.sh` (with automatic `notarytool log` diagnostics on failure and 5× `stapler` retry for CDN propagation) and verifies with `spctl`.
+6. Packages `dist/Barwise-X.Y.Z-arm64.dmg` via `scripts/package-dmg.sh` (with 3× retry for transient macOS runner `hdiutil` busy contention and structural verification via `verify_dmg.py`).
 7. Signs, notarizes, staples, and `spctl`-assesses `dist/Barwise-X.Y.Z-arm64.dmg`.
-8. Computes final `dist/SHA256SUMS.txt` and generates `dist/appcast.xml` signed with `sign_update` (`SPARKLE_PRIVATE_KEY`), preserving recent prior release items from `releases/latest/download/appcast.xml`.
+8. Computes final `dist/SHA256SUMS.txt` and generates `dist/appcast.xml` via `scripts/generate-appcast.py --ed-key-env SPARKLE_PRIVATE_KEY` (piped over stdin to `sign_update`, never written to disk), preserving recent prior release items from `releases/latest/download/appcast.xml`.
 9. Publishes GitHub Release `vX.Y.Z` with `Barwise-X.Y.Z-arm64.dmg`, `appcast.xml`, and `SHA256SUMS.txt`.
 
 Sparkle clients automatically check `https://github.com/ahmetaltun/Barwise/releases/latest/download/appcast.xml`, verify the EdDSA signature and Developer ID signature, invoke `performCleanShutdown()` before relaunch, and swap `/Applications/Barwise.app` cleanly.

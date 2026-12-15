@@ -42,7 +42,7 @@ jobs:
           echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           ref: ${{ steps.meta.outputs.tag }}
 
@@ -93,24 +93,25 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust -> target
+          workspaces: rust
 
       - name: Cache SwiftPM build & Sparkle artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: macos/.build
           key: ${{ runner.os }}-spm-${{ hashFiles('macos/Package.swift', 'macos/Package.resolved') }}
           restore-keys: |
             ${{ runner.os }}-spm-
 
-      - name: Set up Python & install DMG packaging tools (Pillow + dmgbuild)
-        uses: actions/setup-python@v5
+      - name: Set up Python (with cached pip wheels)
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           cache: 'pip'
+          cache-dependency-path: scripts/requirements-dmg.txt
 
-      - name: Install Pillow and dmgbuild
-        run: python3 -m pip install --upgrade Pillow dmgbuild
+      - name: Install DMG packaging dependencies (Pillow + dmgbuild)
+        run: python3 -m pip install -r scripts/requirements-dmg.txt
 
       - name: Run host test gate
         run: ./scripts/test-all.sh
@@ -120,23 +121,43 @@ jobs:
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
           KEYCHAIN_PATH="$RUNNER_TEMP/barwise-signing.keychain-db"
           KEYCHAIN_PASS="$(openssl rand -base64 32)"
           CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+          G2_CA_PATH="$RUNNER_TEMP/DeveloperIDG2CA.cer"
 
-          echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          umask 077
+          printf '%s' "$APPLE_CERTIFICATE" | tr -d '\r\n ' | base64 --decode > "$CERT_PATH"
+
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          # Import Apple Developer ID G2 intermediate CA so certificate chain validation never fails
+          if curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" -o "$G2_CA_PATH"; then
+            security import "$G2_CA_PATH" -k "$KEYCHAIN_PATH" -T /usr/bin/codesign >/dev/null 2>&1 || true
+            rm -f "$G2_CA_PATH"
+          fi
+
           security import "$CERT_PATH" \
             -P "$APPLE_CERTIFICATE_PASSWORD" \
             -A -t cert -f pkcs12 \
             -k "$KEYCHAIN_PATH"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
           rm -f "$CERT_PATH"
+
+          echo "Available valid codesigning identities:"
+          security find-identity -v -p codesigning
+          if ! security find-identity -v -p codesigning | grep -Fq "\"$APPLE_SIGNING_IDENTITY\""; then
+            echo "Error: Expected signing identity '$APPLE_SIGNING_IDENTITY' not found as valid after import." >&2
+            echo "Verify APPLE_CERTIFICATE is a base64-encoded .p12 containing BOTH the Developer ID Application cert and private key." >&2
+            exit 1
+          fi
 
       - name: Build and Developer ID sign Barwise.app
         env:
@@ -153,14 +174,9 @@ jobs:
           set -euo pipefail
           APP_ZIP="$RUNNER_TEMP/Barwise-app-notarize.zip"
           ditto -c -k --keepParent build/Barwise.app "$APP_ZIP"
-          xcrun notarytool submit "$APP_ZIP" \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait
+          ./scripts/notarize-and-staple.sh "$APP_ZIP" build/Barwise.app
           rm -f "$APP_ZIP"
-          xcrun stapler staple build/Barwise.app
-          xcrun stapler validate build/Barwise.app
+          spctl --assess --type execute -vv build/Barwise.app
 
       - name: Build, sign, notarize and staple premium DMG
         shell: bash
@@ -179,13 +195,7 @@ jobs:
             --overwrite
 
           codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$DMG_PATH"
-          xcrun notarytool submit "$DMG_PATH" \
-            --apple-id "$APPLE_ID" \
-            --password "$APPLE_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" \
-            --wait
-          xcrun stapler staple "$DMG_PATH"
-          xcrun stapler validate "$DMG_PATH"
+          ./scripts/notarize-and-staple.sh "$DMG_PATH" "$DMG_PATH"
           spctl --assess --type open --context context:primary-signature -vv "$DMG_PATH"
 
           # Recompute SHA-256 on the final signed & stapled DMG
@@ -210,10 +220,6 @@ jobs:
             exit 1
           fi
 
-          ED_KEY_FILE="$RUNNER_TEMP/sparkle_ed_private.key"
-          umask 077
-          printf '%s' "$SPARKLE_PRIVATE_KEY" > "$ED_KEY_FILE"
-
           PREV_APPCAST="$RUNNER_TEMP/previous-appcast.xml"
           PREV_ARGS=()
           if curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/appcast.xml" -o "$PREV_APPCAST"; then
@@ -224,14 +230,14 @@ jobs:
             --dmg "$DMG_PATH" \
             --info-plist build/Barwise.app/Contents/Info.plist \
             --sign-update "$SIGN_UPDATE" \
-            --ed-key-file "$ED_KEY_FILE" \
+            --ed-key-env SPARKLE_PRIVATE_KEY \
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \
             --changelog CHANGELOG.md \
             "${PREV_ARGS[@]}" \
             --output dist/appcast.xml
 
-          rm -f "$ED_KEY_FILE" "$PREV_APPCAST"
+          rm -f "$PREV_APPCAST"
 
       - name: Publish GitHub Release
         shell: bash
@@ -287,9 +293,11 @@ jobs:
               --notes-file "$NOTES_FILE"
           fi
 
-      - name: Clean up ephemeral signing keychain & keys
+      - name: Clean up ephemeral signing keychain & temp files
         if: always()
         shell: bash
         run: |
+          security default-keychain -d user -s login.keychain-db 2>/dev/null || true
+          security list-keychains -d user -s login.keychain-db 2>/dev/null || true
           security delete-keychain "$RUNNER_TEMP/barwise-signing.keychain-db" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/sparkle_ed_private.key" "$RUNNER_TEMP/previous-appcast.xml"
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/DeveloperIDG2CA.cer" "$RUNNER_TEMP/previous-appcast.xml" "$RUNNER_TEMP/Barwise-app-notarize.zip"

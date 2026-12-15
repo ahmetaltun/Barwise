@@ -88,10 +88,26 @@ echo "[package-dmg] Step 3/5: Validating layout contract and icon safe zones..."
 python3 "$SKILL_SCRIPTS/validate_layout.py" "$ARTWORK_DIR"
 
 echo "[package-dmg] Step 4/5: Building native DMG with dmgbuild..."
-python3 "$SKILL_SCRIPTS/build_dmg.py" \
-  --app "$APP_PATH" \
-  --artwork-dir "$ARTWORK_DIR" \
-  --output "$OUTPUT_DMG"
+MAX_DMG_ATTEMPTS=3
+DMG_BUILT=0
+for attempt in $(seq 1 "$MAX_DMG_ATTEMPTS"); do
+  if python3 "$SKILL_SCRIPTS/build_dmg.py" \
+    --app "$APP_PATH" \
+    --artwork-dir "$ARTWORK_DIR" \
+    --output "$OUTPUT_DMG"; then
+    DMG_BUILT=1
+    break
+  fi
+  rm -f "$OUTPUT_DMG"
+  if [[ "$attempt" -lt "$MAX_DMG_ATTEMPTS" ]]; then
+    echo "[package-dmg] dmgbuild attempt $attempt/$MAX_DMG_ATTEMPTS failed (transient hdiutil busy); retrying in 3s..." >&2
+    sleep 3
+  fi
+done
+if [[ "$DMG_BUILT" -ne 1 ]]; then
+  echo "Error: dmgbuild failed after $MAX_DMG_ATTEMPTS attempts." >&2
+  exit 1
+fi
 
 echo "[package-dmg] Step 5/5: Running structural DMG verification..."
 VERIFY_ARGS=(

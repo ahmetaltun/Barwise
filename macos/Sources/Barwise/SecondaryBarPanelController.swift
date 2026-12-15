@@ -300,20 +300,56 @@ private struct BarwiseBarView: View {
         let resolvedSpacing = model.resolvedSpacing
         let tileWidth = CGFloat(BarwiseBarLayoutMetrics.tileWidth(for: cfg, resolvedSpacing: resolvedSpacing))
         let hoverHighlightWidth = CGFloat(BarwiseBarLayoutMetrics.hoverHighlightWidth(for: cfg, resolvedSpacing: resolvedSpacing))
+        let useCustomForeground = model.resolvedTheme.map { !$0.useNativeLiquidGlass } ?? false
+        let foregroundColor: Color = {
+            if useCustomForeground, let resolved = model.resolvedTheme {
+                return resolved.resolvedForegroundColor.swiftUIColor
+            }
+            return .primary
+        }()
+        let templateIconTint: Color = {
+            if useCustomForeground, let resolved = model.resolvedTheme {
+                let fg = resolved.resolvedForegroundColor
+                return Color(.sRGB, red: fg.r, green: fg.g, blue: fg.b, opacity: 1.0)
+            }
+            return .primary
+        }()
+        let iconOpacity: Double = {
+            if useCustomForeground, let resolved = model.resolvedTheme {
+                return resolved.style.iconOpacity
+            }
+            return 1.0
+        }()
 
         HStack(alignment: .center, spacing: 0) {
             if model.entries.isEmpty {
                 Text(model.includeAlwaysHidden ? "No hidden or always-hidden items" : "No hidden items")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(useCustomForeground ? foregroundColor.opacity(0.78) : Color.secondary)
                     .lineLimit(1)
                     .padding(.horizontal, 8)
             } else if model.needsHorizontalScroll {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    tileRow(cfg: cfg, tileWidth: tileWidth, hoverHighlightWidth: hoverHighlightWidth)
+                    tileRow(
+                        cfg: cfg,
+                        tileWidth: tileWidth,
+                        hoverHighlightWidth: hoverHighlightWidth,
+                        foregroundColor: foregroundColor,
+                        templateIconTint: templateIconTint,
+                        iconOpacity: iconOpacity,
+                        useCustomForeground: useCustomForeground
+                    )
                 }
             } else {
-                tileRow(cfg: cfg, tileWidth: tileWidth, hoverHighlightWidth: hoverHighlightWidth)
+                tileRow(
+                    cfg: cfg,
+                    tileWidth: tileWidth,
+                    hoverHighlightWidth: hoverHighlightWidth,
+                    foregroundColor: foregroundColor,
+                    templateIconTint: templateIconTint,
+                    iconOpacity: iconOpacity,
+                    useCustomForeground: useCustomForeground
+                )
             }
         }
         .padding(.horizontal, CGFloat(cfg.horizontalPaddingPt))
@@ -348,7 +384,11 @@ private struct BarwiseBarView: View {
     private func tileRow(
         cfg: BarwiseBarConfig,
         tileWidth: CGFloat,
-        hoverHighlightWidth: CGFloat
+        hoverHighlightWidth: CGFloat,
+        foregroundColor: Color,
+        templateIconTint: Color,
+        iconOpacity: Double,
+        useCustomForeground: Bool
     ) -> some View {
         HStack(alignment: .center, spacing: 0) {
             ForEach(Array(model.entries.enumerated()), id: \.element.id) { index, entry in
@@ -363,6 +403,10 @@ private struct BarwiseBarView: View {
                         tileWidth: tileWidth,
                         hoverHighlightWidth: hoverHighlightWidth,
                         showLabel: cfg.showLabels,
+                        foregroundColor: foregroundColor,
+                        templateIconTint: templateIconTint,
+                        iconOpacity: iconOpacity,
+                        useCustomForeground: useCustomForeground,
                         isBeingDragged: model.draggingItemID == item.id,
                         onInvoke: { forceTransient in
                             let loc = ScreenGeometryProvider.cocoaToTopLeft(NSEvent.mouseLocation)
@@ -381,7 +425,8 @@ private struct BarwiseBarView: View {
                 case .separator(let separator):
                     BarwiseSeparatorTileView(
                         separator: separator,
-                        iconSize: CGFloat(cfg.iconSizePt)
+                        iconSize: CGFloat(cfg.iconSizePt),
+                        foregroundColor: foregroundColor
                     )
                 }
             }
@@ -405,6 +450,10 @@ private struct BarwiseTileView: View {
     let tileWidth: CGFloat
     let hoverHighlightWidth: CGFloat
     let showLabel: Bool
+    let foregroundColor: Color
+    let templateIconTint: Color
+    let iconOpacity: Double
+    let useCustomForeground: Bool
     let isBeingDragged: Bool
     let onInvoke: (Bool) -> Void
     let onMoveSection: (MenuBarSection) -> Void
@@ -418,18 +467,32 @@ private struct BarwiseTileView: View {
 
     var body: some View {
         let iconImage = AppMetadataResolver.icon(forItem: item, size: iconSize)
+        let isTemplateIcon = (item.sfSymbolName != nil) || iconImage.isTemplate
 
         VStack(spacing: 2) {
             ZStack(alignment: .bottomTrailing) {
-                Image(nsImage: iconImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: iconSize, height: iconSize)
+                Group {
+                    if isTemplateIcon && useCustomForeground {
+                        Image(nsImage: iconImage)
+                            .renderingMode(.template)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .foregroundStyle(templateIconTint)
+                    } else {
+                        Image(nsImage: iconImage)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                    }
+                }
+                .frame(width: iconSize, height: iconSize)
+                .opacity(iconOpacity)
 
                 if let badge = item.multiItemBadge {
                     Text(badge)
                         .font(.system(size: 8, weight: .semibold))
+                        .foregroundStyle(foregroundColor)
                         .lineLimit(1)
                         .padding(.horizontal, 3)
                         .padding(.vertical, 1)
@@ -441,6 +504,7 @@ private struct BarwiseTileView: View {
             if showLabel {
                 Text(item.itemLabel ?? item.title)
                     .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(foregroundColor)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -450,7 +514,7 @@ private struct BarwiseTileView: View {
         .background {
             if isHovered {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.primary.opacity(0.12))
+                    .fill(foregroundColor.opacity(0.14))
                     .frame(width: hoverHighlightWidth)
             }
         }
@@ -516,6 +580,7 @@ private struct BarwiseTileView: View {
 private struct BarwiseSeparatorTileView: View {
     let separator: MenuBarSeparator
     let iconSize: CGFloat
+    let foregroundColor: Color
 
     var body: some View {
         let opacity = Double(separator.opacityPercent) / 100.0
@@ -533,18 +598,18 @@ private struct BarwiseSeparatorTileView: View {
                 switch separator.style {
                 case .hairline:
                     Capsule()
-                        .fill(Color.primary.opacity(opacity))
+                        .fill(foregroundColor.opacity(opacity))
                         .frame(width: 1.5, height: max(12, iconSize * 0.68))
                 case .dot:
                     Circle()
-                        .fill(Color.primary.opacity(opacity))
+                        .fill(foregroundColor.opacity(opacity))
                         .frame(width: 4.5, height: 4.5)
                 case .blankSpacer:
                     Color.clear
                 case .slash:
                     SeparatorSlashShape()
                         .stroke(
-                            Color.primary.opacity(opacity),
+                            foregroundColor.opacity(opacity),
                             style: StrokeStyle(lineWidth: 1.4, lineCap: .round)
                         )
                         .frame(width: min(6.0, max(3.5, coreWidth * 0.58)), height: max(12, iconSize * 0.62))

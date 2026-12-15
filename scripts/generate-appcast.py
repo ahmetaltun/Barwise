@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import os
 import plistlib
 import re
 import subprocess
@@ -25,13 +26,25 @@ ET.register_namespace("sparkle", SPARKLE_NS)
 ET.register_namespace("dc", DC_NS)
 
 
-def run_sign_update(sign_update_bin: Path, dmg_path: Path, ed_key_file: Path | None) -> tuple[str, int]:
+def run_sign_update(
+    sign_update_bin: Path,
+    dmg_path: Path,
+    ed_key_file: Path | None,
+    ed_key_env: str | None = None,
+) -> tuple[str, int]:
     cmd = [str(sign_update_bin)]
-    if ed_key_file is not None:
+    stdin_data: str | None = None
+    if ed_key_env:
+        raw_key = os.environ.get(ed_key_env, "").strip()
+        if not raw_key:
+            raise RuntimeError(f"Environment variable '{ed_key_env}' is empty or unset.")
+        cmd.extend(["--ed-key-file", "-"])
+        stdin_data = raw_key + "\n"
+    elif ed_key_file is not None:
         cmd.extend(["--ed-key-file", str(ed_key_file)])
     cmd.append(str(dmg_path))
 
-    proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    proc = subprocess.run(cmd, input=stdin_data, text=True, capture_output=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
             f"sign_update failed (exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
@@ -159,6 +172,7 @@ def main() -> int:
     parser.add_argument("--info-plist", required=True, type=Path, help="Path to Barwise.app/Contents/Info.plist")
     parser.add_argument("--sign-update", required=True, type=Path, help="Path to Sparkle's sign_update binary")
     parser.add_argument("--ed-key-file", type=Path, default=None, help="Path to Sparkle EdDSA private key file")
+    parser.add_argument("--ed-key-env", type=str, default=None, help="Env var holding Sparkle EdDSA private key (piped via stdin; never touches disk)")
     parser.add_argument("--repo", default="ahmetaltun/Barwise", help="GitHub owner/repo")
     parser.add_argument("--tag", required=True, help="Git release tag (e.g., v1.0.0)")
     parser.add_argument("--changelog", type=Path, default=Path("CHANGELOG.md"), help="Path to CHANGELOG.md")
@@ -184,7 +198,7 @@ def main() -> int:
     build_number = str(plist_data["CFBundleVersion"])
     min_system_version = str(plist_data.get("LSMinimumSystemVersion", "27.0"))
 
-    ed_signature, byte_length = run_sign_update(args.sign_update, args.dmg, args.ed_key_file)
+    ed_signature, byte_length = run_sign_update(args.sign_update, args.dmg, args.ed_key_file, args.ed_key_env)
 
     release_url = f"https://github.com/{args.repo}/releases/tag/{args.tag}"
     download_url = f"https://github.com/{args.repo}/releases/download/{args.tag}/{args.dmg.name}"
