@@ -556,10 +556,13 @@ struct Phase3OverlayAndConfigTests {
         #expect(overlay.renderPlans[0].isVisible == true)
 
         screens.setDisplays([mainNotchedDisplay(fullscreenHidden: true)])
-        await Task.yield()
+        for _ in 0..<50 where clock.pendingWaiterCount == 0 {
+            await Task.yield()
+        }
         clock.advance(by: .milliseconds(600))
-        await Task.yield()
-        await Task.yield()
+        for _ in 0..<50 where overlay.renderPlans[0].isVisible {
+            await Task.yield()
+        }
 
         #expect(overlay.renderPlans[0].isVisible == false)
     }

@@ -1,6 +1,23 @@
 import Foundation
 
-/// Drives Empty Menu Bar Space Hover & Click triggers (`2.3` / `B6`) using a zero-polling
+/// Request emitted when the user right-clicks or Control+clicks empty menu bar space.
+public struct EmptySpaceContextMenuRequest: Equatable, Sendable {
+    public var displayID: String
+    public var clickLocation: BarwisePoint
+    public var menuAnchorPoint: BarwisePoint
+
+    public init(
+        displayID: String,
+        clickLocation: BarwisePoint,
+        menuAnchorPoint: BarwisePoint
+    ) {
+        self.displayID = displayID
+        self.clickLocation = clickLocation
+        self.menuAnchorPoint = menuAnchorPoint
+    }
+}
+
+/// Drives Empty Menu Bar Space Hover, Click & Right-Click triggers (`2.3` / `B6`) using a zero-polling
 /// AX bounds cache rebuilt only on `AXLayoutChanged` / frontmost changes, guarded by the
 /// Rust hover/click permission latch (`EngineState.hoverAllowed`).
 @MainActor
@@ -14,9 +31,13 @@ public final class HoverClickController {
     public private(set) var cachedStatusItemFrames: [BarwiseRect] = []
     public private(set) var isPointerHoveringEmptySpace = false
     public private(set) var lastLeftClickHit: EmptySpaceHitResult?
+    public private(set) var lastContextMenuHit: EmptySpaceHitResult?
 
     /// Closure letting AppKit tell us if the pointer is currently inside the open Barwise Bar panel.
     public var isPointerOverBarwiseBar: () -> Bool = { false }
+
+    /// Called when a right-click or Control+left-click lands on empty menu bar space.
+    public var onRequestContextMenu: ((EmptySpaceContextMenuRequest) -> Void)?
 
     private var hoverRevealTask: Task<Void, Never>?
 
@@ -54,17 +75,12 @@ public final class HoverClickController {
             .compactMap(\.frame)
     }
 
-    /// Processes a passive `CGEventTap` pointer event (`mouseMoved` / `leftMouseDown`).
-    /// Returns `true` if a `.leftMouseDown` was handled as an empty menu bar space click trigger
+    /// Processes a passive `CGEventTap` pointer event (`mouseMoved` / `leftMouseDown` / `rightMouseDown`).
+    /// Returns `true` if a click was handled as an empty menu bar space reveal or context-menu trigger
     /// (so callers do not also treat the same click as an outside-click panel dismissal).
     @discardableResult
     public func handlePointerEvent(_ event: GlobalPointerEvent) -> Bool {
         let triggers = visibility.config.emptySpaceTriggers
-        guard triggers.clickEnabled || triggers.hoverEnabled else {
-            cancelHoverTask()
-            isPointerHoveringEmptySpace = false
-            return false
-        }
 
         // Suppress triggers while paused, in Presentation Mode, or during a ⌘-drag.
         if visibility.engineState.isPaused
@@ -76,6 +92,26 @@ public final class HoverClickController {
         {
             cancelHoverTask()
             isPointerHoveringEmptySpace = false
+            return false
+        }
+
+        // Fast-path: skip screen/AX geometry work for non-applicable pointer events.
+        switch event.kind {
+        case .mouseMoved:
+            guard triggers.hoverEnabled else {
+                cancelHoverTask()
+                isPointerHoveringEmptySpace = false
+                return false
+            }
+        case .leftMouseDown:
+            if !event.controlPressed && !triggers.clickEnabled {
+                cancelHoverTask()
+                return false
+            }
+        case .rightMouseDown:
+            break
+        case .leftMouseDragged, .leftMouseUp, .escapePressed:
+            cancelHoverTask()
             return false
         }
 
@@ -99,9 +135,22 @@ public final class HoverClickController {
         case .leftMouseDown:
             cancelHoverTask()
             lastLeftClickHit = hit
+            if event.controlPressed {
+                lastContextMenuHit = hit
+                guard hit == .emptySpace else { return false }
+                emitContextMenuRequest(at: event.location, display: display)
+                return true
+            }
             guard triggers.clickEnabled, hit == .emptySpace else { return false }
             visibility.activeDisplayID = display.displayId
             visibility.dispatch(.clickReveal(includeAlwaysHidden: event.optionPressed))
+            return true
+
+        case .rightMouseDown:
+            cancelHoverTask()
+            lastContextMenuHit = hit
+            guard hit == .emptySpace else { return false }
+            emitContextMenuRequest(at: event.location, display: display)
             return true
 
         case .mouseMoved:
@@ -157,6 +206,16 @@ public final class HoverClickController {
             self.visibility.activeDisplayID = displayID
             self.visibility.dispatch(.hoverReveal)
         }
+    }
+
+    private func emitContextMenuRequest(at location: BarwisePoint, display: DisplayMenuBarGeometry) {
+        let anchorY = display.screenBounds.y + max(display.menuBarHeight, 24.0) + 2.0
+        let request = EmptySpaceContextMenuRequest(
+            displayID: display.displayId,
+            clickLocation: location,
+            menuAnchorPoint: BarwisePoint(x: location.x, y: anchorY)
+        )
+        onRequestContextMenu?(request)
     }
 
     private func cancelHoverTask() {

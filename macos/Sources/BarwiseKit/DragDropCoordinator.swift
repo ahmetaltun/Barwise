@@ -107,12 +107,17 @@ public final class DragDropCoordinator {
     }
 
     public func rebuildVisibleItemCache() {
-        let hiddenAppIDs = Set(
-            visibility.discoveredApps.compactMap { entry -> String? in
-                guard !entry.isAllowed else { return nil }
-                return entry.key.canonicalID
+        var hiddenAppIDs = Set<String>()
+        for entry in visibility.discoveredApps where !entry.isAllowed {
+            if let canonical = entry.key.canonicalID {
+                hiddenAppIDs.insert(canonical)
             }
-        )
+            for loc in entry.menuItemLocations {
+                if let helperID = loc.canonicalID {
+                    hiddenAppIDs.insert(helperID)
+                }
+            }
+        }
         cachedVisibleItems = accessibility
             .visibleExtraMenuBarItems()
             .filter { !hiddenAppIDs.contains($0.bundleID) }
@@ -121,14 +126,36 @@ public final class DragDropCoordinator {
     // MARK: - Drag-In (Menu Bar -> Hidden / Always Hidden Pills)
 
     public func handleGlobalEvent(_ event: GlobalPointerEvent) {
+        // Never process ⌘-drag mutations while Barwise is Paused or in Presentation Mode (`M-027`).
+        let isPresentationActive = visibility.core.isPresentationActive(
+            state: visibility.engineState,
+            config: visibility.config
+        )
+        if visibility.engineState.isPaused || isPresentationActive {
+            if dragInSession != nil || dragOutSession != nil {
+                cancelAllDrags()
+            }
+            return
+        }
+
         switch event.kind {
         case .leftMouseDown:
-            guard event.commandPressed, dragOutSession == nil else { return }
+            guard visibility.config.commandDragToDrawerEnabled,
+                  event.commandPressed,
+                  dragOutSession == nil
+            else { return }
             tryBeginDragIn(at: event.location)
+
+        case .rightMouseDown:
+            break
 
         case .leftMouseDragged:
             // Also initiate drag-in on the first ⌘-drag event if MenuBarAgent swallowed mouseDown.
-            if dragInSession == nil && dragOutSession == nil && event.commandPressed {
+            if visibility.config.commandDragToDrawerEnabled
+                && dragInSession == nil
+                && dragOutSession == nil
+                && event.commandPressed
+            {
                 tryBeginDragIn(at: event.location)
             }
             guard var session = dragInSession else { return }

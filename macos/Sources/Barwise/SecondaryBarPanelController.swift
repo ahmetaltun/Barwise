@@ -32,7 +32,6 @@ final class SecondaryBarViewModel: ObservableObject {
     var onInvokeItem: ((BarwiseBarItem, BarwisePoint, Bool) -> Void)?
     var onMoveSection: ((BarwiseBarItem, MenuBarSection) -> Void)?
     var onToggleFrontmost: ((BarwiseBarItem) -> Void)?
-    var onOpenBarwiseMenu: ((NSView?) -> Void)?
     var onPointerHoverChanged: ((Bool) -> Void)?
     var onDragOutBegin: ((BarwiseBarItem, BarwisePoint) -> Void)?
     var onDragOutMove: ((BarwisePoint) -> Void)?
@@ -51,9 +50,6 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
 
     private var panel: BarwiseFloatingPanel?
     private var mirroredMenuActions: [MirroredMenuActionTarget] = []
-
-    /// Callback to pop up the Barwise management `NSMenu` from the subtle fallback `⋯` button (Decision 1).
-    var onOpenManagementMenu: ((NSView?) -> Void)?
 
     init(
         coordinator: SecondaryBarCoordinator,
@@ -82,9 +78,6 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
                 target: item.target,
                 enabled: !item.isShowWhileFrontmost
             )
-        }
-        viewModel.onOpenBarwiseMenu = { [weak self] sourceView in
-            self?.onOpenManagementMenu?(sourceView)
         }
         viewModel.onPointerHoverChanged = { [weak self] hovering in
             if hovering {
@@ -289,7 +282,7 @@ private struct BarwiseBarView: View {
         let tileWidth = CGFloat(BarwiseBarLayoutMetrics.tileWidth(for: cfg, resolvedSpacing: resolvedSpacing))
         let hoverHighlightWidth = CGFloat(BarwiseBarLayoutMetrics.hoverHighlightWidth(for: cfg, resolvedSpacing: resolvedSpacing))
 
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .center, spacing: 0) {
             if model.entries.isEmpty {
                 Text(model.includeAlwaysHidden ? "No hidden or always-hidden items" : "No hidden items")
                     .font(.caption)
@@ -303,22 +296,6 @@ private struct BarwiseBarView: View {
             } else {
                 tileRow(cfg: cfg, tileWidth: tileWidth, hoverHighlightWidth: hoverHighlightWidth)
             }
-
-            Divider()
-                .frame(height: max(18, CGFloat(cfg.iconSizePt)))
-
-            // Decision 1: Subtle fallback management menu button inside Barwise Bar
-            Button {
-                model.onOpenBarwiseMenu?(NSApp.keyWindow?.contentView)
-            } label: {
-                Image(systemName: "ellipsis.circle")
-                    .font(.system(size: max(14, CGFloat(cfg.iconSizePt) * 0.72), weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Barwise Menu")
         }
         .padding(.horizontal, CGFloat(cfg.horizontalPaddingPt))
         .padding(.vertical, CGFloat(cfg.verticalPaddingPt))

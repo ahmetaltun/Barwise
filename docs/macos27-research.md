@@ -107,10 +107,12 @@ Distilled engineering reference from December 2026 research into macOS 27 Golden
 
 ## 6. Permissions & Signing Notes for macOS 27
 
-- **Accessibility:** Request via `AXIsProcessTrustedWithOptions`; macOS 27 TCC panel lists apps once requested, and grants bind to the code signature's designated requirement.
-- **Two-File Grant:** Present `NSOpenPanel` pre-navigated to each plist's directory with only the target plist selectable; store security-scoped bookmarks and renew on launch. Takes effect immediately without relaunching.
-- **Stable Signing:** Pin designated requirement (`designated => identifier "com.barwise.app"`) or use a stable local signing cert so rebuilds do not reset Accessibility grants in the UTM VM.
-- **`/Applications` Install:** Always install and launch `Barwise.app` from `/Applications/Barwise.app` inside the VM.
+- **Accessibility / System & App Protection Override:**
+  - **macOS 27.0–27.2:** Request via `AXIsProcessTrustedWithOptions`; apps appear in *Privacy & Security → Device Control and Data Access* (formerly *Accessibility*) with a single toggle.
+  - **macOS 27.3+:** Apple split *Device Control and Data Access* into two panes (see Section 8 below). Non-assistive utilities like Barwise live under **Privacy & Security → System & App Protection Override** and require the user to click **`+` → Recently Requested → Barwise → Override System Protections** (confirming all 5 disclosure cards + admin auth). Existing grants from prior macOS versions carry over, so preserving a stable designated requirement across rebuilds is critical.
+- **Two-File Grant:** Present `NSOpenPanel` pre-navigated to each plist's directory with only the target plist selectable; store security-scoped bookmarks and renew on launch. Takes effect immediately without relaunching—and completely avoids macOS 27.3's hardened **Full Disk Access** multi-card warning wall.
+- **Stable Signing:** Pin designated requirement (`designated => identifier "com.barwise.app"`) or use a single pinned local signing cert (`BARWISE_SIGN_IDENTITY`) so rebuilds never reset **System & App Protection Override** grants in the UTM VM.
+- **`/Applications` / `~/Desktop` Install:** Standard users install `Barwise.app` into `/Applications/Barwise.app`; our VM dev workflow runs from `~/Desktop/Barwise.app` (`L-014`).
 
 ---
 
@@ -118,4 +120,36 @@ Distilled engineering reference from December 2026 research into macOS 27 Golden
 
 1. **[Verified in VM — macOS 27.2.1 (26B131)]** `Window Server` composites the menu bar at `layer = 24` (`kCGMainMenuWindowLevel`, `height = 30pt`); `layer = 25` draws over glyphs; `layer = 24` sits behind `Window Server`, and an `NSPanel` subclass overriding `constrainFrameRect(_:to:)` is required to position overlays at `y = 0` for `layer <= 23`.
 2. **[Verified in VM — macOS 27.2.1 (26B131)]** Liquid Glass `.glassEffect()` and Split/Rounded/Full overlays at `layer = 24` render cleanly behind crisp glyphs once `Reduce transparency` (`com.apple.universalaccess`) and macOS's opaque menu bar background are OFF (`L-019`), and auto-hide cleanly in native Full-Screen Spaces via on-screen `CGWindowList` inspection + post-Space-animation settle recompute (`M-022`).
+3. **[Verified in VM — macOS 27.3 (26C62)]** `SecurityPrivacyExtension.appex` retains `Privacy_Accessibility` as the deep-link anchor for *System & App Protection Override* and introduces `Privacy_AccessibilityApps` specifically for assistive apps carrying the `com.apple.accessibility.api` entitlement.
+4. **`[To Verify in VM — macOS 27.3]`** Exact `AXIsProcessTrustedWithOptions` behavior with `kAXTrustedCheckOptionTargetBundleIdentifier` and exact `AXError` codes returned under a fresh *Choose Apps* partial grant (Barwise now surfaces `AXObserverAddNotification` failures and `.apiDisabled` per-PID denials via `AccessibilityTrustState.scopedPartial`).
+5. **[Verified in VM — macOS 27.3 (26C62)]** `com.apple.accessibility.AXVisualSupportAgent` (`CFBundleDisplayName = "Accessibility Services"`, `NSLiveActivityDisplayName = "System & App Protection Override"`, `LSUIElement = true`) runs with `activationPolicy == .accessory` (`policy = 1`), is **absent** from `trackedApplications`, and persists its fallback status item key in `com.apple.MenuBar.plist` `TrailingItemPreferredPositions` as `"status:com.apple.accessibility.AXVisualSupportAgent::Item-0"`.
+6. **[Verified in VM — macOS 27.3 (26C62)]** Option A `trackedApplications` patching (`changed=3, notFound=0`), stale-bookmark auto-refresh after OS upgrade, `AXLayoutChanged` attach & `MenuBarAgent` restart reattach, narrow demand-driven `CGEventTap` (`Click & Drag`, zero `mouseMoved`), `SIGTERM` clean quit restoration, and `SIGKILL` WAL crash recovery all verified 17/17 green on macOS 27.3 (`26C62`).
+
+---
+
+## 8. macOS 27.3+ Security & Transparency Overhaul (`System & App Protection Override`)
+
+Introduced in macOS 27.3 beta 2 (Nov 16, 2026) and shipped in macOS 27.3 final (Dec 2026), Apple significantly hardened Accessibility and Full Disk Access permissions (primarily in response to autonomous desktop AI agents):
+
+### A. Permission Split (`Accessibility` vs. `System & App Protection Override`)
+- **Accessibility** (`Privacy & Security → Accessibility`): Restricted strictly to assistive technologies (screen readers, voice control, switch control) holding an Apple-issued entitlement / "Accessibility designation" (or Apple's internal known-assistive allowlist). Regular utilities cannot be manually added here.
+- **System & App Protection Override** (`Privacy & Security → System & App Protection Override`): The new home for all non-assistive utilities using `AXUIElement` or `CGEventTap` (menu bar managers, window managers, launchers, macro utilities, AI agents). Underneath, it controls the same Accessibility API—it does **not** grant Full Disk Access, Screen Recording, or secure password-field access.
+- **Grant Flow for New Installations / Re-grants:**
+  1. Calling `AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt: true])` no longer shows the old one-click toggle dialog; instead, the app appears under **`+` → Recently Requested**.
+  2. Selecting the app opens **"Choose Apps for `<App>` to Control"** with **Choose Apps** (per-app scoping with *Ask First* / *At Any Time*) highlighted as the default button, and **Override System Protections** (bottom-left) for traditional system-wide access.
+  3. Clicking **Override System Protections** shows a 5-card confirmation sheet (*Read/Change/Delete/Export All Your Data*; *View Hidden & Recently Deleted Photos*; *View History & Browse As You on Websites*; *Control Your Mac, Apps, and Settings*; *Monitor Everything You Do*). Every red **OK** button must be clicked before **Allow System & App Protection Override** enables, followed by administrator authentication.
+  4. Granted apps display a red stop-sign `!` badge reading *"Control your entire Mac and all apps"* with an **`(i)`** info button.
+- **Preserved Grants:** Existing Accessibility grants created prior to upgrading to macOS 27.3 remain active without re-prompting.
+- **Partial / Scoped Grants (`Choose Apps`):** If a user selects *Choose Apps* instead of *Override System Protections*, an app may only access individually authorized target bundles (and even nested `.app` helpers inside a target bundle can be denied independently). `AXIsProcessTrusted()` alone is no longer sufficient to prove full menu bar visibility; developers must handle per-target `AXError` failures and target-scoped checks (`kAXTrustedCheckOptionTargetBundleIdentifier`) gracefully.
+
+### B. Persistent Menu Bar Transparency Indicator (`AXVisualSupportAgent`)
+- **Owner Process:** `com.apple.accessibility.AXVisualSupportAgent` (`/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Resources/AXVisualSupportAgent`).
+- **Behavior:** Displays a blue Live Activity pill with a stacked-layers + cursor icon and active app count in the menu bar (or Dynamic Island on PROLED MacBook Pros) whenever any app granted *System & App Protection Override* exercises AX calls or holds an active `CGEventTap`. Recently active apps remain listed for roughly an hour after activity stops.
+- **Official User Control (macOS 27.3 RC/Final):** Clicking **`(i)`** next to an app in *Privacy & Security → System & App Protection Override* exposes a per-app **Live Activities** toggle (requires admin auth).
+  - If *any* active privileged app still has **Live Activities** enabled, the blue pill appears and counts *all* active privileged apps.
+  - Once **Live Activities** is disabled for every running privileged app, macOS 27.3 replaces the blue pill with a smaller monochrome fallback menu bar icon owned by `AXVisualSupportAgent`.
+  - Earlier beta Terminal `defaults` workarounds (`TCC AX_TRANSPARENCY_INDICATOR`, `com.apple.liveactivitiesd` / `NSStatusItem VisibleCC Item-0`) were blocked by Apple in macOS 27.3 RC/final.
+- **Barwise Policy (Best Practices & Guard-Rails):**
+  - **NEVER** attempt to bypass, suppress, or hide Apple's privacy transparency indicator using private APIs (e.g., `_AXAPIUsageSetLiveActivityHiddenForClient` or `MBAssessmentModeAssertion`, already banned by `M-002`) or SIP-off hacks.
+  - **DO** minimize Barwise's own runtime footprint by making `CGEventTap` strictly demand-driven (off when paused, in Presentation Mode, or when pointer-tap triggers are disabled), classifying `com.apple.accessibility.AXVisualSupportAgent` as a permanently protected macOS system indicator, and guiding users transparently to Apple's official `(i) → Live Activities` toggle.
 3. **[Verified in VM — macOS 27.2.1 (26B131)]** Exact `trackedApplications` and `TrailingItemPreferredPositions` schemas captured in `docs/fixtures/macos27_2_1_26B131_sanitized_plists.json` (confirming container name `com.apple.MenuBar` without `group.` prefix, multi-item apps sharing one bundle switch, tied float positions, and `adhocBinary` inside `menuItemLocations`).

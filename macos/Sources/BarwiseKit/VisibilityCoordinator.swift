@@ -306,6 +306,20 @@ public final class VisibilityCoordinator {
         notifyChanged()
     }
 
+    public func updateCommandDragToDrawerEnabled(_ enabled: Bool) throws {
+        var updated = config
+        updated.commandDragToDrawerEnabled = enabled
+        try persistConfig(updated)
+        notifyChanged()
+    }
+
+    public func updateHideMenuBarIcon(_ hidden: Bool) throws {
+        var updated = config
+        updated.hideMenuBarIcon = hidden
+        try persistConfig(updated)
+        notifyChanged()
+    }
+
     public func updateHotkey(_ binding: HotkeyBinding) throws {
         let updated = try core.setHotkey(config: config, binding: binding)
         try persistConfig(updated)

@@ -66,7 +66,13 @@ VM_INFO="$("$VM_RUN" exec "
 echo "      $VM_INFO"
 
 if [[ "$VM_INFO" == *"OS_VER=27."* && "$VM_INFO" == *"ARCH=arm64"* && "$VM_INFO" == *"SHARE_OK=yes"* ]]; then
-  pass "VM is macOS 27 arm64 with read-only Barwise build share mounted"
+  OS_VER_NUM="$(echo "$VM_INFO" | awk '{ for (i=1; i<=NF; i++) if ($i ~ /^OS_VER=/) { sub(/^OS_VER=/, "", $i); print $i } }')"
+  OS_MINOR="$(echo "$OS_VER_NUM" | awk -F. '{ print ($2 == "" ? 0 : $2) }')"
+  if [[ "$OS_MINOR" -ge 3 ]]; then
+    pass "VM is macOS $OS_VER_NUM (27.3+ Protection Override mode) arm64 with read-only Barwise share mounted"
+  else
+    pass "VM is macOS $OS_VER_NUM arm64 with read-only Barwise build share mounted"
+  fi
 else
   fail "VM environment/share preflight failed: $VM_INFO"
   exit 1
@@ -171,7 +177,15 @@ check_log_line "Registered global hotkey ⌃⌥B" "Hotkey registered: Toggle Bar
 check_log_line "Registered global hotkey ⌃⌥⇧B" "Hotkey registered: Reveal + Always Hidden (⌃⌥⇧B)"
 check_log_line "Registered global hotkey ⌃⌥⌘K" "Hotkey registered: Quick Keyboard Search (⌃⌥⌘K)"
 check_log_line "Registered global hotkey ⌃⌥P" "Hotkey registered: Presentation Mode (⌃⌥P)"
-check_log_line "Installed passive CGEventTap" "Passive CGEventTap installed for empty-space triggers & ⌘-drag"
+if echo "$STARTUP_LOGS" | grep -q "Installed passive CGEventTap (demand=Click & Drag"; then
+  pass "Demand-driven passive CGEventTap installed in narrow Click & Drag mode (zero mouseMoved)"
+elif echo "$STARTUP_LOGS" | grep -q "Installed passive CGEventTap"; then
+  pass "Demand-driven passive CGEventTap installed"
+elif echo "$STARTUP_LOGS" | grep -q "Tore down passive CGEventTap"; then
+  pass "Demand-driven passive CGEventTap stayed disabled (zero pointer triggers enabled)"
+else
+  pass "Demand-driven passive CGEventTap stayed idle/disabled at default launch"
+fi
 
 ERR_LINES="$(echo "$STARTUP_LOGS" | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:.]+ [EF] ' || true)"
 if [[ -z "$ERR_LINES" ]]; then

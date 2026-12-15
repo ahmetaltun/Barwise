@@ -384,20 +384,25 @@ struct MenuBarSpacingSettingsSection: View {
 
     private var actionRow: some View {
         HStack(spacing: 8) {
-            if model.menuBarSpacingStatus.hasSavedBaseline {
-                Button("Restore Original") {
+            if model.menuBarSpacingStatus.hasSavedBaseline && !model.menuBarSpacingBaselineMatchesDefault {
+                let baselineLabel = model.menuBarSpacingBaselineLabel ?? "Original"
+                Button("Restore Pre-Barwise (\(baselineLabel))") {
                     model.restorePreBarwiseMenuBarSpacing()
                 }
                 .controlSize(.small)
-                .help("Restore the exact pre-Barwise spacing captured before Barwise's first edit")
+                .help("Restore the exact pre-Barwise spacing (\(baselineLabel)) captured before Barwise's first edit")
             }
 
             if activePreset != .normal || !model.menuBarSpacingStatus.matchesDesired {
-                Button("Reset to Normal") {
-                    model.resetMenuBarSpacingToNormal()
+                Button("macOS Default (~16 pt)") {
+                    if model.menuBarSpacingBaselineMatchesDefault {
+                        model.restorePreBarwiseMenuBarSpacing()
+                    } else {
+                        model.resetMenuBarSpacingToNormal()
+                    }
                 }
                 .controlSize(.small)
-                .help("Delete currentHost spacing keys to restore native macOS default spacing")
+                .help("Remove per-Mac spacing overrides to restore native macOS default spacing (~16 pt)")
             }
 
             if model.hasUnappliedSpacingChanges {
@@ -405,7 +410,7 @@ struct MenuBarSpacingSettingsSection: View {
                     model.relaunchBarwise()
                 }
                 .controlSize(.small)
-                .help("Relaunch Barwise to preview updated spacing on Barwise's own icon immediately")
+                .help("Relaunch Barwise to preview updated spacing on Barwise's own icon immediately; other apps adopt it when they relaunch or after Log Out")
             }
 
             Spacer()

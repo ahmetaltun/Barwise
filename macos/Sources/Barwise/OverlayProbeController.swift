@@ -75,15 +75,18 @@ final class OverlayProbeController: ObservableObject {
             return
         }
 
+        let initialSize = NSSize(width: 380, height: 520)
         let hostingController = NSHostingController(rootView: OverlayProbeHUDView(controller: self))
+        hostingController.sizingOptions = []
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 380, height: 520),
+            contentRect: NSRect(origin: .zero, size: initialSize),
             styleMask: [.titled, .closable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         panel.title = "Overlay Level Probe"
         panel.contentViewController = hostingController
+        panel.setContentSize(initialSize)
         panel.level = .floating
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
@@ -333,9 +336,10 @@ struct OverlayProbeHUDView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Overlay Level Probe")
-                .font(.headline)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Overlay Level Probe")
+                    .font(.headline)
 
             Toggle("Enabled", isOn: $controller.config.isEnabled)
 
@@ -412,7 +416,8 @@ struct OverlayProbeHUDView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             }
         }
-        .padding(16)
-        .frame(width: 360)
+            .padding(16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

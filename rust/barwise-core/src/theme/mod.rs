@@ -1224,6 +1224,57 @@ pub fn appearance_save_custom_theme(
     Ok(config)
 }
 
+/// Discards any unsaved live style overrides and reverts to the active preset or custom theme.
+#[uniffi::export]
+pub fn appearance_discard_active_override(mut config: AppearanceConfig) -> AppearanceConfig {
+    config.active_style_override = None;
+    config
+}
+
+/// Updates an existing custom theme in place with the current active Light/Dark styles
+/// (and optional new display name), preventing accidental duplicate custom themes.
+#[uniffi::export]
+pub fn appearance_update_custom_theme(
+    mut config: AppearanceConfig,
+    theme_id: String,
+    new_name: Option<String>,
+) -> Result<AppearanceConfig, BarwiseError> {
+    let clean_id = theme_id.trim();
+    if builtin_menu_bar_presets().iter().any(|p| p.id == clean_id) {
+        return Err(BarwiseError::ProtectedTarget {
+            target: clean_id.to_string(),
+            message: "built-in presets are immutable; save your edits as a new custom theme instead"
+                .to_string(),
+        });
+    }
+
+    let active = config.resolve_active_theme();
+    let Some(existing) = config.custom_themes.iter_mut().find(|t| t.id == clean_id) else {
+        return Err(BarwiseError::EntryNotFound {
+            target: clean_id.to_string(),
+            message: "custom theme not found".to_string(),
+        });
+    };
+
+    if let Some(raw_name) = new_name {
+        let trimmed = raw_name.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(BarwiseError::InvalidInput {
+                message: "custom theme name must not be empty".to_string(),
+            });
+        }
+        existing.name = trimmed;
+    }
+
+    existing.light = active.light;
+    existing.dark = active.dark;
+    config.active_theme_id = clean_id.to_string();
+    config.active_style_override = None;
+    config.sort_canonical();
+    config.validate()?;
+    Ok(config)
+}
+
 /// Deletes a user custom theme by ID (built-in presets cannot be deleted).
 #[uniffi::export]
 pub fn appearance_delete_custom_theme(
@@ -1612,5 +1663,46 @@ mod tests {
         assert!(!wiped.menu_bar_styling_enabled);
         assert_eq!(wiped.active_theme_id, PRESET_CLEAR_GLASS_ID);
         assert!(wiped.custom_themes.is_empty());
+    }
+
+    #[test]
+    fn discard_override_and_update_custom_theme_in_place() {
+        let mut cfg = default_appearance_config();
+        cfg = appearance_select_theme(cfg, PRESET_CLEAR_GLASS_ID.to_string(), true)
+            .expect("select clear glass");
+        let mut tweaked = resolve_active_menu_bar_style(cfg.clone(), true);
+        tweaked.border_width_pt = 2.0;
+        let modified = appearance_update_active_style(cfg, true, tweaked.clone()).expect("modify");
+        assert!(modified.active_style_override.is_some());
+
+        let reverted = appearance_discard_active_override(modified.clone());
+        assert!(reverted.active_style_override.is_none());
+        assert_eq!(
+            resolve_active_menu_bar_style(reverted, true),
+            preset_clear_glass().dark
+        );
+
+        let saved = appearance_save_custom_theme(
+            modified,
+            "custom-ink".to_string(),
+            "Ink".to_string(),
+        )
+        .expect("save custom");
+        let renamed = appearance_update_custom_theme(
+            saved,
+            "custom-ink".to_string(),
+            Some("Deep Ink".to_string()),
+        )
+        .expect("update custom");
+        assert_eq!(renamed.custom_themes.len(), 1);
+        assert_eq!(renamed.custom_themes[0].name, "Deep Ink");
+        assert_eq!(renamed.custom_themes[0].dark, tweaked);
+
+        let protected_err = appearance_update_custom_theme(
+            renamed,
+            PRESET_CLEAR_GLASS_ID.to_string(),
+            Some("Nope".to_string()),
+        );
+        assert!(matches!(protected_err, Err(BarwiseError::ProtectedTarget { .. })));
     }
 }

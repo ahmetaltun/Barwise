@@ -38,13 +38,19 @@ resolve_signing_identity() {
     return 0
   fi
 
-  local detected
-  detected="$(
+  local all_matches count detected
+  all_matches="$(
     security find-identity -v -p codesigning 2>/dev/null \
-      | awk -F'"' '/Apple Development:/ { print $2; exit }'
+      | awk -F'"' '/Apple Development:/ { print $2 }'
   )"
+  count="$(printf '%s\n' "$all_matches" | sed '/^$/d' | wc -l | tr -d ' ')"
+  detected="$(printf '%s\n' "$all_matches" | head -n 1)"
 
   if [[ -n "$detected" ]]; then
+    if [[ "$count" -gt 1 ]]; then
+      echo "[bundle-app] WARNING: Multiple ($count) 'Apple Development:' certificates found and BARWISE_SIGN_IDENTITY is unset." >&2
+      echo "[bundle-app]          Pin BARWISE_SIGN_IDENTITY in local.env so macOS 27.3+ System & App Protection Override grants never reset." >&2
+    fi
     echo "$detected"
     return 0
   fi
@@ -121,8 +127,13 @@ codesign \
   "$APP_BUNDLE"
 
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+DESIGNATED_REQ="$(codesign -d -r - "$APP_BUNDLE" 2>&1 || true)"
 echo "[bundle-app] Designated requirement:"
-codesign -d -r - "$APP_BUNDLE" 2>&1 || true
+echo "$DESIGNATED_REQ"
+if [[ "$DESIGNATED_REQ" != *'identifier "com.barwise.app"'* ]]; then
+  echo "Error: Designated requirement missing identifier \"com.barwise.app\" — macOS 27.3+ grants will not persist across rebuilds." >&2
+  exit 1
+fi
 
 echo ""
 echo "[bundle-app] SUCCESS: $APP_BUNDLE"

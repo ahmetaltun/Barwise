@@ -31,8 +31,17 @@ const CLUSTER_OPEN_STEP: f64 = 8.0;
 /// Tolerance for grouping floating-point ties.
 const TIE_EPSILON: f64 = 1e-6;
 
-/// System position keys that Barwise must never shift.
+/// Right-edge system position keys at `0.0` that no item may be placed to the right of.
 pub const PROTECTED_POSITION_KEYS: &[&str] = &["module:Clock"];
+
+/// System position keys that Barwise must never move or shift during cluster re-spacing
+/// (items may still be placed to the left or right of non-`0.0` keys like Control Center
+/// or macOS 27.3's `AXVisualSupportAgent`).
+pub const IMMUTABLE_SYSTEM_POSITION_KEYS: &[&str] = &[
+    "module:Clock",
+    "module:BentoBox-0",
+    "status:com.apple.accessibility.AXVisualSupportAgent::Item-0",
+];
 
 /// Output of the midpoint position solver.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
@@ -45,9 +54,15 @@ pub struct SolveOrderResult {
     pub used_cluster_respace: bool,
 }
 
-/// Returns `true` if `key` is a protected system anchor that cannot be moved.
+/// Returns `true` if `key` is a fixed right-edge anchor (`module:Clock`) that nothing may sit right of.
 pub fn is_protected_position_key(key: &str) -> bool {
     PROTECTED_POSITION_KEYS.contains(&key)
+}
+
+/// Returns `true` if `key` belongs to an immutable macOS system anchor that must never be moved or shifted.
+pub fn is_immutable_system_position_key(key: &str) -> bool {
+    IMMUTABLE_SYSTEM_POSITION_KEYS.contains(&key)
+        || key.starts_with("status:com.apple.accessibility.AXVisualSupportAgent::")
 }
 
 /// Computes the minimal set of `TrailingItemPreferredPositions` updates to place
@@ -83,7 +98,7 @@ pub fn solve_midpoint_reorder_ref(
             message: "moved_key must not be empty".to_string(),
         });
     }
-    if is_protected_position_key(moved_key) {
+    if is_immutable_system_position_key(moved_key) {
         return Err(BarwiseError::ProtectedTarget {
             target: moved_key.to_string(),
             message: "protected system anchor cannot be reordered".to_string(),
@@ -351,7 +366,7 @@ fn solve_local_cluster(
 
         match next_upper {
             Some((upper_key, upper_pos)) if (*upper_pos - lower_bound) < required_span => {
-                if is_protected_position_key(upper_key) {
+                if is_immutable_system_position_key(upper_key) {
                     return Err(BarwiseError::ProtectedTarget {
                         target: upper_key.clone(),
                         message: "cannot expand cluster across a protected system anchor"
@@ -536,6 +551,47 @@ mod tests {
         )
         .expect_err("clock cannot move");
         assert!(matches!(err, BarwiseError::ProtectedTarget { .. }));
+
+        // Control Center and macOS 27.3 AXVisualSupportAgent cannot be moved directly,
+        // yet user items can still be placed cleanly to the left or right of them.
+        let mut with_ax = positions.clone();
+        with_ax.push(PositionEntry {
+            key: "status:com.apple.accessibility.AXVisualSupportAgent::Item-0".to_string(),
+            position: 162.0,
+        });
+        let ax_move_err = solve_midpoint_reorder_ref(
+            &with_ax,
+            "status:com.apple.accessibility.AXVisualSupportAgent::Item-0",
+            Some("module:BentoBox-0"),
+            Some("status:com.apple.TextInputMenuAgent::Item-0"),
+            DEFAULT_MOVE_BUDGET,
+        )
+        .expect_err("AXVisualSupportAgent cannot move");
+        assert!(matches!(ax_move_err, BarwiseError::ProtectedTarget { .. }));
+
+        let bento_move_err = solve_midpoint_reorder_ref(
+            &with_ax,
+            "module:BentoBox-0",
+            Some("module:Clock"),
+            Some("status:com.apple.campo::Item-0"),
+            DEFAULT_MOVE_BUDGET,
+        )
+        .expect_err("Control Center cannot move");
+        assert!(matches!(bento_move_err, BarwiseError::ProtectedTarget { .. }));
+
+        let right_of_ax = solve_midpoint_reorder_ref(
+            &with_ax,
+            "status:com.thirdparty.app-01::Item-0",
+            Some("module:BentoBox-0"),
+            Some("status:com.apple.accessibility.AXVisualSupportAgent::Item-0"),
+            DEFAULT_MOVE_BUDGET,
+        )
+        .expect("placing an app right of AXVisualSupportAgent must succeed");
+        assert!(117.5 < right_of_ax.target_position && right_of_ax.target_position < 162.0);
+        assert!(right_of_ax
+            .patches
+            .iter()
+            .all(|p| p.key != "status:com.apple.accessibility.AXVisualSupportAgent::Item-0"));
 
         // Tight budget of 2 cannot re-space a 3-item tied cluster
         let budget_err = solve_midpoint_reorder_ref(

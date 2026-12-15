@@ -211,6 +211,9 @@ const PROTECTED_IDENTIFIERS: &[&str] = &[
     "module:BentoBox-0",
     "com.apple.controlcenter",
     "com.apple.systemuiserver.clock",
+    "com.apple.accessibility.AXVisualSupportAgent",
+    "AXVisualSupportAgent",
+    "status:com.apple.accessibility.AXVisualSupportAgent::Item-0",
 ];
 
 impl VisibilityTarget {
@@ -231,12 +234,20 @@ impl VisibilityTarget {
     }
 }
 
+fn is_macos27_3_system_indicator_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed == "com.apple.accessibility.AXVisualSupportAgent"
+        || trimmed == "AXVisualSupportAgent"
+        || trimmed.starts_with("status:com.apple.accessibility.AXVisualSupportAgent::")
+        || trimmed.ends_with("/AXVisualSupportAgent.app/Contents/MacOS/AXVisualSupportAgent")
+}
+
 /// Returns `true` if an app bundle ID / binary path belongs to Barwise itself
-/// or an unhideable macOS system anchor (Clock, Control Center).
+/// or an unhideable macOS system anchor (Clock, Control Center, AXVisualSupportAgent).
 #[uniffi::export]
 pub fn is_protected_app_id(id: &str) -> bool {
     let trimmed = id.trim();
-    if PROTECTED_IDENTIFIERS.contains(&trimmed) {
+    if PROTECTED_IDENTIFIERS.contains(&trimmed) || is_macos27_3_system_indicator_id(trimmed) {
         return true;
     }
     // Also protect Barwise if launched as an adhocBinary URL during VM debugging.
@@ -532,9 +543,10 @@ impl Default for BarwiseBarConfig {
     }
 }
 
-/// Independent opt-in Empty Menu Bar Space hover/click triggers (`B6` / `ADR-007`).
+/// Independent opt-in Empty Menu Bar Space hover/click reveal triggers (`B6` / `ADR-007`).
 ///
-/// Both toggles default strictly to `false`.
+/// Both reveal toggles default strictly to `false` (empty-space right-click / Control+click menu
+/// is always enabled when Accessibility is granted).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct EmptySpaceTriggerConfig {
     pub click_enabled: bool,
@@ -623,10 +635,14 @@ pub fn default_barwise_bar_config() -> BarwiseBarConfig {
     BarwiseBarConfig::default()
 }
 
-/// Returns default [`EmptySpaceTriggerConfig`] (both opt-in triggers OFF).
+/// Returns default [`EmptySpaceTriggerConfig`] (both opt-in reveal triggers OFF).
 #[uniffi::export]
 pub fn default_empty_space_trigger_config() -> EmptySpaceTriggerConfig {
     EmptySpaceTriggerConfig::default()
+}
+
+fn default_command_drag_to_drawer_enabled() -> bool {
+    true
 }
 
 /// Schema-versioned layout and Phase 2 interaction configuration persisted in Rust.
@@ -643,6 +659,11 @@ pub struct LayoutConfig {
     pub barwise_bar: BarwiseBarConfig,
     #[serde(default)]
     pub empty_space_triggers: EmptySpaceTriggerConfig,
+    /// Opt-out toggle for two-way `⌘`-drag direct-to-drawer (`A5`).
+    /// Defaults to `true`; disabling alongside empty-space & hover triggers allows
+    /// Barwise to release its passive `CGEventTap` completely on macOS 27.3+.
+    #[serde(default = "default_command_drag_to_drawer_enabled")]
+    pub command_drag_to_drawer_enabled: bool,
     #[serde(default = "default_hotkey_bindings")]
     pub hotkeys: Vec<HotkeyBinding>,
     /// User-customized left-to-right ordering of item IDs inside the Barwise Bar.
@@ -654,6 +675,11 @@ pub struct LayoutConfig {
     /// Horizontal (left/right) top menu bar status item spacing configuration.
     #[serde(default)]
     pub menu_bar_spacing: MenuBarSpacingConfig,
+    /// Hides Barwise's own menu bar anchor icon when `true`.
+    /// Defaults to `false` so fresh installs always display the icon in the menu bar;
+    /// users can still access Barwise via empty-space right-click or by reopening the app.
+    #[serde(default)]
+    pub hide_menu_bar_icon: bool,
 }
 
 impl Default for LayoutConfig {
@@ -668,10 +694,12 @@ impl Default for LayoutConfig {
             auto_resync_on_stall: false,
             barwise_bar: BarwiseBarConfig::default(),
             empty_space_triggers: EmptySpaceTriggerConfig::default(),
+            command_drag_to_drawer_enabled: default_command_drag_to_drawer_enabled(),
             hotkeys: default_hotkey_bindings(),
             barwise_bar_order: Vec::new(),
             separators: Vec::new(),
             menu_bar_spacing: MenuBarSpacingConfig::default(),
+            hide_menu_bar_icon: false,
         }
     }
 }
@@ -802,6 +830,20 @@ impl LayoutConfig {
         }
     }
 
+    /// Migrates pre-27.3 persisted configs that captured `AXVisualSupportAgent` before it was
+    /// classified as a permanently protected macOS 27.3+ system indicator (`M-029`), preserving
+    /// all other user rules, separators, hotkeys, and spacing settings intact.
+    pub fn normalize_protected_system_rules(&mut self) {
+        self.rules.retain(|rule| match &rule.target {
+            VisibilityTarget::App { id } => !is_macos27_3_system_indicator_id(id),
+            VisibilityTarget::SystemControl { .. } => true,
+        });
+        self.barwise_bar_order.retain(|item_id| {
+            !item_id.starts_with("app:com.apple.accessibility.AXVisualSupportAgent")
+                && !item_id.starts_with("app:AXVisualSupportAgent")
+        });
+    }
+
     /// Validates schema version and rule invariants.
     pub fn validate(&self) -> Result<(), BarwiseError> {
         if self.schema_version != LAYOUT_CONFIG_SCHEMA_VERSION {
@@ -824,6 +866,7 @@ impl LayoutConfig {
         }
         validate_barwise_bar_config(&self.barwise_bar)?;
         validate_empty_space_triggers(&self.empty_space_triggers)?;
+        validate_hotkeys(&self.hotkeys)?;
         validate_separators(&self.separators)?;
         self.menu_bar_spacing.validate()?;
         Ok(())
@@ -886,6 +929,51 @@ fn validate_barwise_bar_config(cfg: &BarwiseBarConfig) -> Result<(), BarwiseErro
                 cfg.hover_delay_ms
             ),
         });
+    }
+    Ok(())
+}
+
+fn hotkey_action_display_name(action: HotkeyAction) -> &'static str {
+    match action {
+        HotkeyAction::ToggleReveal => "Toggle Barwise Bar / Reveal",
+        HotkeyAction::ToggleRevealAlwaysHidden => "Reveal + Always Hidden",
+        HotkeyAction::QuickSearch => "Quick Keyboard Search",
+        HotkeyAction::TogglePresentationMode => "Toggle Presentation Mode",
+    }
+}
+
+fn validate_hotkeys(hotkeys: &[HotkeyBinding]) -> Result<(), BarwiseError> {
+    for (idx, binding) in hotkeys.iter().enumerate() {
+        if binding.enabled && binding.modifiers == 0 {
+            return Err(BarwiseError::InvalidInput {
+                message: format!(
+                    "Enabled shortcut for '{}' must include at least one modifier key (⌃, ⌥, ⇧, or ⌘).",
+                    hotkey_action_display_name(binding.action)
+                ),
+            });
+        }
+        if !binding.enabled {
+            continue;
+        }
+        if let Some(conflict) = hotkeys[..idx].iter().find(|prev| {
+            prev.enabled
+                && prev.action != binding.action
+                && prev.key_code == binding.key_code
+                && prev.modifiers == binding.modifiers
+        }) {
+            let label = if !binding.display_label.trim().is_empty() {
+                binding.display_label.trim()
+            } else {
+                "selected shortcut"
+            };
+            return Err(BarwiseError::InvalidInput {
+                message: format!(
+                    "Shortcut {label} is already assigned to '{}'. Choose a different shortcut for '{}'.",
+                    hotkey_action_display_name(conflict.action),
+                    hotkey_action_display_name(binding.action),
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -1102,7 +1190,10 @@ pub fn layout_set_hotkey(
 ) -> Result<LayoutConfig, BarwiseError> {
     if binding.enabled && binding.modifiers == 0 {
         return Err(BarwiseError::InvalidInput {
-            message: "enabled global hotkey must include at least one modifier key".to_string(),
+            message: format!(
+                "Enabled shortcut for '{}' must include at least one modifier key (⌃, ⌥, ⇧, or ⌘).",
+                hotkey_action_display_name(binding.action)
+            ),
         });
     }
     if let Some(existing) = config
@@ -1114,6 +1205,7 @@ pub fn layout_set_hotkey(
     } else {
         config.hotkeys.push(binding);
     }
+    validate_hotkeys(&config.hotkeys)?;
     config.sort_canonical();
     Ok(config)
 }
@@ -1252,6 +1344,7 @@ pub fn load_layout_config(path: String) -> Result<LayoutConfig, BarwiseError> {
             message: format!("failed to parse layout config JSON at '{path}': {err}"),
         })?;
     config.normalize_separators();
+    config.normalize_protected_system_rules();
     config.validate()?;
     config.sort_canonical();
     Ok(config)
@@ -1358,6 +1451,23 @@ mod tests {
         ));
         assert!(is_protected_app_id("module:Clock"));
         assert!(is_protected_app_id("module:BentoBox-0"));
+        assert!(is_protected_app_id("com.apple.accessibility.AXVisualSupportAgent"));
+        assert!(is_protected_app_id(
+            "status:com.apple.accessibility.AXVisualSupportAgent::Item-0"
+        ));
+        assert!(is_protected_app_id(
+            "file:///System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Resources/AXVisualSupportAgent.app/Contents/MacOS/AXVisualSupportAgent"
+        ));
+
+        let ax_err = config
+            .set_section(
+                VisibilityTarget::App {
+                    id: "com.apple.accessibility.AXVisualSupportAgent".to_string(),
+                },
+                Section::Hidden,
+            )
+            .expect_err("macOS 27.3 AXVisualSupportAgent must be protected");
+        assert!(matches!(ax_err, BarwiseError::ProtectedTarget { .. }));
     }
 
     #[test]
@@ -1390,6 +1500,7 @@ mod tests {
         let mut config = LayoutConfig {
             new_app_default: NewAppDefault::Hidden,
             auto_presentation_enabled: true,
+            hide_menu_bar_icon: true,
             ..LayoutConfig::default()
         };
         config
@@ -1461,7 +1572,50 @@ mod tests {
         assert_eq!(loaded.empty_space_triggers, EmptySpaceTriggerConfig::default());
         assert!(!loaded.empty_space_triggers.click_enabled);
         assert!(!loaded.empty_space_triggers.hover_enabled);
+        assert!(loaded.command_drag_to_drawer_enabled);
+        assert!(!loaded.hide_menu_bar_icon);
         assert_eq!(loaded.hotkeys.len(), 4);
+    }
+
+    #[test]
+    fn loads_legacy_config_by_migrating_ax_visual_support_agent_hidden_rule() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy-273-ax.json");
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "new_app_default": "Visible",
+            "default_reveal_mode": "BarwiseBar",
+            "per_display_reveal_modes": [],
+            "rules": [
+                {
+                    "target": { "App": { "id": "com.apple.accessibility.AXVisualSupportAgent" } },
+                    "section": "Hidden",
+                    "show_while_frontmost": false
+                },
+                {
+                    "target": { "App": { "id": "com.barwise.fakeitems" } },
+                    "section": "Hidden",
+                    "show_while_frontmost": false
+                }
+            ],
+            "auto_presentation_enabled": false,
+            "auto_resync_on_stall": false,
+            "barwise_bar_order": [
+                "app:com.apple.accessibility.AXVisualSupportAgent",
+                "app:com.barwise.fakeitems::0"
+            ]
+        }"#;
+        fs::write(&path, legacy_json).expect("write");
+
+        let loaded = load_layout_config(path.to_string_lossy().into_owned()).expect("migrate and load");
+        assert_eq!(loaded.rules.len(), 1);
+        assert_eq!(
+            loaded.rules[0].target,
+            VisibilityTarget::App {
+                id: "com.barwise.fakeitems".to_string()
+            }
+        );
+        assert_eq!(loaded.barwise_bar_order, vec!["app:com.barwise.fakeitems::0"]);
     }
 
     #[test]
@@ -1756,5 +1910,30 @@ mod tests {
             layout_remove_separator(after_remove, "missing".to_string()),
             Err(BarwiseError::EntryNotFound { .. })
         ));
+    }
+
+    #[test]
+    fn hotkey_validation_rejects_duplicate_enabled_shortcuts_and_allows_disabled() {
+        let cfg = default_layout_config();
+        let ctrl_opt = HOTKEY_MOD_CONTROL | HOTKEY_MOD_OPTION;
+
+        // Default ToggleReveal is ⌃⌥B (key_code=11, ctrl|opt). Assigning same combo to QuickSearch must fail.
+        let duplicate = HotkeyBinding {
+            action: HotkeyAction::QuickSearch,
+            key_code: 11,
+            modifiers: ctrl_opt,
+            enabled: true,
+            display_label: "⌃⌥B".to_string(),
+        };
+        let err = layout_set_hotkey(cfg.clone(), duplicate.clone());
+        assert!(matches!(err, Err(BarwiseError::InvalidInput { .. })));
+
+        // Disabled duplicate is allowed so users can disable a conflicting shortcut safely.
+        let disabled_duplicate = HotkeyBinding {
+            enabled: false,
+            ..duplicate
+        };
+        let updated = layout_set_hotkey(cfg, disabled_duplicate).expect("disabled duplicate ok");
+        assert!(updated.validate().is_ok());
     }
 }

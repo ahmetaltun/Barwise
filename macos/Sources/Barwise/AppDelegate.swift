@@ -48,9 +48,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastStatusIconKey: String = ""
     private var wasHoveringAnchorIcon = false
     private var wasSearchPaletteVisible = false
+    private var isPresentingEmptySpaceMenu = false
     private var wakeRecoveryTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        installStandardMainMenu()
         let health = coreBridge.health()
         logger.info("Barwise v\(health.version, privacy: .public) launched (macOS 27 — Onboarding, Visual Layout Editor, Styling & Hardening)")
 
@@ -59,14 +61,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let journalPath = supportDir.appendingPathComponent("recovery-journal.json").path
         let appearancePath = supportDir.appendingPathComponent("appearance-state.json").path
         let spacingBaselinePath = supportDir.appendingPathComponent("spacing-baseline.json").path
-
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem = item
-        if let button = item.button {
-            button.action = #selector(statusItemClicked(_:))
-            button.target = self
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        }
 
         let screens = ScreenGeometryProvider(anchorFrameProvider: { [weak self] in
             if Thread.isMainThread {
@@ -172,7 +166,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let permissionHealth = PermissionHealthCoordinator(
             accessibility: accessibilityBridge,
             fileAccess: fileAccessManager,
-            onboardingStore: onboardingStore
+            onboardingStore: onboardingStore,
+            macOSVersion: MacOSVersion.current
         )
         let settingsWindow = BarwiseSettingsWindowController(
             visibility: visibility,
@@ -213,17 +208,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Wire reactive bridges cleanly
         secondaryBar.onPresentationChanged = { [weak self] in
             self?.secondaryBarPanelController?.syncPanel()
+            self?.syncGlobalEventTapDemand()
             self?.syncEscapeDismissHotkey()
+        }
+        secondaryBar.onSettingsPreviewPinnedChanged = { [weak self] pinned in
+            self?.settingsWindowController?.model.syncBarwiseBarPreviewPinned(pinned)
         }
         invocation.onPresentMirroredMenu = { [weak barPanel] barItem, entries, anchorPoint in
             barPanel?.presentMirroredMenu(for: barItem, entries: entries, at: anchorPoint)
         }
-        barPanel.onOpenManagementMenu = { [weak self] sourceView in
-            self?.presentManagementMenu(from: sourceView)
-        }
         hoverClick.isPointerOverBarwiseBar = { [weak barPanel, weak screens] in
             guard let barPanel, let screens else { return false }
             return barPanel.containsTopLeftPoint(screens.currentMouseLocation())
+        }
+        hoverClick.onRequestContextMenu = { [weak self] request in
+            self?.presentManagementMenuAtEmptySpace(request)
         }
         dragDrop.barwiseBarFrameProvider = { [weak barPanel] in
             barPanel?.currentTopLeftFrame
@@ -237,7 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dragDrop.onDragStateChanged = { [weak self] in
             self?.dragDropOverlayController?.syncOverlays()
             self?.secondaryBarPanelController?.syncDragFeedback()
-            self?.updateMouseMovedTracking()
+            self?.syncGlobalEventTapDemand()
             self?.syncEscapeDismissHotkey()
         }
         search.onStateChanged = { [weak self] in
@@ -282,21 +281,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow.model.onPreviewLiveBarwiseBarSpacing = { [weak self] preview in
             self?.secondaryBarCoordinator?.setLiveSpacingPreview(preview)
         }
+        settingsWindow.model.onSetBarwiseBarPreviewPinned = { [weak self] pinned in
+            self?.secondaryBarCoordinator?.setSettingsPreviewPinned(pinned)
+        }
+        hotkeyManager.setOnRegistrationStatusChanged { [weak self] statuses in
+            Task { @MainActor [weak self] in
+                self?.settingsWindowController?.model.updateHotkeyRegistrationStatuses(statuses)
+            }
+        }
 
         onboardingWindow.model.onRequestAccessibility = { [weak self] in
             guard let self else { return }
             let trusted = self.accessibilityBridge.isTrusted(prompt: true)
+            self.syncGlobalEventTapDemand()
             if trusted {
-                self.globalEventMonitor.ensureTapActive()
                 self.hoverClickController?.rebuildBoundsCache()
                 self.dragDropCoordinator?.rebuildVisibleItemCache()
             }
             self.refreshPermissionHealthAndUI()
         }
         onboardingWindow.model.onOpenAccessibilitySettings = {
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                NSWorkspace.shared.open(url)
-            }
+            SystemSettingsOpener.openProtectionOverrideOrAccessibilitySettings()
         }
         onboardingWindow.model.onGrantPlistTarget = { [weak self] target in
             guard let self else { return }
@@ -311,7 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         onboardingWindow.model.onFinishAndOpenSettings = { [weak self] in
             self?.onboardingWindowController?.close(markCompleted: true)
-            self?.settingsWindowController?.showOrFocus(tab: .generalAndBackup)
+            self?.settingsWindowController?.showOrFocus(pane: .general)
         }
         onboardingWindow.model.onClose = { [weak self] markCompleted in
             guard let self else { return }
@@ -334,7 +339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         accessibilityBridge.setOnTrustStateChanged { [weak self] trusted in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.globalEventMonitor.ensureTapActive()
+                self.syncGlobalEventTapDemand()
                 if trusted {
                     self.hoverClickController?.rebuildBoundsCache()
                     self.dragDropCoordinator?.rebuildVisibleItemCache()
@@ -379,9 +384,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     needsAXRefresh = true
                 }
             }
-            if let triggers = self.visibilityCoordinator?.config.emptySpaceTriggers,
-               triggers.clickEnabled || triggers.hoverEnabled
-            {
+            let isSuppressed = self.visibilityCoordinator?.engineState.isPaused == true
+                || self.presentationCoordinator?.isPresentationActive == true
+            if !isSuppressed && self.accessibilityBridge.isTrusted(prompt: false) {
+                // Keep cached frontmost app menu frames fresh for always-on empty-space right-click
+                // and any enabled empty-space click/hover triggers.
                 needsAXRefresh = true
             }
             if needsAXRefresh {
@@ -423,13 +430,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         visibility.onStateDidChange = { [weak self] in
             guard let self else { return }
+            let isSuppressed = self.visibilityCoordinator?.engineState.isPaused == true
+                || self.presentationCoordinator?.isPresentationActive == true
+            if isSuppressed {
+                self.wasHoveringAnchorIcon = false
+                self.searchCoordinator?.dismiss()
+            }
+            self.syncStatusItemVisibility()
             self.refreshStatusIcon()
             self.syncTopMenuBarSeparators()
             self.syncPriorityBundleIDs()
             self.hoverClickController?.rebuildBoundsCache()
             self.secondaryBarCoordinator?.syncFromVisibility()
             self.overlayCoordinator?.recompute()
-            self.updateMouseMovedTracking()
+            self.syncGlobalEventTapDemand()
             self.settingsWindowController?.scheduleSyncFromCoordinators(refreshSystemHealth: false)
             if self.visibilityCoordinator?.transientRevealTarget != nil {
                 // During transient reveal, refresh background AX snapshot so the newly revealed frame is found fast.
@@ -447,6 +461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         visibility.start()
+        syncStatusItemVisibility()
         frontmost.start()
         presentation.start()
         overlay.start()
@@ -457,7 +472,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         accessibilityBridge.scheduleBackgroundSnapshotRefresh()
         registerConfiguredHotkeys()
         startGlobalPointerMonitoring()
-        updateMouseMovedTracking()
+        syncGlobalEventTapDemand()
+        syncEscapeDismissHotkey()
 
         let launchHealth = permissionHealth.refresh()
         refreshStatusIcon()
@@ -465,6 +481,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             logger.info("First launch with missing permissions detected; presenting Guided Setup Assistant")
             onboardingWindow.show(initialStep: .welcome)
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        settingsWindowController?.showOrFocus()
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -547,6 +568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !Task.isCancelled, let self else { return }
             self.logger.info("Running wake/unlock self-healing pass")
             self.accessibilityBridge.recheckTrustAndAttachIfNeeded()
+            self.syncGlobalEventTapDemand()
             self.globalEventMonitor.ensureTapActive()
             self.refreshPermissionHealthAndUI()
             self.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
@@ -573,6 +595,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .toggleRevealAlwaysHidden:
             visibilityCoordinator?.dispatch(.hotkeyReveal(includeAlwaysHidden: true))
         case .quickSearch:
+            guard visibilityCoordinator?.engineState.isPaused != true,
+                  presentationCoordinator?.isPresentationActive != true
+            else {
+                return
+            }
             searchCoordinator?.toggle()
         case .togglePresentationMode:
             presentationCoordinator?.toggleManualPresentation()
@@ -603,20 +630,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         accessibilityBridge.updatePriorityBundleIDs(ids)
     }
 
-    private func updateMouseMovedTracking() {
-        let hoverEmpty = visibilityCoordinator?.config.emptySpaceTriggers.hoverEnabled ?? false
-        let hoverAnchor = visibilityCoordinator?.config.barwiseBar.hoverAnchorToReveal ?? false
-        let dragActive = (dragDropCoordinator?.dragInSession != nil)
+    private func syncGlobalEventTapDemand() {
+        let isPaused = visibilityCoordinator?.engineState.isPaused ?? false
+        let isPresentationActive = presentationCoordinator?.isPresentationActive ?? false
+        let config = visibilityCoordinator?.config
+        let isBarVisible = secondaryBarCoordinator?.isPanelVisible ?? false
+        let isDragActive = (dragDropCoordinator?.dragInSession != nil)
             || (dragDropCoordinator?.dragOutSession != nil)
-        globalEventMonitor.setTrackMouseMoved(hoverEmpty || hoverAnchor || dragActive)
+        let isAnchorIconVisible = !(config?.hideMenuBarIcon ?? false)
+        let input = EventTapPolicyInput(
+            isAccessibilityTrusted: accessibilityBridge.isTrusted(prompt: false),
+            isPaused: isPaused,
+            isPresentationModeActive: isPresentationActive,
+            emptySpaceClickEnabled: config?.emptySpaceTriggers.clickEnabled ?? false,
+            emptySpaceHoverEnabled: config?.emptySpaceTriggers.hoverEnabled ?? false,
+            hoverAnchorToReveal: isAnchorIconVisible && (config?.barwiseBar.hoverAnchorToReveal ?? false),
+            commandDragToDrawerEnabled: config?.commandDragToDrawerEnabled ?? true,
+            isBarwiseBarVisible: isBarVisible,
+            barwiseBarAutoHideOnPointerLeave: config?.barwiseBar.autoHide == .pointerLeave,
+            isDragSessionActive: isDragActive
+        )
+        globalEventMonitor.setDemand(EventTapPolicy.demand(for: input))
     }
 
     private func syncEscapeDismissHotkey() {
         let barOpen = secondaryBarCoordinator?.isPanelVisible ?? false
         let dragActive = (dragDropCoordinator?.dragInSession != nil)
             || (dragDropCoordinator?.dragOutSession != nil)
-        let shouldCaptureEscape = barOpen || dragActive
+        let shouldCaptureEscape = EventTapPolicy.needsLocalEscapeMonitor(
+            isBarwiseBarVisible: barOpen,
+            isDragSessionActive: dragActive
+        )
 
+        globalEventMonitor.setLocalEscapeMonitorEnabled(shouldCaptureEscape)
         hotkeyManager.setEscapeDismissEnabled(shouldCaptureEscape) { [weak self] in
             Task { @MainActor [weak self] in
                 self?.dragDropCoordinator?.cancelAllDrags()
@@ -646,10 +692,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case .leftMouseDown:
             if handledEmptySpaceClick {
-                let revealed = visibilityCoordinator?.engineState.isRevealed ?? false
-                logger.info(
-                    "Empty menu bar space click at (\(Int(event.location.x.rounded()), privacy: .public),\(Int(event.location.y.rounded()), privacy: .public)) -> revealed=\(revealed, privacy: .public)"
-                )
+                if !event.controlPressed {
+                    let revealed = visibilityCoordinator?.engineState.isRevealed ?? false
+                    logger.info(
+                        "Empty menu bar space click at (\(Int(event.location.x.rounded()), privacy: .public),\(Int(event.location.y.rounded()), privacy: .public)) -> revealed=\(revealed, privacy: .public)"
+                    )
+                }
+                return
+            }
+            if let barPanel = secondaryBarPanelController, barPanel.isPanelVisible {
+                let overBar = barPanel.containsTopLeftPoint(event.location)
+                let overAnchor = currentAnchorFrameTopLeft().map { rect in
+                    event.location.x >= rect.x
+                        && event.location.x <= rect.x + rect.width
+                        && event.location.y >= rect.y
+                        && event.location.y <= rect.y + rect.height
+                } ?? false
+                if !overBar && !overAnchor {
+                    secondaryBarCoordinator?.handleOutsideClick()
+                }
+            }
+
+        case .rightMouseDown:
+            if handledEmptySpaceClick {
                 return
             }
             if let barPanel = secondaryBarPanelController, barPanel.isPanelVisible {
@@ -675,13 +740,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func currentAnchorFrameTopLeft() -> BarwiseRect? {
-        guard let window = statusItem?.button?.window else { return nil }
+        guard let item = statusItem,
+              item.isVisible,
+              let window = item.button?.window
+        else {
+            return nil
+        }
         return ScreenGeometryProvider.cocoaToTopLeft(window.frame)
     }
 
     // MARK: - Anchor Icon & Management Menu (Decision 1, M-007 Safe)
 
+    private func ensureStatusItem() -> NSStatusItem {
+        if let existing = statusItem {
+            return existing
+        }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            button.action = #selector(statusItemClicked(_:))
+            button.target = self
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+        statusItem = item
+        lastStatusIconKey = ""
+        return item
+    }
+
+    private func syncStatusItemVisibility() {
+        let shouldHide = visibilityCoordinator?.config.hideMenuBarIcon ?? false
+        if shouldHide {
+            if wasHoveringAnchorIcon {
+                wasHoveringAnchorIcon = false
+                secondaryBarCoordinator?.handleAnchorHoverChanged(isHovering: false)
+            }
+            if let item = statusItem, item.isVisible {
+                item.isVisible = false
+                logger.info("Hid Barwise menu bar icon (right-click empty menu bar space or reopen Barwise for Settings)")
+            }
+        } else {
+            let wasAbsentOrHidden = (statusItem == nil) || (statusItem?.isVisible == false)
+            let item = ensureStatusItem()
+            if !item.isVisible {
+                item.isVisible = true
+            }
+            if wasAbsentOrHidden {
+                logger.info("Showing Barwise menu bar icon")
+                refreshStatusIcon()
+            }
+        }
+    }
+
     private func refreshStatusIcon() {
+        guard let item = statusItem, item.isVisible else { return }
         let isDegraded = permissionHealthCoordinator?.snapshot.isDegraded ?? false
         let isPresentation = presentationCoordinator?.isPresentationActive ?? false
         let isPaused = visibilityCoordinator?.engineState.isPaused ?? false
@@ -716,7 +826,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: description)
         statusItem?.button?.image = image
-        statusItem?.button?.toolTip = description
+        statusItem?.button?.toolTip = "\(description) (Right-click for Menu)"
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -739,12 +849,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         visibilityCoordinator?.dispatch(.clickReveal(includeAlwaysHidden: includeAlwaysHidden))
     }
 
-    private func presentManagementMenu(from sourceView: NSView?) {
+    private func presentManagementMenu(from button: NSStatusBarButton) {
         let menu = buildMenu()
-        if let button = statusItem?.button, sourceView == nil || sourceView === button {
-            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 2), in: button)
-        } else {
-            menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 2), in: button)
+    }
+
+    private func presentManagementMenuAtEmptySpace(_ request: EmptySpaceContextMenuRequest) {
+        guard !isPresentingEmptySpaceMenu else { return }
+        isPresentingEmptySpaceMenu = true
+
+        visibilityCoordinator?.activeDisplayID = request.displayID
+        if secondaryBarCoordinator?.isPanelVisible == true {
+            secondaryBarCoordinator?.handleOutsideClick()
+        }
+
+        logger.info(
+            "Empty menu bar space secondary click at (\(Int(request.clickLocation.x.rounded()), privacy: .public),\(Int(request.clickLocation.y.rounded()), privacy: .public)) -> presenting Barwise menu"
+        )
+
+        // Defer one main-queue turn so the passive mouse-down event finishes propagating
+        // before NSMenu enters its modal tracking loop.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            defer { self.isPresentingEmptySpaceMenu = false }
+            let menu = self.buildMenu()
+            let cocoaPoint = ScreenGeometryProvider.topLeftToCocoa(request.menuAnchorPoint)
+            menu.popUp(positioning: nil, at: cocoaPoint, in: nil)
         }
     }
 
@@ -781,11 +911,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         menu.addItem(.separator())
 
+        let isSuppressedByMode = (visibilityCoordinator?.engineState.isPaused == true)
+            || (presentationCoordinator?.isPresentationActive == true)
+
         let quickSearch = NSMenuItem(
             title: "Quick Keyboard Search...",
-            action: #selector(openQuickSearch(_:)),
+            action: isSuppressedByMode ? nil : #selector(openQuickSearch(_:)),
             keyEquivalent: ""
         )
+        quickSearch.isEnabled = !isSuppressedByMode
         quickSearch.target = self
         menu.addItem(quickSearch)
 
@@ -872,17 +1006,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             : "Barwise Bar"
         let toggleReveal = NSMenuItem(
             title: isRevealed ? "Conceal Revealed Items" : "Show \(revealModeLabel)",
-            action: #selector(toggleRevealAction(_:)),
+            action: isSuppressedByMode ? nil : #selector(toggleRevealAction(_:)),
             keyEquivalent: ""
         )
+        toggleReveal.isEnabled = !isSuppressedByMode
         toggleReveal.target = self
         menu.addItem(toggleReveal)
 
         let revealAlways = NSMenuItem(
             title: "Reveal + Always Hidden (⌥)",
-            action: #selector(toggleRevealAlwaysHiddenAction(_:)),
+            action: isSuppressedByMode ? nil : #selector(toggleRevealAlwaysHiddenAction(_:)),
             keyEquivalent: ""
         )
+        revealAlways.isEnabled = !isSuppressedByMode
         revealAlways.target = self
         menu.addItem(revealAlways)
 
@@ -1021,6 +1157,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Actions
 
     @objc private func openQuickSearch(_ sender: Any?) {
+        guard visibilityCoordinator?.engineState.isPaused != true,
+              presentationCoordinator?.isPresentationActive != true
+        else {
+            return
+        }
         searchCoordinator?.open()
     }
 
@@ -1029,7 +1170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openAppearanceSettings(_ sender: Any?) {
-        settingsWindowController?.showOrFocus(tab: .appearance)
+        settingsWindowController?.showOrFocus(pane: .appearance)
     }
 
     @objc private func openSetupAssistant(_ sender: Any?) {
@@ -1115,27 +1256,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     logSourceDescription: logSource,
                     homeDirectoryPath: FileManager.default.homeDirectoryForCurrentUser.path,
                     menuBarSpacingSnapshot: self.menuBarSpacingCoordinator?.systemSnapshot,
-                    menuBarSpacingStatus: self.menuBarSpacingCoordinator?.statusSummary
+                    menuBarSpacingStatus: self.menuBarSpacingCoordinator?.statusSummary,
+                    macOSVersion: MacOSVersion.current,
+                    accessibilityDiagnostics: self.accessibilityBridge.accessibilityDiagnostics(),
+                    eventTapDemandSummary: self.globalEventMonitor.currentDemandSummary
                 )
             },
             onComplete: { [weak self] result in
                 switch result {
                 case .success(let outcome):
-                    self?.settingsWindowController?.model.backupNotice =
-                        "Exported diagnostic report to \(outcome.savedFileName) (\(outcome.logSource))."
-                    self?.settingsWindowController?.model.lastErrorMessage = nil
+                    self?.settingsWindowController?.model.postToast(
+                        key: "diag.export",
+                        severity: .success,
+                        title: "Exported diagnostic report to \(outcome.savedFileName)",
+                        detail: "Collected logs via \(outcome.logSource)."
+                    )
                 case .failure(let error):
-                    self?.settingsWindowController?.model.lastErrorMessage =
-                        "Failed to export diagnostic report: \(error.localizedDescription)"
+                    self?.settingsWindowController?.model.reportActionError(
+                        key: "diag.export",
+                        title: "Failed to export diagnostic report",
+                        error: error
+                    )
                 }
             }
         )
     }
 
     @objc private func openDisplayAccessibilitySettings(_ sender: Any?) {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?Seeing_Display") {
-            NSWorkspace.shared.open(url)
-        }
+        SystemSettingsOpener.openDisplayAccessibilitySettings()
     }
 
     @objc private func disableMenuBarTheme(_ sender: Any?) {
@@ -1157,8 +1305,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
         } catch {
             logger.error("Failed to schedule Barwise relaunch: \(error.localizedDescription, privacy: .public)")
-            settingsWindowController?.model.lastErrorMessage =
-                "Could not relaunch Barwise automatically: \(error.localizedDescription)"
+            settingsWindowController?.model.reportActionError(
+                key: "app.relaunch",
+                title: "Could not relaunch Barwise automatically",
+                error: error
+            )
         }
     }
 
@@ -1200,18 +1351,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func requestAccessibility(_ sender: Any?) {
         let trusted = accessibilityBridge.isTrusted(prompt: true)
+        syncGlobalEventTapDemand()
         if trusted {
-            globalEventMonitor.ensureTapActive()
             hoverClickController?.rebuildBoundsCache()
             dragDropCoordinator?.rebuildVisibleItemCache()
         }
         refreshPermissionHealthAndUI()
-        showAlert(
-            title: "Accessibility Permission",
-            message: trusted
-                ? "Accessibility is granted. Barwise can observe MenuBarAgent, mirror hidden menus, and track empty-space / ⌘-drag interactions."
+        let is27_3 = MacOSVersion.current.isMacOS27_3OrLater
+        let title = is27_3 ? "System & App Protection Override" : "Accessibility Permission"
+        let message: String
+        if trusted {
+            message = is27_3
+                ? "System & App Protection Override is active. Barwise can observe MenuBarAgent, mirror hidden menus, and track enabled pointer triggers."
+                : "Accessibility is granted. Barwise can observe MenuBarAgent, mirror hidden menus, and track empty-space / ⌘-drag interactions."
+        } else {
+            message = is27_3
+                ? "Not granted yet. Open System Settings → Privacy & Security → System & App Protection Override, click + → Recently Requested → Barwise, and choose 'Override System Protections' (not 'Choose Apps')."
                 : "Accessibility is not granted yet. Enable Barwise in System Settings -> Privacy & Security -> Accessibility."
-        )
+        }
+        showAlert(title: title, message: message)
     }
 
     @objc private func runRoundTripCheck(_ sender: Any?) {
@@ -1253,6 +1411,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func quitBarwise(_ sender: Any?) {
         NSApplication.shared.terminate(self)
+    }
+
+    /// Installs a minimal standard macOS menu bar (`App`, `Edit`, `Window`) so `⌘C`, `⌘V`, `⌘X`, `⌘A`,
+    /// `⌘Z`, `⌘W`, and `⌘,` work cleanly in Settings & Search text fields while staying `.accessory`.
+    private func installStandardMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "Barwise")
+        let settingsItem = NSMenuItem(
+            title: "Settings…",
+            action: #selector(openSettingsWindow(_:)),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(.separator())
+        let quitItem = NSMenuItem(
+            title: "Quit Barwise",
+            action: #selector(quitBarwise(_:)),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        appMenu.addItem(quitItem)
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        NSApp.mainMenu = mainMenu
     }
 
     private func showAlert(title: String, message: String) {

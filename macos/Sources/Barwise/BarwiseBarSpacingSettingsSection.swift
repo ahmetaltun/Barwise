@@ -174,13 +174,6 @@ struct BarwiseBarSpacingSettingsSection: View {
                 }
                 .animation(.easeOut(duration: 0.12), value: tileWidth)
                 .animation(.easeOut(duration: 0.12), value: hoverWidth)
-
-                Divider()
-                    .frame(height: 16)
-
-                Image(systemName: "ellipsis.circle")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)

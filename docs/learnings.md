@@ -187,3 +187,38 @@ A curated log of technical facts, architecture insights, and verified macOS 27 U
 - **Area:** `MenuBar`
 - **Finding:** On macOS 27.2.1 (`26B131`), writing, reading back, and deleting `NSStatusItemSpacing` and `NSStatusItemSelectionPadding` in `kCFPreferencesAnyApplication` (`kCFPreferencesCurrentUser` + `kCFPreferencesCurrentHost`, `ByHost/.GlobalPreferences`) works cleanly across `0..=32 pt` with zero extra permissions (`Accessibility`, `FDA`, or `NSOpenPanel` not needed). Because macOS reads these keys when apps next launch (or after Log Out & Log Back In), spacing must **not** be reverted inside `handleCleanQuit` (otherwise logging out to apply spacing would undo the change).
 - **Impact on Barwise:** Implemented `barwise-core::spacing` with a dedicated atomic first-write-wins `spacing-baseline.json` (preserving exact pre-Barwise `currentHost` values including `unset`), `MenuBarSpacingCoordinator`, `SystemMenuBarSpacingBackend` (with post-write read-back verification + read-only `anyHost` shadow detection), and a single-preview **Appearance → Menu Bar Item Spacing** selector (`Tiny`, `Small`, `Normal`, `Wide`, `Custom`).
+
+### L-021 — macOS 27.3 introduces `System & App Protection Override` and persistent `AXVisualSupportAgent` indicator
+- **Date:** 2026-12-15
+- **Confidence:** `[Verified in VM — macOS 27.3]` (UI dialogs, menu bar pill, and popover directly observed in user's upgraded 27.3 system) + `[Research]` (Apple Developer News `oqng0zjk`, Apple Support `HT149699`, RC/final Live Activity toggle & `kAXTrustedCheckOptionTargetBundleIdentifier` details)
+- **Area:** `Accessibility`
+- **Finding:**
+  1. macOS 27.3 splits *Device Control and Data Access* into **Accessibility** (entitled assistive tech only) and **System & App Protection Override** (all other AX/`CGEventTap` utilities, including Barwise and Rectangle).
+  2. New grants use `+ → Recently Requested → Choose Apps / Override System Protections`; choosing *Override System Protections* requires clicking 5 red **OK** disclosure cards + admin auth, and marks the app with a red `!` badge (*Control your entire Mac and all apps*). Pre-existing grants survive the upgrade.
+  3. Whenever a privileged app runs AX queries or holds an active `CGEventTap`, `com.apple.accessibility.AXVisualSupportAgent` displays a blue Live Activity pill with an active-app count in the menu bar (clicking opens a popover listing recent activity—e.g. `Barwise: Accessing keyboard and mouse...`). Disabling the per-app **Live Activities** toggle under `(i)` for all active apps switches the pill to a smaller permanent monochrome fallback menu bar icon; Apple blocked beta Terminal `defaults` workarounds in RC/final.
+  4. Barwise's existing two-file `NSOpenPanel` design (`L-001`) completely avoids macOS 27.3's equally heavy **Full Disk Access** multi-card dialog.
+- **Impact on Barwise:** Onboarding, Settings banners, diagnostics, and `README.md` must branch on macOS `>= 27.3` to guide users calmly through *System & App Protection Override* and Apple's official `(i) → Live Activities` option—without ever bypassing Apple's transparency indicator via private APIs.
+
+### L-022 — Codebase audit for macOS 27.3+ surfaced 5 structural gaps to harden
+- **Date:** 2026-12-15
+- **Confidence:** `[Verified on Host — Static Code Audit]`
+- **Area:** `Accessibility`
+- **Finding:** A full audit across `macos/`, `rust/`, `scripts/`, and `README.md` identified 5 concrete gaps for macOS 27.3+:
+  1. **Always-on `CGEventTap`:** `GlobalEventTapMonitor` unconditionally installs and enables a `.cgSessionEventTap` (`mouseMoved | leftMouseDown | leftMouseDragged | leftMouseUp`) plus a local `keyDown` monitor at launch, even with default triggers OFF and even while Paused or in Presentation Mode—directly causing `AXVisualSupportAgent` to report *"Accessing keyboard and mouse..."* continuously. (`DragDropCoordinator.handleGlobalEvent` also lacks a paused/presentation guard.)
+  2. **Binary trust hides partial (`Choose Apps`) grants:** `AccessibilityBridge`, `PermissionHealthCoordinator`, and `GuidedOnboardingWindow` model trust as a single `Bool`; `attachToMenuBarAgentOnMain()` still sets `observedMenuBarAgentPID` and logs success even when `AXObserverAddNotification` fails; per-PID `AXError` failures are silently dropped as `[]`.
+  3. **Unclassified `AXVisualSupportAgent`:** `com.apple.accessibility.AXVisualSupportAgent` is absent from `PROTECTED_IDENTIFIERS`, `PROTECTED_POSITION_KEYS`, `knownSystemMenuBarBundles`, and `BarwiseItemCatalog.resolveManageableTarget`—creating risks of empty-space click/hover misclassification on the pill, `"keyboard"` substring misclassification as Text Input, or solver/Split Pill distortion.
+  4. **No structured OS version helper:** Zero `operatingSystemVersion` checks exist in `BarwiseKit`/`Barwise` to adapt 27.3+ onboarding copy and Settings deep-links while preserving 27.0–27.2 compatibility.
+  5. **Signing identity fallback fragility:** `scripts/bundle-app.sh` falls back to the first `Apple Development:` identity without explicit `--requirements` pinning or cross-build DR assertion, risking accidental invalidation of 27.3 System & App Protection Override grants on rebuild.
+- **Impact on Barwise:** Defines the scoped **Phase 4.3 — macOS 27.3+ Compatibility & Best-Practices Hardening** plan before final v1 release verification.
+
+### L-023 — Empirical macOS 27.3 (`26C62`) telemetry, `AXVisualSupportAgent` keys & 17/17 VM verification
+- **Date:** 2026-12-15
+- **Confidence:** `[Verified in VM — macOS 27.3 (26C62)]`
+- **Area:** `Accessibility`
+- **Finding:**
+  1. `com.apple.accessibility.AXVisualSupportAgent` runs with `activationPolicy == .accessory` (`policy = 1`, `LSUIElement = true`, `CFBundleDisplayName = "Accessibility Services"`, `NSLiveActivityDisplayName = "System & App Protection Override"`), is **absent** from `trackedApplications`, and registers `"status:com.apple.accessibility.AXVisualSupportAgent::Item-0"` in `com.apple.MenuBar.plist` `TrailingItemPreferredPositions`.
+  2. `SecurityPrivacyExtension.appex` retains `Privacy_Accessibility` for *System & App Protection Override* and adds `Privacy_AccessibilityApps` for entitled assistive-only apps (`com.apple.accessibility.api`).
+  3. UTM's Shared/Host-Only NIC can come up on `bridge101` (not only `bridge100`) after OS upgrades/reboots; auto-scanning `bridge10*` interfaces in `scripts/vm-run.sh` keeps host→VM SSH discovery resilient.
+  4. Real pre-27.3 `layout-state.json` on the upgraded VM already contained a stale `Hidden` rule for `com.apple.accessibility.AXVisualSupportAgent`; adding `normalize_protected_system_rules()` in `load_layout_config` and `.barwise.json` import migrated it losslessly without dropping any user rules.
+  5. Full `./scripts/vm-verify.sh` passed **17/17** on macOS 27.3 (`26C62`) with zero Error/Fault logs, preserved System & App Protection Override grant across release rebuilds, narrow demand-driven `CGEventTap` (`Click & Drag`, zero `mouseMoved`), `MenuBarAgent` restart auto-reattach, `SIGTERM` clean quit, and `SIGKILL` WAL crash recovery.
+- **Impact on Barwise:** Phase 4.3 macOS 27.3+ hardening is verified end-to-end on real macOS 27.3 (`26C62`) with 75 Rust tests + 60 Swift tests + 17/17 VM checks green.

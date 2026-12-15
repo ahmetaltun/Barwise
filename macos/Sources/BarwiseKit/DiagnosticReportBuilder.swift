@@ -28,6 +28,9 @@ public struct DiagnosticReportInput: Sendable {
     public var homeDirectoryPath: String
     public var menuBarSpacingSnapshot: SystemSpacingSnapshot?
     public var menuBarSpacingStatus: SpacingStatusSummary?
+    public var macOSVersion: MacOSVersion?
+    public var accessibilityDiagnostics: AccessibilityRuntimeDiagnostics?
+    public var eventTapDemandSummary: String?
 
     public init(
         appVersion: String,
@@ -55,7 +58,10 @@ public struct DiagnosticReportInput: Sendable {
         logSourceDescription: String,
         homeDirectoryPath: String,
         menuBarSpacingSnapshot: SystemSpacingSnapshot? = nil,
-        menuBarSpacingStatus: SpacingStatusSummary? = nil
+        menuBarSpacingStatus: SpacingStatusSummary? = nil,
+        macOSVersion: MacOSVersion? = nil,
+        accessibilityDiagnostics: AccessibilityRuntimeDiagnostics? = nil,
+        eventTapDemandSummary: String? = nil
     ) {
         self.appVersion = appVersion
         self.buildNumber = buildNumber
@@ -83,6 +89,9 @@ public struct DiagnosticReportInput: Sendable {
         self.homeDirectoryPath = homeDirectoryPath
         self.menuBarSpacingSnapshot = menuBarSpacingSnapshot
         self.menuBarSpacingStatus = menuBarSpacingStatus
+        self.macOSVersion = macOSVersion
+        self.accessibilityDiagnostics = accessibilityDiagnostics
+        self.eventTapDemandSummary = eventTapDemandSummary
     }
 }
 
@@ -100,11 +109,23 @@ public enum DiagnosticReportBuilder {
         lines.append("Barwise App Version:  \(input.appVersion) (build \(input.buildNumber))")
         lines.append("Rust Core Version:    \(input.coreVersion) (\(input.targetArch))")
         lines.append("macOS Version:        \(input.osVersion)")
+        if let ver = input.macOSVersion {
+            lines.append("macOS 27.3+ Mode:     \(ver.isMacOS27_3OrLater ? "Yes (\(ver.displayString))" : "No (\(ver.displayString))")")
+        }
         lines.append("")
 
         lines.append("## Permissions & Health")
         lines.append("Overall Status:       \(input.permissionSnapshot.isHealthy ? "Healthy (All 3 Granted)" : input.permissionSnapshot.degradedBannerTitle)")
-        lines.append("Accessibility:        \(input.permissionSnapshot.isAccessibilityGranted ? "Granted" : "Missing")")
+        lines.append("Accessibility:        \(input.permissionSnapshot.accessibilityTrustState.diagnosticSummary)")
+        if let diag = input.accessibilityDiagnostics {
+            let obsState = diag.isMenuBarAgentAttached
+                ? "Attached"
+                : (diag.hasAttemptedMenuBarAgentAttach ? "Not Attached (AXError=\(diag.lastObserverErrorCode.map(String.init) ?? "none"))" : "Pending")
+            lines.append("MenuBarAgent Observer:\(obsState.isEmpty ? "" : " \(obsState)")")
+            if !diag.deniedBundleIDs.isEmpty {
+                lines.append("Denied AX Targets:    \(diag.deniedBundleIDs.joined(separator: ", "))")
+            }
+        }
         lines.append("controlcenter.plist:  \(input.permissionSnapshot.hasControlCenterPlistAccess ? "Granted" : "Missing")")
         lines.append("MenuBar.plist:        \(input.permissionSnapshot.hasMenuBarLayoutPlistAccess ? "Granted" : "Missing")")
         lines.append("Onboarding Completed: \(input.permissionSnapshot.hasCompletedOnboarding ? "Yes" : "No")")
@@ -112,8 +133,13 @@ public enum DiagnosticReportBuilder {
         lines.append("")
 
         lines.append("## Runtime State")
+        lines.append("Barwise Icon:         \(input.layoutConfig.hideMenuBarIcon ? "Hidden" : "Visible")")
         lines.append("Paused:               \(input.isPaused ? "Yes" : "No")")
         lines.append("Presentation Mode:    \(input.isPresentationActive ? "Active" : "Off") (Auto: \(input.layoutConfig.autoPresentationEnabled ? "On" : "Off"))")
+        if let tapSummary = input.eventTapDemandSummary {
+            lines.append("Event Tap Mode:       \(tapSummary)")
+        }
+        lines.append("⌘-Drag to Drawer:     \(input.layoutConfig.commandDragToDrawerEnabled ? "Enabled" : "Disabled")")
         lines.append("System Appearance:    \(input.isDarkMode ? "Dark" : "Light")")
         lines.append("Reduce Transparency:  \(input.isReduceTransparencyEnabled ? "Enabled (overlays covered by Window Server)" : "Off")")
         lines.append("Overlay Summary:      \(input.activeOverlaySummary)")
@@ -160,7 +186,7 @@ public enum DiagnosticReportBuilder {
         lines.append("Layout Schema:        v\(input.layoutConfig.schemaVersion)")
         lines.append("New App Default:      \(input.layoutConfig.newAppDefault == .hidden ? "Hidden" : "Visible")")
         lines.append("Rules:                \(input.layoutConfig.rules.count) total (Visible: \(visibleCount), Hidden: \(hiddenCount), Always Hidden: \(alwaysHiddenCount), Frontmost: \(frontmostCount))")
-        lines.append("Empty-Space Triggers: Click=\(input.layoutConfig.emptySpaceTriggers.clickEnabled), Hover=\(input.layoutConfig.emptySpaceTriggers.hoverEnabled) (\(input.layoutConfig.emptySpaceTriggers.hoverDelayMs)ms)")
+        lines.append("Empty-Space Triggers: Click=\(input.layoutConfig.emptySpaceTriggers.clickEnabled), Hover=\(input.layoutConfig.emptySpaceTriggers.hoverEnabled) (\(input.layoutConfig.emptySpaceTriggers.hoverDelayMs)ms), ContextMenu=AlwaysOn")
         lines.append("Appearance Schema:    v\(input.appearanceConfig.schemaVersion)")
         lines.append("Menu Bar Styling:     \(input.appearanceConfig.menuBarStylingEnabled ? "Enabled" : "Off") (Theme: \(input.appearanceConfig.activeThemeId), Override: \(input.appearanceConfig.activeStyleOverride != nil ? "Yes" : "No"))")
         lines.append("Custom Themes Saved:  \(input.appearanceConfig.customThemes.count)")

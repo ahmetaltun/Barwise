@@ -3,9 +3,6 @@ import Foundation
 /// Shared layout metrics for the single-row floating Barwise Bar so sizing,
 /// horizontal scroll checks, SwiftUI rendering, and in-bar drag hit-testing stay in sync.
 public enum BarwiseBarLayoutMetrics {
-    /// Width of trailing divider (1pt), HStack inter-item gaps (20pt), and fallback `⋯` button (26pt).
-    public static let trailingChromeWidth: Double = 47.0
-
     public static func defaultResolvedSpacing(for config: BarwiseBarConfig) -> ResolvedBarwiseBarSpacing {
         BarwiseCoreBindings.resolveBarwiseBarSpacing(
             menuBarSpacing: BarwiseCoreBindings.defaultMenuBarSpacingConfig(),
@@ -42,7 +39,7 @@ public enum BarwiseBarLayoutMetrics {
     }
 
     public static func horizontalChromeWidth(for config: BarwiseBarConfig) -> Double {
-        Double(config.horizontalPaddingPt) * 2.0 + trailingChromeWidth
+        Double(config.horizontalPaddingPt) * 2.0
     }
 
     public static func entryWidth(
@@ -136,9 +133,12 @@ public final class SecondaryBarCoordinator {
     public private(set) var panelFrame: BarwiseRect?
     public private(set) var isPointerInsidePanel = false
     public private(set) var isMirroredMenuOpen = false
+    public private(set) var isSettingsPreviewPinned = false
 
     /// Called whenever panel visibility, items, or geometry changes so AppKit updates the `NSPanel`.
     public var onPresentationChanged: (() -> Void)?
+    /// Called whenever `isSettingsPreviewPinned` changes (including auto-unpin on Pause, Presentation Mode, or Esc).
+    public var onSettingsPreviewPinnedChanged: ((Bool) -> Void)?
 
     private var autoHideTask: Task<Void, Never>?
     private var anchorHoverTask: Task<Void, Never>?
@@ -176,6 +176,24 @@ public final class SecondaryBarCoordinator {
         onPresentationChanged?()
     }
 
+    /// Pins the floating Barwise Bar open while the user previews appearance/geometry inside Settings,
+    /// ignoring outside clicks and auto-hide timers until unpinned.
+    public func setSettingsPreviewPinned(_ pinned: Bool) {
+        guard isSettingsPreviewPinned != pinned else { return }
+        isSettingsPreviewPinned = pinned
+        onSettingsPreviewPinnedChanged?(pinned)
+        if pinned {
+            cancelTimers()
+            if !visibility.engineState.isRevealed {
+                visibility.dispatch(.clickReveal(includeAlwaysHidden: false))
+            } else {
+                syncFromVisibility()
+            }
+        } else if isPanelVisible {
+            visibility.dispatch(.conceal)
+        }
+    }
+
     /// Recomputes panel visibility, filtered items, and clamped screen frame from `VisibilityCoordinator`.
     public func syncFromVisibility() {
         let state = visibility.engineState
@@ -184,8 +202,7 @@ public final class SecondaryBarCoordinator {
             config: visibility.config
         )
         let shouldShow =
-            state.isRevealed
-            && visibility.activeDisplayRevealMode() == .barwiseBar
+            (isSettingsPreviewPinned || (state.isRevealed && visibility.activeDisplayRevealMode() == .barwiseBar))
             && !state.isPaused
             && !presentationActive
 
@@ -220,6 +237,10 @@ public final class SecondaryBarCoordinator {
             }
         } else {
             cancelTimers()
+            if (state.isPaused || presentationActive) && isSettingsPreviewPinned {
+                isSettingsPreviewPinned = false
+                onSettingsPreviewPinnedChanged?(false)
+            }
             isPanelVisible = false
             items = []
             entries = []
@@ -273,7 +294,7 @@ public final class SecondaryBarCoordinator {
             config: cfg,
             resolvedSpacing: resolvedSpacing
         )
-        let totalWidth = min(displayMaxWidth, max(88.0, requiredWidth))
+        let totalWidth = min(displayMaxWidth, max(44.0, requiredWidth))
         let totalHeight = BarwiseBarLayoutMetrics.panelHeight(for: cfg)
         return BarwiseSize(width: totalWidth, height: totalHeight)
     }
@@ -287,7 +308,7 @@ public final class SecondaryBarCoordinator {
             config: cfg,
             resolvedSpacing: resolvedSpacing
         )
-        let totalWidth = min(displayMaxWidth, max(88.0, requiredWidth))
+        let totalWidth = min(displayMaxWidth, max(44.0, requiredWidth))
         let totalHeight = BarwiseBarLayoutMetrics.panelHeight(for: cfg)
         return BarwiseSize(width: totalWidth, height: totalHeight)
     }
@@ -324,7 +345,7 @@ public final class SecondaryBarCoordinator {
 
     public func handlePointerExitedPanel() {
         isPointerInsidePanel = false
-        guard isPanelVisible, !isMirroredMenuOpen else { return }
+        guard isPanelVisible, !isMirroredMenuOpen, !isSettingsPreviewPinned else { return }
 
         switch barConfig.autoHide {
         case .pointerLeave:
@@ -340,7 +361,7 @@ public final class SecondaryBarCoordinator {
     }
 
     public func handleOutsideClick() {
-        guard isPanelVisible, !isMirroredMenuOpen else { return }
+        guard isPanelVisible, !isMirroredMenuOpen, !isSettingsPreviewPinned else { return }
         if barConfig.autoHide != .manualToggle {
             visibility.dispatch(.conceal)
         }
@@ -348,6 +369,10 @@ public final class SecondaryBarCoordinator {
 
     public func handleEscape() {
         guard isPanelVisible else { return }
+        if isSettingsPreviewPinned {
+            isSettingsPreviewPinned = false
+            onSettingsPreviewPinnedChanged?(false)
+        }
         visibility.dispatch(.conceal)
     }
 
@@ -368,7 +393,7 @@ public final class SecondaryBarCoordinator {
     // MARK: - Helpers
 
     private func scheduleDelayedAutoHideIfNeeded() {
-        guard barConfig.autoHide == .delayedTimer else { return }
+        guard !isSettingsPreviewPinned, barConfig.autoHide == .delayedTimer else { return }
         let delayMs = max(barConfig.autoHideDelayMs, 1_000)
         scheduleAutoHide(afterMs: delayMs, isHoverLeave: false)
     }

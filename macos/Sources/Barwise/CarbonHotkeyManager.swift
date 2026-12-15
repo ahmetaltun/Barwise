@@ -18,6 +18,26 @@ final class CarbonHotkeyManager: HotkeyRegistering, @unchecked Sendable {
     private var callback: (@Sendable (HotkeyAction) -> Void)?
     private var escapeHotKeyRef: EventHotKeyRef?
     private var escapeCallback: (@Sendable () -> Void)?
+    private var registrationStatuses: [HotkeyAction: HotkeyRegistrationStatus] = [:]
+    private var statusChangedHandler: (@Sendable ([HotkeyAction: HotkeyRegistrationStatus]) -> Void)?
+
+    func setOnRegistrationStatusChanged(
+        _ handler: @escaping @Sendable ([HotkeyAction: HotkeyRegistrationStatus]) -> Void
+    ) {
+        lock.lock()
+        statusChangedHandler = handler
+        let snapshot = registrationStatuses
+        lock.unlock()
+        if !snapshot.isEmpty {
+            handler(snapshot)
+        }
+    }
+
+    func latestRegistrationStatuses() -> [HotkeyAction: HotkeyRegistrationStatus] {
+        lock.lock()
+        defer { lock.unlock() }
+        return registrationStatuses
+    }
 
     func registerHotkeys(
         _ bindings: [HotkeyBinding],
@@ -96,7 +116,18 @@ final class CarbonHotkeyManager: HotkeyRegistering, @unchecked Sendable {
         unregisterOnMain()
         installHandlerIfNeededOnMain()
 
-        for (idx, binding) in bindings.enumerated() where binding.enabled && binding.modifiers != 0 {
+        var statuses: [HotkeyAction: HotkeyRegistrationStatus] = [:]
+
+        for (idx, binding) in bindings.enumerated() {
+            guard binding.enabled else {
+                statuses[binding.action] = .disabled
+                continue
+            }
+            guard binding.modifiers != 0 else {
+                statuses[binding.action] = .invalid("Enabled shortcut must include at least one modifier key.")
+                continue
+            }
+
             let numericID = UInt32(idx + 1)
             let carbonMods = carbonModifiers(from: binding.modifiers)
             let hotKeyID = EventHotKeyID(signature: Self.signature, id: numericID)
@@ -112,11 +143,19 @@ final class CarbonHotkeyManager: HotkeyRegistering, @unchecked Sendable {
             if status == noErr, let ref {
                 hotKeyRefs[numericID] = ref
                 idToAction[numericID] = binding.action
+                statuses[binding.action] = .registered
                 logger.info("Registered global hotkey \(binding.displayLabel, privacy: .public) (id=\(numericID, privacy: .public))")
             } else {
+                statuses[binding.action] = .conflict(osStatus: status)
                 logger.warning("Failed to register global hotkey \(binding.displayLabel, privacy: .public): OSStatus \(status, privacy: .public)")
             }
         }
+
+        lock.lock()
+        registrationStatuses = statuses
+        let handler = statusChangedHandler
+        lock.unlock()
+        handler?(statuses)
     }
 
     private func unregisterOnMain() {

@@ -670,6 +670,24 @@ public struct CoreBridge: Sendable {
         }
     }
 
+    public func discardActiveStyleOverride(config: AppearanceConfig) -> AppearanceConfig {
+        BarwiseCoreBindings.appearanceDiscardActiveOverride(config: config)
+    }
+
+    public func updateCustomTheme(
+        config: AppearanceConfig,
+        themeID: String,
+        newName: String? = nil
+    ) throws -> AppearanceConfig {
+        try mapError {
+            try BarwiseCoreBindings.appearanceUpdateCustomTheme(
+                config: config,
+                themeId: themeID,
+                newName: newName
+            )
+        }
+    }
+
     public func deleteCustomTheme(
         config: AppearanceConfig,
         themeID: String
@@ -809,6 +827,10 @@ public struct CoreBridge: Sendable {
         }
     }
 
+    public func formatSpacingBaselineLabel(_ baseline: SpacingBaseline?) -> String? {
+        BarwiseCoreBindings.formatSpacingBaselineLabel(baseline: baseline)
+    }
+
     public func updateMenuBarSpacing(
         config: LayoutConfig,
         menuBarSpacing: MenuBarSpacingConfig
@@ -841,6 +863,18 @@ public struct CoreBridge: Sendable {
                 layout: layout,
                 appearance: appearance,
                 exportedAtUnixMs: exportedAtUnixMs
+            )
+        }
+    }
+
+    public func previewBarwiseBundleJSON(
+        jsonPayload: String,
+        currentLayout: LayoutConfig
+    ) throws -> BundleImportPreview {
+        try mapError {
+            try BarwiseCoreBindings.previewBarwiseBundleJson(
+                jsonPayload: jsonPayload,
+                currentLayout: currentLayout
             )
         }
     }

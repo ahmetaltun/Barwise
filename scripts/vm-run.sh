@@ -24,24 +24,35 @@ resolve_vm_host() {
     return 0
   fi
 
-  local discovered
-  discovered="$(discover_bridge_peer)"
-  if [[ -z "$discovered" ]]; then
-    # Trigger IPv6 multicast neighbor discovery on bridge100 if table is cold
-    ping6 -c 1 "ff02::1%${VM_BRIDGE_IF}" >/dev/null 2>&1 || true
-    discovered="$(discover_bridge_peer)"
-  fi
+  local candidates=("$VM_BRIDGE_IF")
+  local iface
+  for iface in $(ifconfig -l 2>/dev/null | tr ' ' '\n' | grep '^bridge10'); do
+    if [[ "$iface" != "$VM_BRIDGE_IF" ]]; then
+      candidates+=("$iface")
+    fi
+  done
 
-  if [[ -z "$discovered" ]]; then
-    echo "Error: Could not discover an active UTM VM IPv6 link-local peer on ${VM_BRIDGE_IF}." >&2
-    echo "Ensure the macOS 27 UTM VM is running with a Shared/Host-Only NIC, or set BARWISE_VM_SSH_HOST in local.env." >&2
-    exit 1
-  fi
-  echo "$discovered"
+  local discovered=""
+  for iface in "${candidates[@]}"; do
+    discovered="$(discover_bridge_peer "$iface")"
+    if [[ -z "$discovered" ]]; then
+      ping6 -c 1 "ff02::1%${iface}" >/dev/null 2>&1 || true
+      discovered="$(discover_bridge_peer "$iface")"
+    fi
+    if [[ -n "$discovered" ]]; then
+      echo "$discovered"
+      return 0
+    fi
+  done
+
+  echo "Error: Could not discover an active UTM VM IPv6 link-local peer on ${candidates[*]}." >&2
+  echo "Ensure the macOS 27 UTM VM is running with a Shared/Host-Only NIC, or set BARWISE_VM_SSH_HOST in local.env." >&2
+  exit 1
 }
 
 discover_bridge_peer() {
-  ndp -an 2>/dev/null | awk -v iface="$VM_BRIDGE_IF" '
+  local iface="${1:-$VM_BRIDGE_IF}"
+  ndp -an 2>/dev/null | awk -v iface="$iface" '
     $1 ~ ("^fe80::.*%" iface "$") && $2 ~ /:/ && $4 != "permanent" {
       print $1; exit
     }

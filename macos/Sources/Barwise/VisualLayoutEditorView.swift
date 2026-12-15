@@ -19,6 +19,10 @@ struct VisualLayoutEditorView: View {
     @State private var targetedFineTuneSlotKey: String?
     @State private var confirmResetLayout: Bool = false
 
+    private var isFiltered: Bool {
+        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || filterKind != .all
+    }
+
     private var board: LayoutBoardSnapshot {
         LayoutBoardModel.build(
             discoveredApps: model.discoveredApps,
@@ -41,41 +45,101 @@ struct VisualLayoutEditorView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    sectionTray(
-                        title: "Visible Menu Bar",
-                        subtitle: "Shown on the top menu bar. Drag chips left/right to reorder, or drag into Hidden / Always Hidden below.",
-                        symbol: "menubar.rectangle",
-                        accent: .blue,
-                        section: .visible,
-                        items: currentBoard.visible,
-                        allowHorizontalReorder: true,
-                        showRightEdgeAnchor: true,
-                        board: currentBoard
-                    )
+                    if !model.hasControlCenterGrant {
+                        PermissionInlineGate(
+                            title: "App Visibility File Access Needed",
+                            detail: "Grant access to group.com.apple.controlcenter.plist so Barwise can discover and hide third-party menu bar apps.",
+                            buttonTitle: "Grant Access…",
+                            action: { model.grantSpecificPlist(.controlCenter) }
+                        )
+                    }
 
-                    sectionTray(
-                        title: "Hidden (Barwise Bar)",
-                        subtitle: "Tucked away from the top bar and revealed on click, hover, or hotkey. Drag chips left/right to arrange Barwise Bar order.",
-                        symbol: "rectangle.dock",
-                        accent: .purple,
-                        section: .hidden,
-                        items: currentBoard.hidden,
-                        allowHorizontalReorder: true,
-                        showRightEdgeAnchor: false,
-                        board: currentBoard
-                    )
+                    if !model.hasMenuBarLayoutGrant {
+                        PermissionInlineGate(
+                            title: "Menu Bar Order File Access Needed for Reordering",
+                            detail: "Grant access to com.apple.MenuBar.plist to reorder visible icons without moving your cursor or fine-tune multi-icon apps.",
+                            buttonTitle: "Grant Access…",
+                            action: { model.grantSpecificPlist(.menuBarLayout) }
+                        )
+                    }
 
-                    sectionTray(
-                        title: "Always Hidden",
-                        subtitle: "Stays hidden from both the top bar and default Barwise Bar. Revealed via ⌥-click or Quick Search.",
-                        symbol: "eye.slash",
-                        accent: .orange,
-                        section: .alwaysHidden,
-                        items: currentBoard.alwaysHidden,
-                        allowHorizontalReorder: false,
-                        showRightEdgeAnchor: false,
-                        board: currentBoard
-                    )
+                    if isFiltered && currentBoard.visible.isEmpty && currentBoard.hidden.isEmpty && currentBoard.alwaysHidden.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.title2)
+                                .foregroundStyle(.secondary)
+                            Text("No Matching Menu Bar Items")
+                                .font(.headline)
+                            Text("No apps, system controls, or separators match the current search or category filter.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button("Clear Search & Filter") {
+                                searchQuery = ""
+                                filterKind = .all
+                            }
+                            .controlSize(.small)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
+                        .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    } else {
+                        if isFiltered {
+                            HStack(spacing: 8) {
+                                Image(systemName: "line.3.horizontal.decrease.circle")
+                                    .foregroundStyle(.blue)
+                                Text("Filter active — you can move items between sections, or clear the filter to drag-reorder top menu bar positions safely.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("Clear Filter") {
+                                    searchQuery = ""
+                                    filterKind = .all
+                                }
+                                .controlSize(.small)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+
+                        sectionTray(
+                            title: "Visible Menu Bar",
+                            subtitle: isFiltered
+                                ? "Shown on the top menu bar. Drag chips into Hidden / Always Hidden below, or use ⋯ on any chip."
+                                : "Shown on the top menu bar. Drag chips left/right to reorder, drag into Hidden / Always Hidden, or click ⋯ on any chip.",
+                            symbol: "menubar.rectangle",
+                            accent: .blue,
+                            section: .visible,
+                            items: currentBoard.visible,
+                            allowHorizontalReorder: !isFiltered && model.hasMenuBarLayoutGrant,
+                            showRightEdgeAnchor: !isFiltered,
+                            board: currentBoard
+                        )
+
+                        sectionTray(
+                            title: "Hidden (Barwise Bar)",
+                            subtitle: "Tucked away from the top bar and revealed on click, hover, or hotkey. Drag chips left/right to arrange Barwise Bar order.",
+                            symbol: "rectangle.dock",
+                            accent: .purple,
+                            section: .hidden,
+                            items: currentBoard.hidden,
+                            allowHorizontalReorder: !isFiltered,
+                            showRightEdgeAnchor: false,
+                            board: currentBoard
+                        )
+
+                        sectionTray(
+                            title: "Always Hidden",
+                            subtitle: "Stays hidden from both the top bar and default Barwise Bar. Revealed via ⌥-click or Quick Search.",
+                            symbol: "eye.slash",
+                            accent: .orange,
+                            section: .alwaysHidden,
+                            items: currentBoard.alwaysHidden,
+                            allowHorizontalReorder: false,
+                            showRightEdgeAnchor: false,
+                            board: currentBoard
+                        )
+                    }
 
                     visualSeparatorsCard
 
@@ -92,7 +156,7 @@ struct VisualLayoutEditorView: View {
                 model.resetLayoutRulesToDefault()
             }
         } message: {
-            Text("All Barwise-hidden menu bar apps and system controls will be restored to Visible, and New App Default will reset to Visible. Your hotkeys, display reveal modes, and themes will be preserved.")
+            Text("All Barwise-hidden menu bar apps and system controls will be restored to Visible, and New App Default will reset to Visible. Your separators, hotkeys, display reveal modes, and themes will be preserved.")
         }
     }
 
@@ -125,16 +189,10 @@ struct VisualLayoutEditorView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(width: 175)
+            .labelsHidden()
+            .frame(width: 240)
 
-            Button {
-                model.refresh()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .help("Refresh discovered apps and menu bar positions")
-
-            Button("Reset Layout...") {
+            Button("Reset Layout…") {
                 confirmResetLayout = true
             }
             .font(.caption)
@@ -246,6 +304,12 @@ struct VisualLayoutEditorView: View {
                 case .hidden:
                     targetLocation = .barwiseBar
                 case .alwaysHidden:
+                    model.postToast(
+                        key: "layout.drop.rejected",
+                        severity: .info,
+                        title: "Separators belong on the Top Bar or Barwise Bar",
+                        detail: "Passive visual separators cannot be placed in Always Hidden. Remove a separator if you no longer need it."
+                    )
                     return false
                 }
                 if sep.location != targetLocation {
@@ -257,6 +321,12 @@ struct VisualLayoutEditorView: View {
                 return false
             }
             if draggedItem.isProtected && section != .visible {
+                model.postToast(
+                    key: "layout.drop.rejected",
+                    severity: .info,
+                    title: "\(draggedItem.displayName) must stay Visible",
+                    detail: "Protected macOS and Barwise anchor items stay on the top menu bar so you can never lock yourself out of hidden items."
+                )
                 return false
             }
             if draggedItem.section != section {
@@ -344,11 +414,17 @@ struct VisualLayoutEditorView: View {
                 } else if item.slotCount > 1 || item.isShowWhileFrontmost {
                     HStack(spacing: 4) {
                         if item.slotCount > 1 {
-                            Text("\(item.slotCount) icons")
-                                .font(.system(size: 9, weight: .semibold))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 0.5)
-                                .background(Color.secondary.opacity(0.16), in: Capsule())
+                            Button {
+                                showFineTuneSlots = true
+                            } label: {
+                                Text("\(item.slotCount) icons")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 0.5)
+                                    .background(Color.secondary.opacity(0.16), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("macOS 27 shows or hides all \(item.slotCount) icons of \(item.displayName) together. Click to fine-tune individual icon order below.")
                         }
                         if item.isShowWhileFrontmost {
                             Text("Frontmost")
@@ -357,12 +433,29 @@ struct VisualLayoutEditorView: View {
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 0.5)
                                 .background(Color.blue.opacity(0.14), in: Capsule())
+                                .help("Temporarily reveals on the top menu bar while \(item.displayName) is the active frontmost app.")
                         }
                     }
                 }
             }
 
             Spacer(minLength: 0)
+
+            // Visible trailing menu so section moves, Show While Frontmost, and separator edits
+            // are discoverable via click & keyboard (not hidden exclusively behind right-click).
+            Menu {
+                chipActionMenuContent(for: item)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Item actions")
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 7)
@@ -386,54 +479,7 @@ struct VisualLayoutEditorView: View {
         )
         .help("\(item.displayName) (\(item.subtitle))")
         .contextMenu {
-            if let sep = item.separator {
-                Menu("Style") {
-                    ForEach([SeparatorStyle.hairline, .dot, .blankSpacer, .slash], id: \.self) { style in
-                        Button(LayoutBoardModel.separatorStyleTitle(style)) {
-                            model.updateSeparator(Self.applyingStyle(style, to: sep, core: model.coreBridge))
-                        }
-                    }
-                }
-                if sep.location == .topMenuBar {
-                    Button("Move to Barwise Bar") {
-                        var updated = sep
-                        updated.location = .barwiseBar
-                        model.updateSeparator(updated)
-                    }
-                } else {
-                    Button("Move to Top Menu Bar") {
-                        var updated = sep
-                        updated.location = .topMenuBar
-                        model.updateSeparator(updated)
-                    }
-                }
-                Divider()
-                Button("Remove Separator", role: .destructive) {
-                    model.removeSeparator(id: sep.id)
-                }
-            } else {
-                if !item.isProtected {
-                    Button("Move to Visible") { model.setSection(.visible, for: item.target) }
-                        .disabled(item.section == .visible)
-                    Button("Move to Hidden (Barwise Bar)") { model.setSection(.hidden, for: item.target) }
-                        .disabled(item.section == .hidden)
-                    Button("Move to Always Hidden") { model.setSection(.alwaysHidden, for: item.target) }
-                        .disabled(item.section == .alwaysHidden)
-                } else {
-                    Text("Protected — always stays visible")
-                }
-
-                if !item.isSystemControl && !item.isProtected {
-                    Divider()
-                    Toggle(
-                        "Show While Frontmost",
-                        isOn: Binding(
-                            get: { item.isShowWhileFrontmost },
-                            set: { model.setShowWhileFrontmost($0, for: item.target) }
-                        )
-                    )
-                }
-            }
+            chipActionMenuContent(for: item)
         }
 
         return Group {
@@ -479,7 +525,15 @@ struct VisualLayoutEditorView: View {
                                     return true
                                 }
                             } else if draggedItem.section != .hidden {
-                                if draggedItem.isProtected { return false }
+                                if draggedItem.isProtected {
+                                    model.postToast(
+                                        key: "layout.drop.rejected",
+                                        severity: .info,
+                                        title: "\(draggedItem.displayName) must stay Visible",
+                                        detail: "Protected anchor items stay on the top menu bar."
+                                    )
+                                    return false
+                                }
                                 model.setSection(.hidden, for: draggedItem.target)
                                 return true
                             }
@@ -502,6 +556,58 @@ struct VisualLayoutEditorView: View {
             } else {
                 chipContent
                     .draggable(item.id)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func chipActionMenuContent(for item: LayoutBoardItem) -> some View {
+        if let sep = item.separator {
+            Menu("Style") {
+                ForEach([SeparatorStyle.hairline, .dot, .blankSpacer, .slash], id: \.self) { style in
+                    Button(LayoutBoardModel.separatorStyleTitle(style)) {
+                        model.updateSeparator(Self.applyingStyle(style, to: sep, core: model.coreBridge))
+                    }
+                }
+            }
+            if sep.location == .topMenuBar {
+                Button("Move to Barwise Bar") {
+                    var updated = sep
+                    updated.location = .barwiseBar
+                    model.updateSeparator(updated)
+                }
+            } else {
+                Button("Move to Top Menu Bar") {
+                    var updated = sep
+                    updated.location = .topMenuBar
+                    model.updateSeparator(updated)
+                }
+            }
+            Divider()
+            Button("Remove Separator", role: .destructive) {
+                model.removeSeparator(id: sep.id)
+            }
+        } else {
+            if !item.isProtected {
+                Button("Move to Visible") { model.setSection(.visible, for: item.target) }
+                    .disabled(item.section == .visible)
+                Button("Move to Hidden (Barwise Bar)") { model.setSection(.hidden, for: item.target) }
+                    .disabled(item.section == .hidden)
+                Button("Move to Always Hidden") { model.setSection(.alwaysHidden, for: item.target) }
+                    .disabled(item.section == .alwaysHidden)
+            } else {
+                Text("Protected — always stays visible")
+            }
+
+            if !item.isSystemControl && !item.isProtected {
+                Divider()
+                Toggle(
+                    "Show While Frontmost",
+                    isOn: Binding(
+                        get: { item.isShowWhileFrontmost },
+                        set: { model.setShowWhileFrontmost($0, for: item.target) }
+                    )
+                )
             }
         }
     }
@@ -723,54 +829,58 @@ struct VisualLayoutEditorView: View {
     // MARK: - Organization Rules & Per-Display Reveal Mode (A4 / A6)
 
     private var organizationAndDisplaysCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Organization Rules & Displays")
+        let defaultModeLabel = model.defaultRevealMode == .inlineExpand ? "Inline Expand" : "Barwise Bar"
+
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Organization Rules & Per-Display Reveal Mode")
                 .font(.headline)
 
-            HStack {
-                Text("New Menu Bar Apps Default To")
-                Spacer()
-                Picker(
-                    "",
-                    selection: Binding(
-                        get: { model.newAppDefault },
-                        set: { model.setNewAppDefault($0) }
-                    )
-                ) {
-                    Text("Visible").tag(NewAppDefault.visible)
-                    Text("Hidden (Auto-Tuck)").tag(NewAppDefault.hidden)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("New Menu Bar Apps Default To")
+                    Spacer()
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { model.newAppDefault },
+                            set: { model.setNewAppDefault($0) }
+                        )
+                    ) {
+                        Text("Visible").tag(NewAppDefault.visible)
+                        Text("Hidden (Auto-Tuck)").tag(NewAppDefault.hidden)
+                    }
+                    .labelsHidden()
+                    .frame(width: 190)
                 }
-                .frame(width: 180)
-            }
 
-            HStack {
-                Text("Default Reveal Mode for Other Displays")
-                Spacer()
-                Picker(
-                    "",
-                    selection: Binding(
-                        get: { model.defaultRevealMode },
-                        set: { model.setDefaultRevealMode($0) }
-                    )
-                ) {
-                    Text("Barwise Bar").tag(RevealMode.barwiseBar)
-                    Text("Inline Expand").tag(RevealMode.inlineExpand)
-                }
-                .frame(width: 180)
-            }
-
-            HStack {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Menu Bar Item Spacing")
-                    Text(model.menuBarSpacingStatus.headline)
+                if model.newAppDefault == .hidden {
+                    Text("Auto-Tuck is ON: newly installed or first-seen menu bar apps will tuck directly into the Barwise Bar until you move them to Visible.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
-                Spacer()
-                Button("Customize in Appearance →") {
-                    model.selectedTab = .appearance
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Default Reveal Mode")
+                    Spacer()
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { model.defaultRevealMode },
+                            set: { model.setDefaultRevealMode($0) }
+                        )
+                    ) {
+                        Text("Barwise Bar").tag(RevealMode.barwiseBar)
+                        Text("Inline Expand").tag(RevealMode.inlineExpand)
+                    }
+                    .labelsHidden()
+                    .frame(width: 190)
                 }
-                .font(.caption)
+
+                Text("Barwise Bar opens a floating strip below the menu bar (ideal for notched MacBooks). Inline Expand temporarily reveals hidden items on the top bar (ideal for wide external monitors).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             Divider()
@@ -779,6 +889,8 @@ struct VisualLayoutEditorView: View {
                 .font(.subheadline.weight(.semibold))
 
             ForEach(model.connectedDisplays) { display in
+                let explicitOverride = model.explicitRevealModeOverride(forDisplayID: display.displayID)
+
                 HStack(spacing: 10) {
                     Image(systemName: display.hasNotch ? "laptopcomputer" : "display")
                         .foregroundStyle(.secondary)
@@ -802,25 +914,43 @@ struct VisualLayoutEditorView: View {
                                     .padding(.vertical, 1)
                                     .background(Color.secondary.opacity(0.15), in: Capsule())
                             }
+                            if explicitOverride != nil {
+                                Text("Custom")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.purple)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.purple.opacity(0.14), in: Capsule())
+                            }
                         }
-                        Text("\(display.widthPt) × \(display.heightPt) pt • \(display.displayID)")
+                        Text("\(display.widthPt) × \(display.heightPt) pt")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .help("Display ID: \(display.displayID)")
                     }
 
                     Spacer()
 
                     Picker(
                         "",
-                        selection: Binding(
-                            get: { model.revealMode(forDisplayID: display.displayID) },
-                            set: { model.setRevealMode($0, forDisplayID: display.displayID) }
+                        selection: Binding<RevealMode?>(
+                            get: { explicitOverride },
+                            set: { next in
+                                if let next {
+                                    model.setRevealMode(next, forDisplayID: display.displayID)
+                                } else {
+                                    model.clearDisplayRevealMode(displayID: display.displayID)
+                                }
+                            }
                         )
                     ) {
-                        Text("Barwise Bar").tag(RevealMode.barwiseBar)
-                        Text("Inline Expand").tag(RevealMode.inlineExpand)
+                        Text("Use Default (\(defaultModeLabel))").tag(RevealMode?.none)
+                        Divider()
+                        Text("Barwise Bar").tag(RevealMode?.some(.barwiseBar))
+                        Text("Inline Expand").tag(RevealMode?.some(.inlineExpand))
                     }
-                    .frame(width: 155)
+                    .labelsHidden()
+                    .frame(width: 195)
                 }
                 .padding(.vertical, 2)
             }
@@ -865,6 +995,11 @@ private struct SeparatorEditorRowView: View {
     let onRemove: () -> Void
 
     @State private var draftName: String
+    @State private var isExpanded: Bool = false
+    @State private var draftLeading: Double
+    @State private var draftTrailing: Double
+    @State private var draftOpacity: Double
+    @State private var isDraggingSlider: Bool = false
     @FocusState private var isNameFocused: Bool
 
     init(
@@ -878,6 +1013,9 @@ private struct SeparatorEditorRowView: View {
         self.onUpdate = onUpdate
         self.onRemove = onRemove
         _draftName = State(initialValue: separator.name)
+        _draftLeading = State(initialValue: Double(separator.leadingSpacePt))
+        _draftTrailing = State(initialValue: Double(separator.trailingSpacePt))
+        _draftOpacity = State(initialValue: Double(separator.opacityPercent))
     }
 
     var body: some View {
@@ -888,9 +1026,22 @@ private struct SeparatorEditorRowView: View {
         let isCustomSideSpace = separator.style != .blankSpacer
             && (separator.leadingSpacePt != defaultSide || separator.trailingSpacePt != defaultSide)
 
-        VStack(alignment: .leading, spacing: 7) {
-            // Row 1: Preview + ID badge + editable name + bar location + delete
+        VStack(alignment: .leading, spacing: 8) {
+            // Compact summary row (click chevron to expand detailed style/spacing/opacity sliders)
             HStack(spacing: 8) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        isExpanded.toggle()
+                    }
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14, height: 18)
+                }
+                .buttonStyle(.plain)
+                .help(isExpanded ? "Collapse separator controls" : "Customize style, spacing, and opacity")
+
                 SeparatorGlyphPreviewView(separator: separator)
                     .frame(width: 24, height: 20)
                     .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -907,20 +1058,21 @@ private struct SeparatorEditorRowView: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.caption)
                     .focused($isNameFocused)
-                    .onSubmit {
-                        commitDraftName()
-                    }
+                    .onSubmit { commitDraftName() }
                     .onChange(of: isNameFocused) { _, focused in
-                        if !focused {
-                            commitDraftName()
-                        }
+                        if !focused { commitDraftName() }
                     }
                     .onChange(of: separator.name) { _, newValue in
                         if !isNameFocused && draftName != newValue {
                             draftName = newValue
                         }
                     }
-                    .frame(minWidth: 110, maxWidth: 190)
+                    .frame(minWidth: 100, maxWidth: 170)
+
+                Text("\(LayoutBoardModel.separatorStyleTitle(separator.style)) · \(totalWidth) pt")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
 
                 Spacer(minLength: 4)
 
@@ -940,7 +1092,7 @@ private struct SeparatorEditorRowView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 165)
+                .frame(width: 158)
 
                 Button(role: .destructive) {
                     onRemove()
@@ -952,163 +1104,169 @@ private struct SeparatorEditorRowView: View {
                 .help("Remove separator")
             }
 
-            // Row 2: Style + width/default badge
-            HStack(spacing: 10) {
-                Picker(
-                    "",
-                    selection: Binding(
-                        get: { separator.style },
-                        set: { newStyle in
-                            onUpdate(VisualLayoutEditorView.applyingStyle(newStyle, to: separator, core: core))
+            if isExpanded {
+                Divider()
+
+                HStack(spacing: 10) {
+                    Picker(
+                        "",
+                        selection: Binding(
+                            get: { separator.style },
+                            set: { newStyle in
+                                onUpdate(VisualLayoutEditorView.applyingStyle(newStyle, to: separator, core: core))
+                            }
+                        )
+                    ) {
+                        Text("Hairline (|)").tag(SeparatorStyle.hairline)
+                        Text("Dot (•)").tag(SeparatorStyle.dot)
+                        Text("Blank Spacer").tag(SeparatorStyle.blankSpacer)
+                        Text("Slash (/)").tag(SeparatorStyle.slash)
+                    }
+                    .labelsHidden()
+                    .frame(width: 130)
+
+                    Spacer()
+
+                    if separator.style == .blankSpacer {
+                        HStack(spacing: 3) {
+                            ForEach(
+                                [(label: "S", pt: UInt32(10)), (label: "M", pt: UInt32(18)), (label: "L", pt: UInt32(28))],
+                                id: \.pt
+                            ) { preset in
+                                Button(preset.label) {
+                                    var updated = separator
+                                    updated.widthPt = preset.pt
+                                    updated.leadingSpacePt = 0
+                                    updated.trailingSpacePt = 0
+                                    onUpdate(updated)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .tint(separator.widthPt == preset.pt ? .accentColor : .secondary)
+                            }
                         }
-                    )
-                ) {
-                    Text("Hairline (|)").tag(SeparatorStyle.hairline)
-                    Text("Dot (•)").tag(SeparatorStyle.dot)
-                    Text("Blank Spacer").tag(SeparatorStyle.blankSpacer)
-                    Text("Slash (/)").tag(SeparatorStyle.slash)
-                }
-                .labelsHidden()
-                .frame(width: 125)
 
-                Spacer()
-
-                if separator.style == .blankSpacer {
-                    HStack(spacing: 3) {
-                        ForEach(
-                            [(label: "S", pt: UInt32(10)), (label: "M", pt: UInt32(18)), (label: "L", pt: UInt32(28))],
-                            id: \.pt
-                        ) { preset in
-                            Button(preset.label) {
+                        Stepper(
+                            value: Binding(
+                                get: { Int(separator.widthPt) },
+                                set: { newVal in
+                                    var updated = separator
+                                    updated.widthPt = UInt32(min(max(4, newVal), 64))
+                                    updated.leadingSpacePt = 0
+                                    updated.trailingSpacePt = 0
+                                    onUpdate(updated)
+                                }
+                            ),
+                            in: 4...64,
+                            step: 2
+                        ) {
+                            Text("\(separator.widthPt) pt")
+                                .font(.caption.monospacedDigit())
+                                .frame(width: 38, alignment: .trailing)
+                        }
+                        .controlSize(.small)
+                    } else {
+                        if isCustomSideSpace {
+                            Button("Reset \(defaultSide)/\(defaultSide)") {
                                 var updated = separator
-                                updated.widthPt = preset.pt
-                                updated.leadingSpacePt = 0
-                                updated.trailingSpacePt = 0
+                                updated.leadingSpacePt = defaultSide
+                                updated.trailingSpacePt = defaultSide
+                                draftLeading = Double(defaultSide)
+                                draftTrailing = Double(defaultSide)
                                 onUpdate(updated)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
-                            .tint(separator.widthPt == preset.pt ? .accentColor : .secondary)
+                            .help("Reset Left and Right spacing to the default \(defaultSide) pt")
                         }
-                    }
 
-                    Stepper(
-                        value: Binding(
-                            get: { Int(separator.widthPt) },
-                            set: { newVal in
-                                var updated = separator
-                                updated.widthPt = UInt32(min(max(4, newVal), 64))
-                                updated.leadingSpacePt = 0
-                                updated.trailingSpacePt = 0
-                                onUpdate(updated)
-                            }
-                        ),
-                        in: 4...64,
-                        step: 2
-                    ) {
-                        Text("\(separator.widthPt) pt")
-                            .font(.caption.monospacedDigit())
-                            .frame(width: 38, alignment: .trailing)
-                    }
-                    .controlSize(.small)
-                } else {
-                    if isCustomSideSpace {
-                        Button("Reset \(defaultSide)/\(defaultSide)") {
-                            var updated = separator
-                            updated.leadingSpacePt = defaultSide
-                            updated.trailingSpacePt = defaultSide
-                            onUpdate(updated)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                        .help("Reset Left and Right spacing to the default \(defaultSide) pt")
-                    }
-
-                    Text("Total \(totalWidth) pt")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.12), in: Capsule())
-                        .help("Total horizontal footprint (Left space + glyph + Right space)")
-                }
-            }
-            .padding(.leading, 32)
-
-            // Row 3 & 4: Left/Right spacing (min 2 pt, default 4 pt) + Opacity
-            if separator.style != .blankSpacer {
-                HStack(spacing: 14) {
-                    HStack(spacing: 6) {
-                        Text("Left")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 34, alignment: .leading)
-                        Slider(
-                            value: Binding(
-                                get: { Double(max(minSide, separator.leadingSpacePt)) },
-                                set: { newVal in
-                                    var updated = separator
-                                    updated.leadingSpacePt = UInt32(min(max(Int(minSide), Int(newVal.rounded())), 32))
-                                    onUpdate(updated)
-                                }
-                            ),
-                            in: Double(minSide)...32,
-                            step: 1
-                        )
-                        Text("\(separator.leadingSpacePt) pt")
+                        Text("Total \(totalWidth) pt")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
-                            .frame(width: 32, alignment: .trailing)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.secondary.opacity(0.12), in: Capsule())
                     }
+                }
+                .padding(.leading, 22)
 
-                    HStack(spacing: 6) {
-                        Text("Right")
+                if separator.style != .blankSpacer {
+                    HStack(spacing: 14) {
+                        HStack(spacing: 6) {
+                            Text("Left")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, alignment: .leading)
+                            Slider(
+                                value: $draftLeading,
+                                in: Double(minSide)...32,
+                                step: 1,
+                                onEditingChanged: { editing in
+                                    isDraggingSlider = editing
+                                    if !editing {
+                                        var updated = separator
+                                        updated.leadingSpacePt = UInt32(min(max(Int(minSide), Int(draftLeading.rounded())), 32))
+                                        onUpdate(updated)
+                                    }
+                                }
+                            )
+                            Text("\(Int(draftLeading.rounded())) pt")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, alignment: .trailing)
+                        }
+
+                        HStack(spacing: 6) {
+                            Text("Right")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, alignment: .leading)
+                            Slider(
+                                value: $draftTrailing,
+                                in: Double(minSide)...32,
+                                step: 1,
+                                onEditingChanged: { editing in
+                                    isDraggingSlider = editing
+                                    if !editing {
+                                        var updated = separator
+                                        updated.trailingSpacePt = UInt32(min(max(Int(minSide), Int(draftTrailing.rounded())), 32))
+                                        onUpdate(updated)
+                                    }
+                                }
+                            )
+                            Text("\(Int(draftTrailing.rounded())) pt")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, alignment: .trailing)
+                        }
+                    }
+                    .padding(.leading, 22)
+
+                    HStack(spacing: 8) {
+                        Text("Opacity")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .frame(width: 34, alignment: .leading)
+                            .frame(width: 48, alignment: .leading)
                         Slider(
-                            value: Binding(
-                                get: { Double(max(minSide, separator.trailingSpacePt)) },
-                                set: { newVal in
+                            value: $draftOpacity,
+                            in: 10...100,
+                            step: 5,
+                            onEditingChanged: { editing in
+                                isDraggingSlider = editing
+                                if !editing {
                                     var updated = separator
-                                    updated.trailingSpacePt = UInt32(min(max(Int(minSide), Int(newVal.rounded())), 32))
+                                    updated.opacityPercent = UInt32(min(max(10, Int(draftOpacity.rounded())), 100))
                                     onUpdate(updated)
                                 }
-                            ),
-                            in: Double(minSide)...32,
-                            step: 1
+                            }
                         )
-                        Text("\(separator.trailingSpacePt) pt")
+                        Text("\(Int(draftOpacity.rounded()))%")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
-                            .frame(width: 32, alignment: .trailing)
+                            .frame(width: 34, alignment: .trailing)
                     }
+                    .padding(.leading, 22)
                 }
-                .padding(.leading, 32)
-
-                HStack(spacing: 8) {
-                    Text("Opacity")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 48, alignment: .leading)
-                    Slider(
-                        value: Binding(
-                            get: { Double(separator.opacityPercent) },
-                            set: { newVal in
-                                var updated = separator
-                                updated.opacityPercent = UInt32(min(max(10, Int(newVal.rounded())), 100))
-                                onUpdate(updated)
-                            }
-                        ),
-                        in: 10...100,
-                        step: 5
-                    )
-                    Text("\(separator.opacityPercent)%")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 34, alignment: .trailing)
-                }
-                .padding(.leading, 32)
             }
         }
         .padding(.horizontal, 10)
@@ -1118,6 +1276,13 @@ private struct SeparatorEditorRowView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 0.75)
         )
+        .onChange(of: separator) { _, next in
+            if !isDraggingSlider {
+                draftLeading = Double(max(minSide, next.leadingSpacePt))
+                draftTrailing = Double(max(minSide, next.trailingSpacePt))
+                draftOpacity = Double(next.opacityPercent)
+            }
+        }
     }
 
     private func commitDraftName() {

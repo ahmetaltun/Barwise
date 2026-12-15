@@ -654,6 +654,107 @@ func emptyMenuBarClickRevealsBarwiseBarWithoutSameClickDismissal() async throws 
     #expect(!secondaryBar.isPanelVisible)
 }
 
+@Test("Empty menu bar space right-click and Control+click always open Barwise menu while honoring all exclusions")
+@MainActor
+func emptyMenuBarRightClickAndControlClickContextMenu() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend()
+    let ax = P2MockAccessibilityClient()
+    ax.appMenuFrames = [BarwiseRect(x: 0, y: 0, width: 380, height: 30)]
+    ax.visibleItems = [
+        AXMenuBarItemInfo(
+            bundleID: "com.apple.accessibility.AXVisualSupportAgent",
+            pid: 900,
+            frame: BarwiseRect(x: 1180, y: 0, width: 42, height: 30)
+        ),
+        AXMenuBarItemInfo(
+            bundleID: "com.example.clock",
+            pid: 100,
+            frame: BarwiseRect(x: 1300, y: 0, width: 212, height: 30)
+        ),
+    ]
+    let screens = P2MockScreens()
+    screens.anchorFrame = BarwiseRect(x: 1120, y: 0, width: 28, height: 30)
+    let clock = MockClock()
+
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+    #expect(visibility.config.emptySpaceTriggers.clickEnabled == false)
+    #expect(visibility.config.emptySpaceTriggers.hoverEnabled == false)
+
+    let controller = HoverClickController(
+        visibility: visibility,
+        accessibility: ax,
+        screens: screens,
+        clock: clock
+    )
+    var requests: [EmptySpaceContextMenuRequest] = []
+    controller.onRequestContextMenu = { requests.append($0) }
+    controller.rebuildBoundsCache()
+
+    // 1. Always ON: right-click on empty menu bar space triggers context menu right below menu bar.
+    let handledRight = controller.handlePointerEvent(
+        GlobalPointerEvent(kind: .rightMouseDown, location: BarwisePoint(x: 520, y: 15))
+    )
+    #expect(handledRight)
+    #expect(controller.lastContextMenuHit == .emptySpace)
+    #expect(requests.count == 1)
+    #expect(requests[0].displayID == "main")
+    #expect(requests[0].menuAnchorPoint == BarwisePoint(x: 520, y: 32))
+    #expect(!visibility.engineState.isRevealed)
+
+    // 2. Always ON: Control+left-click on empty space also triggers context menu (even when clickEnabled is ON).
+    try visibility.updateEmptySpaceTriggers(
+        EmptySpaceTriggerConfig(clickEnabled: true, hoverEnabled: false, hoverDelayMs: 200)
+    )
+    let handledCtrlClick = controller.handlePointerEvent(
+        GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 560, y: 12), controlPressed: true)
+    )
+    #expect(handledCtrlClick)
+    #expect(requests.count == 2)
+    #expect(requests[1].menuAnchorPoint == BarwisePoint(x: 560, y: 32))
+    #expect(!visibility.engineState.isRevealed)
+
+    // 3. Exclusions: app menu, notch, Barwise anchor, AXVisualSupportAgent pill, clock, outside menu bar.
+    let excludedPoints: [(BarwisePoint, EmptySpaceHitResult)] = [
+        (BarwisePoint(x: 150, y: 15), .overAppMenu),
+        (BarwisePoint(x: 750, y: 15), .overNotch),
+        (BarwisePoint(x: 1134, y: 15), .overStatusItem),
+        (BarwisePoint(x: 1200, y: 15), .overStatusItem),
+        (BarwisePoint(x: 1350, y: 15), .overStatusItem),
+        (BarwisePoint(x: 520, y: 80), .outsideMenuBar),
+    ]
+    for (pt, expectedHit) in excludedPoints {
+        let handled = controller.handlePointerEvent(GlobalPointerEvent(kind: .rightMouseDown, location: pt))
+        #expect(!handled)
+        #expect(controller.lastContextMenuHit == expectedHit)
+    }
+    #expect(requests.count == 2)
+
+    // 4. Suppressed while paused or in Presentation Mode, and resumes cleanly afterwards.
+    visibility.dispatch(.setPaused(paused: true))
+    #expect(!controller.handlePointerEvent(
+        GlobalPointerEvent(kind: .rightMouseDown, location: BarwisePoint(x: 520, y: 15))
+    ))
+    visibility.dispatch(.setPaused(paused: false))
+
+    visibility.dispatch(.setManualPresentation(enabled: true))
+    #expect(!controller.handlePointerEvent(
+        GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 520, y: 15), controlPressed: true)
+    ))
+    visibility.dispatch(.setManualPresentation(enabled: false))
+    #expect(requests.count == 2)
+    #expect(!visibility.engineState.isRevealed)
+}
+
 @Test("DragDropCoordinator supports ⌘-drag-in with 50ms settle and custom drag-out midpoint reorder")
 @MainActor
 func dragDropTwoWayInAndOut() async throws {

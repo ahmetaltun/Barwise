@@ -57,6 +57,8 @@ public final class OverlayCoordinator {
     private var lastPublishedConfig: AppearanceConfig?
     private var lastPublishedDarkMode: Bool = false
     private var lastPublishedReduceTransparency: Bool = false
+    private var liveMenuBarStylePreview: (darkMode: Bool, style: MenuBarStyle)?
+    private var liveBarwiseBarThemePreview: (mode: BarwiseBarThemeMode, customTheme: CustomBarwiseBarTheme)?
 
     public init(
         core: CoreBridge = CoreBridge(),
@@ -167,8 +169,9 @@ public final class OverlayCoordinator {
 
     /// Recomputes per-display overlay plans and Barwise Bar surface from current state.
     public func recompute() {
-        let style = core.resolveActiveMenuBarStyle(config: config, isDarkMode: isDarkMode)
-        let barStyle = core.resolveActiveBarwiseBarStyle(config: config, isDarkMode: isDarkMode)
+        let effectiveConfig = effectiveConfigWithLivePreviews()
+        let style = core.resolveActiveMenuBarStyle(config: effectiveConfig, isDarkMode: isDarkMode)
+        let barStyle = core.resolveActiveBarwiseBarStyle(config: effectiveConfig, isDarkMode: isDarkMode)
         let contrast = core.evaluateMenuBarContrast(style: style, isDarkMode: isDarkMode)
 
         let styleChanged = (style != activeMenuBarStyle)
@@ -252,6 +255,102 @@ public final class OverlayCoordinator {
         }
     }
 
+    /// Applies an in-memory top menu bar style preview during slider drags without disk `fsync` writes.
+    public func setLiveMenuBarStylePreview(darkMode: Bool, style: MenuBarStyle?) {
+        if let style {
+            if let existing = liveMenuBarStylePreview,
+               existing.darkMode == darkMode,
+               existing.style == style
+            {
+                return
+            }
+            liveMenuBarStylePreview = (darkMode: darkMode, style: style)
+        } else {
+            guard liveMenuBarStylePreview != nil else { return }
+            liveMenuBarStylePreview = nil
+        }
+        recompute()
+    }
+
+    /// Applies an in-memory Barwise Bar custom theme preview during slider drags without disk writes.
+    public func setLiveBarwiseBarThemePreview(
+        mode: BarwiseBarThemeMode,
+        customTheme: CustomBarwiseBarTheme?
+    ) {
+        if let customTheme {
+            if let existing = liveBarwiseBarThemePreview,
+               existing.mode == mode,
+               existing.customTheme == customTheme
+            {
+                return
+            }
+            liveBarwiseBarThemePreview = (mode: mode, customTheme: customTheme)
+        } else {
+            guard liveBarwiseBarThemePreview != nil else { return }
+            liveBarwiseBarThemePreview = nil
+        }
+        recompute()
+    }
+
+    /// Clears any in-memory live preview overrides (e.g., when closing Settings).
+    public func clearLiveStylePreviews() {
+        let hadPreview = liveMenuBarStylePreview != nil || liveBarwiseBarThemePreview != nil
+        liveMenuBarStylePreview = nil
+        liveBarwiseBarThemePreview = nil
+        if hadPreview {
+            recompute()
+        }
+    }
+
+    public var hasUnsavedStyleOverride: Bool {
+        config.activeStyleOverride != nil
+    }
+
+    public var activeCustomTheme: MenuBarTheme? {
+        config.customThemes.first(where: { $0.id == config.activeThemeId })
+    }
+
+    public func discardActiveStyleOverride() throws {
+        liveMenuBarStylePreview = nil
+        let updated = core.discardActiveStyleOverride(config: config)
+        try persistAppearance(updated)
+        recompute()
+    }
+
+    public func updateExistingCustomTheme(id: String, newName: String? = nil) throws {
+        liveMenuBarStylePreview = nil
+        let updated = try core.updateCustomTheme(config: config, themeID: id, newName: newName)
+        try persistAppearance(updated)
+        recompute()
+    }
+
+    public func previewBundleJSON(_ json: String) throws -> BundleImportPreview {
+        try core.previewBarwiseBundleJSON(
+            jsonPayload: json,
+            currentLayout: visibility.config
+        )
+    }
+
+    private func effectiveConfigWithLivePreviews() -> AppearanceConfig {
+        var effective = config
+        if let preview = liveMenuBarStylePreview {
+            if let next = try? core.updateActiveStyle(
+                config: effective,
+                isDarkMode: preview.darkMode,
+                style: preview.style
+            ) {
+                effective = next
+                // Preserve original styling-enabled state during passive preview if styling was off.
+                effective.menuBarStylingEnabled = config.menuBarStylingEnabled
+            }
+        }
+        if let barPreview = liveBarwiseBarThemePreview {
+            effective.barwiseBarThemeMode = barPreview.mode
+            effective.customBarwiseBarTheme = barPreview.customTheme
+        }
+        return effective
+    }
+
     // MARK: - Theme Selection & Editing
 
     public var allThemes: [MenuBarTheme] {
@@ -285,6 +384,7 @@ public final class OverlayCoordinator {
     }
 
     public func updateActiveStyle(forDarkMode darkMode: Bool, style: MenuBarStyle) throws {
+        liveMenuBarStylePreview = nil
         let updated = try core.updateActiveStyle(
             config: config,
             isDarkMode: darkMode,
@@ -317,6 +417,7 @@ public final class OverlayCoordinator {
         mode: BarwiseBarThemeMode,
         customTheme: CustomBarwiseBarTheme
     ) throws {
+        liveBarwiseBarThemePreview = nil
         let updated = try core.updateBarwiseBarTheme(
             config: config,
             mode: mode,
@@ -413,6 +514,12 @@ public final class OverlayCoordinator {
                   frame.width > 1.0,
                   frame.height > 1.0
             else {
+                continue
+            }
+            // macOS 27.3+: hug AXVisualSupportAgent's steady monochrome fallback icon (~22–38pt),
+            // but skip transient wide Live Activity pills (> 44pt) so the right Split Pill does
+            // not jump horizontally when Live Activities expand/collapse.
+            if item.bundleID == "com.apple.accessibility.AXVisualSupportAgent" && frame.width > 44.0 {
                 continue
             }
             frames.append(frame)

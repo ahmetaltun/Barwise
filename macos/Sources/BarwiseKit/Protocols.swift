@@ -113,6 +113,100 @@ public struct MirroredMenuEntry: Equatable, Hashable, Sendable {
     }
 }
 
+/// Tri-state Accessibility / macOS 27.3+ System & App Protection Override trust model (`M-028`).
+public enum AccessibilityTrustState: Equatable, Sendable {
+    /// No Accessibility / System & App Protection Override grant.
+    case missing
+    /// Process is partially trusted (e.g., macOS 27.3 "Choose Apps" without `MenuBarAgent` or all apps).
+    case scopedPartial(
+        menuBarAgentAttached: Bool,
+        deniedBundleIDs: [String],
+        lastObserverErrorCode: Int32?
+    )
+    /// Full override / unrestricted Accessibility access with `MenuBarAgent` observer healthy.
+    case fullOverride
+
+    public var isGranted: Bool {
+        switch self {
+        case .missing:
+            return false
+        case .scopedPartial, .fullOverride:
+            return true
+        }
+    }
+
+    public var isPartiallyScoped: Bool {
+        if case .scopedPartial = self {
+            return true
+        }
+        return false
+    }
+
+    public var isFullOverride: Bool {
+        self == .fullOverride
+    }
+
+    public var diagnosticSummary: String {
+        switch self {
+        case .missing:
+            return "Missing"
+        case .scopedPartial(let attached, let denied, let errCode):
+            var parts: [String] = []
+            parts.append("MenuBarAgent observer: \(attached ? "attached" : "not attached")")
+            if let errCode {
+                parts.append("AXError=\(errCode)")
+            }
+            if !denied.isEmpty {
+                parts.append("denied targets=\(denied.count)")
+            }
+            return "Partially Scoped (\(parts.joined(separator: ", ")))"
+        case .fullOverride:
+            return "Full Override / Granted"
+        }
+    }
+}
+
+/// Live runtime diagnostics reported by `AccessibilityClient` to distinguish missing vs partial 27.3 grants.
+public struct AccessibilityRuntimeDiagnostics: Equatable, Sendable {
+    public var isGloballyTrusted: Bool
+    public var isMenuBarAgentAttached: Bool
+    public var hasAttemptedMenuBarAgentAttach: Bool
+    public var lastObserverErrorCode: Int32?
+    public var deniedBundleIDs: [String]
+
+    public init(
+        isGloballyTrusted: Bool,
+        isMenuBarAgentAttached: Bool,
+        hasAttemptedMenuBarAgentAttach: Bool = false,
+        lastObserverErrorCode: Int32? = nil,
+        deniedBundleIDs: [String] = []
+    ) {
+        self.isGloballyTrusted = isGloballyTrusted
+        self.isMenuBarAgentAttached = isMenuBarAgentAttached
+        self.hasAttemptedMenuBarAgentAttach = hasAttemptedMenuBarAgentAttach
+        self.lastObserverErrorCode = lastObserverErrorCode
+        self.deniedBundleIDs = deniedBundleIDs.sorted()
+    }
+
+    /// Resolves the canonical tri-state trust classification.
+    public var resolvedTrustState: AccessibilityTrustState {
+        guard isGloballyTrusted else {
+            return .missing
+        }
+        let observerBlocked = hasAttemptedMenuBarAgentAttach
+            && !isMenuBarAgentAttached
+            && lastObserverErrorCode != nil
+        if observerBlocked || !deniedBundleIDs.isEmpty {
+            return .scopedPartial(
+                menuBarAgentAttached: isMenuBarAgentAttached,
+                deniedBundleIDs: deniedBundleIDs,
+                lastObserverErrorCode: lastObserverErrorCode
+            )
+        }
+        return .fullOverride
+    }
+}
+
 /// Protocol wrapping `AXUIElement` observation of `MenuBarAgent` and running apps' `AXExtrasMenuBar`.
 public protocol AccessibilityClient: Sendable {
     func isTrusted(prompt: Bool) -> Bool
@@ -130,6 +224,9 @@ public protocol AccessibilityClient: Sendable {
     func readMirroredMenu(bundleID: String, pid: Int32, itemIndex: Int) -> [MirroredMenuEntry]?
     func pressMirroredMenuItem(bundleID: String, pid: Int32, itemIndex: Int, axPath: [Int]) -> Bool
     func sendHIDClick(at point: BarwisePoint) -> Bool
+
+    // Phase 4.3 macOS 27.3+ runtime diagnostics extension
+    func accessibilityDiagnostics() -> AccessibilityRuntimeDiagnostics
 }
 
 public extension AccessibilityClient {
@@ -155,6 +252,14 @@ public extension AccessibilityClient {
 
     func sendHIDClick(at point: BarwisePoint) -> Bool {
         false
+    }
+
+    func accessibilityDiagnostics() -> AccessibilityRuntimeDiagnostics {
+        let trusted = isTrusted(prompt: false)
+        return AccessibilityRuntimeDiagnostics(
+            isGloballyTrusted: trusted,
+            isMenuBarAgentAttached: trusted
+        )
     }
 }
 
@@ -193,6 +298,7 @@ public protocol AppearanceObserving: Sendable {
 public enum GlobalEventKind: Equatable, Hashable, Sendable {
     case mouseMoved
     case leftMouseDown
+    case rightMouseDown
     case leftMouseDragged
     case leftMouseUp
     case escapePressed
@@ -203,24 +309,77 @@ public struct GlobalPointerEvent: Equatable, Sendable {
     public var location: BarwisePoint
     public var commandPressed: Bool
     public var optionPressed: Bool
+    public var controlPressed: Bool
 
     public init(
         kind: GlobalEventKind,
         location: BarwisePoint,
         commandPressed: Bool = false,
-        optionPressed: Bool = false
+        optionPressed: Bool = false,
+        controlPressed: Bool = false
     ) {
         self.kind = kind
         self.location = location
         self.commandPressed = commandPressed
         self.optionPressed = optionPressed
+        self.controlPressed = controlPressed
     }
 }
 
-/// Protocol wrapping passive `CGEventTap` monitoring (`B6`, `A5`).
+/// Protocol wrapping passive `CGEventTap` monitoring (`B6`, `A5`, `M-027`).
 public protocol GlobalEventMonitoring: Sendable {
     func startMonitoring(onEvent: @escaping @Sendable (GlobalPointerEvent) -> Void)
     func stopMonitoring()
+    func setDemand(_ demand: EventTapDemand)
+    func setLocalEscapeMonitorEnabled(_ enabled: Bool)
+}
+
+public extension GlobalEventMonitoring {
+    func setDemand(_ demand: EventTapDemand) {}
+    func setLocalEscapeMonitorEnabled(_ enabled: Bool) {}
+}
+
+/// Live OS registration status for a single global hotkey binding.
+public enum HotkeyRegistrationStatus: Equatable, Hashable, Sendable {
+    case registered
+    case disabled
+    case conflict(osStatus: Int32)
+    case invalid(String)
+
+    public var hasProblem: Bool {
+        switch self {
+        case .conflict, .invalid:
+            return true
+        case .registered, .disabled:
+            return false
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .registered:
+            return "Active"
+        case .disabled:
+            return "Off"
+        case .conflict:
+            return "Conflict"
+        case .invalid:
+            return "Invalid"
+        }
+    }
+
+    public var detailMessage: String {
+        switch self {
+        case .registered:
+            return "Registered with macOS and ready to use."
+        case .disabled:
+            return "Shortcut is turned off."
+        case .conflict(let status):
+            return "macOS rejected this shortcut (code \(status)) — it is likely in use by macOS or another app. Pick a different shortcut."
+        case .invalid(let reason):
+            return reason
+        }
+    }
 }
 
 /// Protocol wrapping Carbon `RegisterEventHotKey` global shortcuts (zero Input Monitoring permission).

@@ -79,6 +79,17 @@ public final class MenuBarSpacingCoordinator {
         self.statusSummary = initialSummary
     }
 
+    public var baselineDisplayLabel: String? {
+        core.formatSpacingBaselineLabel(baseline)
+    }
+
+    /// True when the saved pre-Barwise baseline already matches macOS Default (`nil` / `nil`),
+    /// so UI can avoid showing redundant "Restore Original" and "Reset to Normal" buttons side by side.
+    public var baselineMatchesMacOSDefault: Bool {
+        guard let baseline else { return false }
+        return baseline.originalSpacing == nil && baseline.originalSelectionPadding == nil
+    }
+
     // MARK: - Lifecycle & Refresh
 
     public func start() {

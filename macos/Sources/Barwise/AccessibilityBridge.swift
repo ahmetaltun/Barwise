@@ -27,6 +27,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         "com.apple.campo",
         "com.apple.TextInputMenuAgent",
         "com.apple.systemuiserver",
+        "com.apple.accessibility.AXVisualSupportAgent",
     ]
 
     private var axObserver: AXObserver?
@@ -38,6 +39,12 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
     private var onTrustStateChangedCallback: (@Sendable (Bool) -> Void)?
     private var lastKnownTrustState: Bool = AXIsProcessTrusted()
     private var isObserving = false
+
+    // macOS 27.3+ partial-scope diagnostics (`M-028`)
+    private var isMenuBarAgentAttachedFlag = false
+    private var hasAttemptedMenuBarAgentAttachFlag = false
+    private var lastObserverErrorCode: Int32?
+    private var deniedBundleIDs: Set<String> = []
 
     // In-memory snapshot cache (read instantaneously on @MainActor in < 0.05ms)
     private var cachedAllExtraItems: [AXMenuBarItemInfo] = []
@@ -176,10 +183,33 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         }
     }
 
+    /// Read-only snapshot of live Accessibility trust, observer attachment, and per-target denials (`M-028`).
+    /// Strictly side-effect-free (`M-025`).
+    func accessibilityDiagnostics() -> AccessibilityRuntimeDiagnostics {
+        let trusted = AXIsProcessTrusted()
+        lock.lock()
+        let attached = isMenuBarAgentAttachedFlag
+        let attempted = hasAttemptedMenuBarAgentAttachFlag
+        let lastErr = lastObserverErrorCode
+        let denied = Array(deniedBundleIDs)
+        lock.unlock()
+        return AccessibilityRuntimeDiagnostics(
+            isGloballyTrusted: trusted,
+            isMenuBarAgentAttached: attached,
+            hasAttemptedMenuBarAgentAttach: attempted,
+            lastObserverErrorCode: lastErr,
+            deniedBundleIDs: trusted ? denied : []
+        )
+    }
+
+    /// Swift 6 strict-concurrency-safe string value of `kAXTrustedCheckOptionPrompt`
+    /// (Apple's C header imports `kAXTrustedCheckOptionPrompt` as a mutable global `var`).
+    private static let trustedCheckOptionPromptKey = "AXTrustedCheckOptionPrompt"
+
     func isTrusted(prompt: Bool) -> Bool {
         let trusted: Bool
         if prompt {
-            let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            let options = [Self.trustedCheckOptionPromptKey: true] as CFDictionary
             trusted = AXIsProcessTrustedWithOptions(options)
         } else {
             trusted = AXIsProcessTrusted()
@@ -189,6 +219,9 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         let wasTrusted = lastKnownTrustState
         let changed = (trusted != wasTrusted)
         lastKnownTrustState = trusted
+        if !trusted {
+            deniedBundleIDs.removeAll()
+        }
         let trustCallback = changed ? onTrustStateChangedCallback : nil
         lock.unlock()
 
@@ -428,6 +461,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         for candidate in candidates {
             let children = extraMenuBarChildren(
                 forPID: candidate.pid,
+                bundleID: candidate.bundleID,
                 timeoutSeconds: Self.scanMessagingTimeoutSeconds
             )
             guard !children.isEmpty else { continue }
@@ -502,21 +536,58 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
 
     // MARK: - AX Mirroring & Geometry Helpers
 
-    private func extraMenuBarChildren(forPID pid: pid_t, timeoutSeconds: Float) -> [AXUIElement] {
+    private func recordTargetAXError(_ err: AXError, bundleID: String?) {
+        guard let bundleID, !bundleID.isEmpty else { return }
+        if err == .apiDisabled {
+            lock.lock()
+            let inserted = deniedBundleIDs.insert(bundleID).inserted
+            let callback = inserted ? onTrustStateChangedCallback : nil
+            let trusted = lastKnownTrustState
+            lock.unlock()
+            if inserted {
+                logger.warning("AX permission denied (.apiDisabled) for bundle \(bundleID, privacy: .public)")
+                if let callback {
+                    DispatchQueue.main.async {
+                        callback(trusted)
+                    }
+                }
+            }
+        } else if err == .success {
+            lock.lock()
+            let removed = deniedBundleIDs.remove(bundleID) != nil
+            let callback = removed ? onTrustStateChangedCallback : nil
+            let trusted = lastKnownTrustState
+            lock.unlock()
+            if removed, let callback {
+                DispatchQueue.main.async {
+                    callback(trusted)
+                }
+            }
+        }
+    }
+
+    private func extraMenuBarChildren(
+        forPID pid: pid_t,
+        bundleID: String? = nil,
+        timeoutSeconds: Float
+    ) -> [AXUIElement] {
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, timeoutSeconds)
 
         var extrasRef: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(appElement, "AXExtrasMenuBar" as CFString, &extrasRef)
         guard err == .success, let extrasRef, CFGetTypeID(extrasRef) == AXUIElementGetTypeID() else {
+            recordTargetAXError(err, bundleID: bundleID)
             return []
         }
         let extrasBar = unsafeDowncast(extrasRef, to: AXUIElement.self)
         var childrenRef: CFTypeRef?
         let childErr = AXUIElementCopyAttributeValue(extrasBar, kAXChildrenAttribute as CFString, &childrenRef)
         guard childErr == .success, let children = childrenRef as? [AXUIElement] else {
+            recordTargetAXError(childErr, bundleID: bundleID)
             return []
         }
+        recordTargetAXError(.success, bundleID: bundleID)
         return children
     }
 
@@ -682,10 +753,25 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
 
         detachOnMain()
 
+        lock.lock()
+        hasAttemptedMenuBarAgentAttachFlag = true
+        lock.unlock()
+
         var observer: AXObserver?
         let createErr = AXObserverCreate(pid, axLayoutChangedTrampoline, &observer)
         guard createErr == .success, let observer else {
+            lock.lock()
+            isMenuBarAgentAttachedFlag = false
+            lastObserverErrorCode = createErr.rawValue
+            let callback = onTrustStateChangedCallback
+            let trusted = lastKnownTrustState
+            lock.unlock()
             logger.error("AXObserverCreate failed for MenuBarAgent PID \(pid, privacy: .public): \(createErr.rawValue, privacy: .public)")
+            if let callback {
+                DispatchQueue.main.async {
+                    callback(trusted)
+                }
+            }
             return
         }
 
@@ -697,8 +783,22 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
             kAXLayoutChangedNotification as CFString,
             refcon
         )
-        if addErr != .success && addErr != .notificationAlreadyRegistered {
-            logger.warning("AXObserverAddNotification(AXLayoutChanged) returned \(addErr.rawValue, privacy: .public)")
+        guard addErr == .success || addErr == .notificationAlreadyRegistered else {
+            // Do NOT mark MenuBarAgent attached when notification registration fails (`M-028`).
+            // On macOS 27.3+, this happens when the user selected "Choose Apps" without MenuBarAgent.
+            lock.lock()
+            isMenuBarAgentAttachedFlag = false
+            lastObserverErrorCode = addErr.rawValue
+            let callback = onTrustStateChangedCallback
+            let trusted = lastKnownTrustState
+            lock.unlock()
+            logger.warning("AXObserverAddNotification(AXLayoutChanged) failed for MenuBarAgent PID \(pid, privacy: .public): AXError=\(addErr.rawValue, privacy: .public) (partial 27.3 scope?)")
+            if let callback {
+                DispatchQueue.main.async {
+                    callback(trusted)
+                }
+            }
+            return
         }
 
         CFRunLoopAddSource(
@@ -709,9 +809,21 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
 
         axObserver = observer
         observedMenuBarAgentPID = pid
+        lock.lock()
+        let hadPriorError = (lastObserverErrorCode != nil || !isMenuBarAgentAttachedFlag)
+        isMenuBarAgentAttachedFlag = true
+        lastObserverErrorCode = nil
+        let callback = hadPriorError ? onTrustStateChangedCallback : nil
+        let trusted = lastKnownTrustState
+        lock.unlock()
         watchMenuBarAgentExit(pid: pid)
         scheduleBackgroundSnapshotRefresh()
         logger.info("Attached AXLayoutChanged observer to MenuBarAgent (PID \(pid, privacy: .public))")
+        if let callback {
+            DispatchQueue.main.async {
+                callback(trusted)
+            }
+        }
     }
 
     private func watchMenuBarAgentExit(pid: pid_t) {
@@ -784,6 +896,9 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
             axObserver = nil
         }
         observedMenuBarAgentPID = nil
+        lock.lock()
+        isMenuBarAgentAttachedFlag = false
+        lock.unlock()
     }
 
     fileprivate func handleAXLayoutChanged() {

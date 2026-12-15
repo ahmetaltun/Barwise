@@ -5,6 +5,7 @@ public enum LayoutBoardFilterKind: String, CaseIterable, Identifiable, Sendable 
     case all
     case apps
     case systemControls
+    case separators
 
     public var id: String { rawValue }
 
@@ -13,6 +14,7 @@ public enum LayoutBoardFilterKind: String, CaseIterable, Identifiable, Sendable 
         case .all: return "All"
         case .apps: return "Apps"
         case .systemControls: return "System"
+        case .separators: return "Separators"
         }
     }
 }
@@ -248,7 +250,7 @@ public enum LayoutBoardModel {
             }
         }
 
-        if filterKind == .all {
+        if filterKind == .all || filterKind == .separators {
             for separator in config.separators {
                 let section: MenuBarSection = separator.location == .topMenuBar ? .visible : .hidden
                 let autosaveSuffix = "::\(core.separatorAutosaveName(separator.id))"

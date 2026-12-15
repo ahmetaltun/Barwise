@@ -55,7 +55,19 @@ public enum MenuBarPlistTarget: String, CaseIterable, Sendable, Identifiable, Co
         }
     }
 
+    /// Canonical relative path suffix expected for this plist target inside `~/Library/Group Containers`.
+    public var expectedPathSuffix: String {
+        "/\(relativeDirectoryPath)/\(fileName)"
+    }
+
+    /// Validates both the exact filename and its macOS 27 `Group Containers` directory location so
+    /// accidental copies on Desktop or Downloads cannot be mistakenly granted.
     public func matches(url: URL) -> Bool {
-        url.lastPathComponent == fileName
+        guard url.lastPathComponent == fileName else {
+            return false
+        }
+        let standardized = url.standardizedFileURL.path
+        let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
+        return standardized.hasSuffix(expectedPathSuffix) || resolved.hasSuffix(expectedPathSuffix)
     }
 }

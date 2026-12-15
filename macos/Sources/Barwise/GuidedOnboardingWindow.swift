@@ -107,17 +107,25 @@ final class GuidedOnboardingWindowController: NSObject, NSWindowDelegate {
             return
         }
 
-        let view = GuidedOnboardingView(model: model)
-        let hosting = NSHostingController(rootView: view)
-        let win = NSWindow(contentViewController: hosting)
+        let initialSize = NSSize(width: 620, height: 500)
+        let win = NSWindow(
+            contentRect: NSRect(origin: .zero, size: initialSize),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
         win.title = "Barwise Setup Assistant"
-        win.setContentSize(NSSize(width: 620, height: 500))
-        win.styleMask = [.titled, .closable]
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = true
-        win.center()
         win.isReleasedWhenClosed = false
         win.delegate = self
+
+        let view = GuidedOnboardingView(model: model)
+        let hosting = NSHostingController(rootView: view)
+        hosting.sizingOptions = []
+        win.contentViewController = hosting
+        win.setContentSize(initialSize)
+        win.center()
         window = win
 
         NSApp.activate()
@@ -270,38 +278,79 @@ private struct GuidedOnboardingView: View {
     }
 
     private var accessibilityStep: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let is27_3 = model.snapshot.macOSVersion.isMacOS27_3OrLater
+        let isPartial = model.snapshot.isPartiallyScopedAccessibility
+        let fullyTrusted = model.snapshot.isAccessibilityGranted && !isPartial
+
+        return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Step 1: Grant Accessibility Permission")
+                Text(is27_3 ? "Step 1: Grant System & App Protection Override" : "Step 1: Grant Accessibility Permission")
                     .font(.title2.bold())
                 Spacer()
-                statusBadge(granted: model.snapshot.isAccessibilityGranted)
+                statusBadge(granted: fullyTrusted)
             }
 
-            Text("Barwise uses macOS Accessibility to observe menu bar layout changes, mirror hidden app menus directly below the Barwise Bar without flicker, detect empty-space clicks, and hug Split Pill overlays around your icons.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+            Text(
+                is27_3
+                    ? "On macOS 27.3+, Apple renamed the Accessibility permission for utilities to **System & App Protection Override**. Barwise uses it solely to observe menu bar layout changes, mirror hidden app menus without flicker, detect enabled triggers, and hug Split Pill overlays. Barwise still has zero Screen Recording and zero Full Disk Access."
+                    : "Barwise uses macOS Accessibility to observe menu bar layout changes, mirror hidden app menus directly below the Barwise Bar without flicker, detect empty-space clicks, and hug Split Pill overlays around your icons."
+            )
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
 
-            VStack(alignment: .leading, spacing: 10) {
+            if isPartial {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(model.snapshot.degradedBannerDetail)
+                        .font(.caption)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
                 Text("How to enable:")
                     .font(.headline)
-                Text("1. Click **Request Accessibility Access** below (or open Privacy & Security → Accessibility).\n2. Toggle **Barwise** ON in the Accessibility list.\n3. This window updates automatically the moment macOS confirms trust.")
+                if is27_3 {
+                    Text(
+                        "1. Click **Register & Open Settings** below to open Privacy & Security → **System & App Protection Override**.\n2. Click **+** → **Recently Requested → Barwise** (or *Choose App…*).\n3. Click **Override System Protections** *(not “Choose Apps”)* so Barwise can observe `MenuBarAgent` and all menu bar apps, confirm Apple's disclosure cards, and authenticate.\n4. This window updates automatically once macOS confirms trust."
+                    )
                     .font(.callout)
                     .foregroundStyle(.secondary)
+
+                    Divider()
+
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.secondary)
+                        Text("Tip: macOS 27.3 displays a blue menu bar Live Activity badge for apps using this permission. To keep it quiet, click **(i)** next to Barwise in System & App Protection Override and turn off **Live Activities**.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("1. Click **Request Accessibility Access** below (or open Privacy & Security → Accessibility).\n2. Toggle **Barwise** ON in the Accessibility list.\n3. This window updates automatically the moment macOS confirms trust.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             HStack(spacing: 10) {
-                Button("Request Accessibility Access") {
+                Button(is27_3 ? "Register & Open Settings" : "Request Accessibility Access") {
                     model.onRequestAccessibility?()
+                    if is27_3 {
+                        model.onOpenAccessibilitySettings?()
+                    }
                     model.refreshLiveChecks()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(model.snapshot.isAccessibilityGranted)
+                .disabled(fullyTrusted)
 
-                Button("Open System Settings → Accessibility") {
+                Button(is27_3 ? "Open Protection Override…" : "Open System Settings → Accessibility") {
                     model.onOpenAccessibilitySettings?()
                 }
 
@@ -378,9 +427,13 @@ private struct GuidedOnboardingView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 checklistRow(
-                    title: "Accessibility Permission",
-                    detail: model.snapshot.isAccessibilityGranted ? "Trusted" : "Missing — menu mirroring & triggers paused",
-                    ok: model.snapshot.isAccessibilityGranted
+                    title: model.snapshot.macOSVersion.isMacOS27_3OrLater
+                        ? "System & App Protection Override"
+                        : "Accessibility Permission",
+                    detail: model.snapshot.isPartiallyScopedAccessibility
+                        ? "Limited scope — switch from 'Choose Apps' to 'Override System Protections'"
+                        : (model.snapshot.isAccessibilityGranted ? "Trusted" : "Missing — menu mirroring & triggers paused"),
+                    ok: model.snapshot.isAccessibilityGranted && !model.snapshot.isPartiallyScopedAccessibility
                 )
                 Divider()
                 checklistRow(
@@ -397,7 +450,13 @@ private struct GuidedOnboardingView: View {
                 Divider()
                 checklistRow(
                     title: "MenuBarAgent Layout Observer",
-                    detail: model.isMenuBarAgentAttached ? "Attached live" : "Waiting for Accessibility",
+                    detail: model.isMenuBarAgentAttached
+                        ? "Attached live"
+                        : (model.snapshot.isPartiallyScopedAccessibility
+                            ? "Blocked by partial scope — choose 'Override System Protections'"
+                            : (model.snapshot.macOSVersion.isMacOS27_3OrLater
+                                ? "Waiting for System & App Protection Override"
+                                : "Waiting for Accessibility")),
                     ok: model.isMenuBarAgentAttached
                 )
                 Divider()

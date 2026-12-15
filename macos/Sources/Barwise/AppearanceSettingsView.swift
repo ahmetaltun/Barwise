@@ -2,28 +2,42 @@ import AppKit
 import BarwiseKit
 import SwiftUI
 
-/// Dedicated Appearance Studio view inside the vertical-sidebar Barwise Settings window (`3.1` / `3.2`).
+/// Pane 4: Appearance — Dedicated Top Menu Bar visual styling, 6 built-in presets,
+/// Custom Saved Themes (with unsaved-edit protection), Light & Dark Style Studio, and Top Menu Bar Item Spacing.
 struct AppearanceSettingsView: View {
     @ObservedObject var model: BarwiseSettingsModel
 
     @State private var editingDarkMode: Bool = false
-    @State private var editingBarDarkMode: Bool = false
     @State private var newCustomThemeName: String = ""
     @State private var didInitMode = false
     @State private var themePendingDelete: MenuBarTheme?
+    @State private var pendingThemeSwitchID: String?
     @State private var showResetAppearanceConfirm: Bool = false
+    @State private var showCopyModeConfirm: Bool = false
+    @State private var liveStyleDraft: MenuBarStyle?
 
     private var editedStyle: MenuBarStyle {
-        model.styleForEditing(darkMode: editingDarkMode)
+        liveStyleDraft ?? model.styleForEditing(darkMode: editingDarkMode)
     }
 
     private var editedContrast: ContrastEvaluation {
-        model.contrastForEditing(darkMode: editingDarkMode)
+        if let liveStyleDraft {
+            return model.coreBridge.evaluateMenuBarContrast(style: liveStyleDraft, isDarkMode: editingDarkMode)
+        }
+        return model.contrastForEditing(darkMode: editingDarkMode)
+    }
+
+    private var trimmedCustomName: String {
+        String(newCustomThemeName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+    }
+
+    private var isDuplicateThemeName: Bool {
+        model.customThemeNameAlreadyExists(trimmedCustomName)
     }
 
     var body: some View {
         Form {
-            SwiftUI.Section("Menu Bar Styling") {
+            SwiftUI.Section("Top Menu Bar Styling") {
                 Toggle(
                     "Enable Menu Bar Visual Styling",
                     isOn: Binding(
@@ -54,26 +68,20 @@ struct AppearanceSettingsView: View {
                                 .foregroundStyle(.primary)
                         }
                         HStack(spacing: 8) {
-                            Button("Open Display Accessibility Settings...") {
-                                if let url = URL(string: "x-apple.systempreferences:com.apple.Accessibility-Settings.extension?Seeing_Display") {
-                                    NSWorkspace.shared.open(url)
-                                }
+                            Button("Open Display Accessibility Settings…") {
+                                model.openDisplayAccessibilitySettings()
                             }
-                            .font(.caption)
-                            Button("Open Menu Bar Settings...") {
-                                if let url = URL(string: "x-apple.systempreferences:com.apple.ControlCenter-Settings.extension") {
-                                    NSWorkspace.shared.open(url)
-                                }
+                            .controlSize(.small)
+                            Button("Open Menu Bar Settings…") {
+                                model.openMenuBarSystemSettings()
                             }
-                            .font(.caption)
+                            .controlSize(.small)
                         }
                     }
-                    .padding(8)
-                    .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                    .padding(10)
+                    .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
             }
-
-            MenuBarSpacingSettingsSection(model: model)
 
             SwiftUI.Section("Built-In Presets") {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 10)], spacing: 10) {
@@ -85,20 +93,33 @@ struct AppearanceSettingsView: View {
             }
 
             SwiftUI.Section("Custom Saved Themes") {
-                HStack(spacing: 8) {
-                    TextField("New custom theme name...", text: $newCustomThemeName)
-                        .textFieldStyle(.roundedBorder)
-                    Button("Save Current") {
-                        let trimmed = newCustomThemeName.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        model.saveCurrentAsCustomTheme(name: trimmed)
-                        newCustomThemeName = ""
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        TextField("Save active style as custom theme…", text: $newCustomThemeName)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                commitNewCustomTheme()
+                            }
+
+                        Button("Save New") {
+                            commitNewCustomTheme()
+                        }
+                        .disabled(trimmedCustomName.isEmpty || isDuplicateThemeName)
                     }
-                    .disabled(newCustomThemeName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if isDuplicateThemeName {
+                        HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text("A theme named \"\(trimmedCustomName)\" already exists. Pick a distinct name.")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
                 }
 
                 if model.appearanceConfig.customThemes.isEmpty {
-                    Text("No custom themes saved yet. Customize any preset below and save it here.")
+                    Text("No custom themes saved yet. Customize any preset below and save it here for 1-click switching from the menu bar.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -118,14 +139,15 @@ struct AppearanceSettingsView: View {
 
                             if isThemeSelected(custom.id) {
                                 Text("Active")
-                                    .font(.caption2)
+                                    .font(.caption2.weight(.semibold))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
                                     .background(Color.accentColor.opacity(0.18), in: Capsule())
                             } else {
                                 Button("Apply") {
-                                    model.selectTheme(id: custom.id)
+                                    requestThemeSwitch(to: custom.id)
                                 }
+                                .controlSize(.small)
                             }
 
                             Button(role: .destructive) {
@@ -141,6 +163,34 @@ struct AppearanceSettingsView: View {
             }
 
             SwiftUI.Section("Customize Active Theme (Light & Dark)") {
+                if !model.appearanceConfig.menuBarStylingEnabled {
+                    PermissionInlineGate(
+                        icon: "paintbrush.pointed.fill",
+                        tint: .blue,
+                        title: "Menu Bar Visual Styling Is Off",
+                        detail: "Enable Menu Bar Visual Styling (or pick a preset above) so your edits below appear live on the top macOS menu bar.",
+                        buttonTitle: "Enable Styling",
+                        action: { model.setMenuBarStylingEnabled(true) }
+                    )
+                }
+
+                if model.hasUnsavedStyleOverride {
+                    HStack(spacing: 8) {
+                        Image(systemName: "pencil.circle.fill")
+                            .foregroundStyle(.orange)
+                        Text("Unsaved modifications over this preset.")
+                            .font(.caption.weight(.medium))
+                        Spacer()
+                        Button("Revert to Preset") {
+                            liveStyleDraft = nil
+                            model.discardActiveStyleOverride()
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(8)
+                    .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
                 HStack {
                     Picker("Editing Mode", selection: $editingDarkMode) {
                         Text("Light Mode").tag(false)
@@ -148,178 +198,163 @@ struct AppearanceSettingsView: View {
                     }
                     .pickerStyle(.segmented)
                     .frame(width: 220)
+                    .onChange(of: editingDarkMode) { _, _ in
+                        liveStyleDraft = nil
+                        model.clearLiveAppearancePreviews()
+                    }
 
                     Spacer()
 
-                    Button(editingDarkMode ? "Copy Light → Dark" : "Copy Dark → Light") {
-                        let source = model.styleForEditing(darkMode: !editingDarkMode)
-                        model.updateActiveStyle(darkMode: editingDarkMode, style: source)
+                    Button(editingDarkMode ? "Copy Light → Dark…" : "Copy Dark → Light…") {
+                        showCopyModeConfirm = true
                     }
-                    .font(.caption)
+                    .controlSize(.small)
                 }
 
-                // Live miniature menu bar preview
+                if editingDarkMode != model.isSystemDarkMode {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .foregroundStyle(.blue)
+                        Text(
+                            editingDarkMode
+                                ? "Previewing Dark Mode — your Mac is currently in Light Mode, so live top menu bar updates apply when macOS switches to Dark Mode."
+                                : "Previewing Light Mode — your Mac is currently in Dark Mode, so live top menu bar updates apply when macOS switches to Light Mode."
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
+                // Live miniature menu bar preview + WCAG contrast badge
                 VStack(alignment: .leading, spacing: 6) {
                     liveMenuBarPreview(style: editedStyle, darkMode: editingDarkMode)
                     contrastBadge(editedContrast)
                 }
                 .padding(.vertical, 4)
 
-                Picker(
-                    "Bar Shape",
-                    selection: Binding(
-                        get: { editedStyle.shape },
-                        set: { newShape in updateEditedStyle { $0.shape = newShape } }
-                    )
-                ) {
-                    Text("Full Width").tag(MenuBarShape.fullWidth)
-                    Text("Rounded").tag(MenuBarShape.rounded)
-                    Text("Split / Paired Pills").tag(MenuBarShape.split)
-                }
+                Group {
+                    Picker(
+                        "Bar Shape",
+                        selection: Binding(
+                            get: { editedStyle.shape },
+                            set: { newShape in commitEditedStyle { $0.shape = newShape } }
+                        )
+                    ) {
+                        Text("Full Width").tag(MenuBarShape.fullWidth)
+                        Text("Rounded").tag(MenuBarShape.rounded)
+                        Text("Split / Paired Pills").tag(MenuBarShape.split)
+                    }
 
-                Picker(
-                    "Fill Material",
-                    selection: Binding(
-                        get: { fillKind(editedStyle.fill) },
-                        set: { newKind in
-                            updateEditedStyle { style in
-                                style.fill = defaultFill(for: newKind, darkMode: editingDarkMode)
+                    if editedStyle.shape == .split && !model.isAccessibilityTrusted {
+                        PermissionInlineGate(
+                            icon: "sparkles.rectangle.stack",
+                            tint: .orange,
+                            title: "Split Pills Are Using Geometric Fallback",
+                            detail: "Grant Accessibility permission so Split Pills dynamically hug your frontmost app menus and visible status icons.",
+                            buttonTitle: "Grant Accessibility…",
+                            action: { model.requestAccessibility() }
+                        )
+                    }
+
+                    Picker(
+                        "Fill Material",
+                        selection: Binding(
+                            get: { FillKindChoice(from: editedStyle.fill) },
+                            set: { newKind in
+                                commitEditedStyle { style in
+                                    style.fill = newKind.defaultFill(darkMode: editingDarkMode)
+                                }
                             }
-                        }
+                        )
+                    ) {
+                        Text("Liquid Glass").tag(FillKindChoice.liquidGlass)
+                        Text("Solid Color").tag(FillKindChoice.solidColor)
+                        Text("Linear Gradient").tag(FillKindChoice.linearGradient)
+                    }
+
+                    fillDetailControls(fill: editedStyle.fill)
+
+                    if editedStyle.shape != .fullWidth {
+                        DebouncedSliderRow(
+                            title: "Corner Radius",
+                            value: editedStyle.cornerRadiusPt,
+                            range: 0...16,
+                            step: 1,
+                            valueText: { "\(Int($0.rounded())) pt" },
+                            onLiveChange: { v in previewEditedStyle { $0.cornerRadiusPt = v } },
+                            onCommit: { v in commitEditedStyle { $0.cornerRadiusPt = v } }
+                        )
+                        DebouncedSliderRow(
+                            title: "Horizontal Inset",
+                            value: editedStyle.horizontalInsetPt,
+                            range: 0...24,
+                            step: 1,
+                            valueText: { "\(Int($0.rounded())) pt" },
+                            onLiveChange: { v in previewEditedStyle { $0.horizontalInsetPt = v } },
+                            onCommit: { v in commitEditedStyle { $0.horizontalInsetPt = v } }
+                        )
+                        DebouncedSliderRow(
+                            title: "Vertical Inset",
+                            value: editedStyle.verticalInsetPt,
+                            range: 0...6,
+                            step: 1,
+                            valueText: { "\(Int($0.rounded())) pt" },
+                            onLiveChange: { v in previewEditedStyle { $0.verticalInsetPt = v } },
+                            onCommit: { v in commitEditedStyle { $0.verticalInsetPt = v } }
+                        )
+                    }
+
+                    DebouncedSliderRow(
+                        title: "Border Width",
+                        value: editedStyle.borderWidthPt,
+                        range: 0...3,
+                        step: 0.25,
+                        valueText: { String(format: "%.2f pt", $0) },
+                        onLiveChange: { v in previewEditedStyle { $0.borderWidthPt = v } },
+                        onCommit: { v in commitEditedStyle { $0.borderWidthPt = v } }
                     )
-                ) {
-                    Text("Liquid Glass").tag(FillKind.liquidGlass)
-                    Text("Solid Color").tag(FillKind.solidColor)
-                    Text("Linear Gradient").tag(FillKind.linearGradient)
-                }
 
-                fillDetailControls(
-                    fill: editedStyle.fill,
-                    onUpdate: { newFill in updateEditedStyle { $0.fill = newFill } }
-                )
+                    if editedStyle.borderWidthPt > 0.01 {
+                        ColorPicker(
+                            "Border Color",
+                            selection: Binding(
+                                get: { editedStyle.borderColor.swiftUIColor },
+                                set: { color in commitEditedStyle { $0.borderColor = RgbaColor(swiftUIColor: color) } }
+                            ),
+                            supportsOpacity: true
+                        )
+                    }
 
-                if editedStyle.shape != .fullWidth {
-                    sliderRow(
-                        title: "Corner Radius: \(Int(editedStyle.cornerRadiusPt.rounded())) pt",
-                        value: Binding(
-                            get: { editedStyle.cornerRadiusPt },
-                            set: { v in updateEditedStyle { $0.cornerRadiusPt = v } }
-                        ),
+                    DebouncedSliderRow(
+                        title: "Shadow Radius",
+                        value: editedStyle.shadowRadiusPt,
                         range: 0...16,
-                        step: 1
+                        step: 1,
+                        valueText: { "\(Int($0.rounded())) pt" },
+                        onLiveChange: { v in previewEditedStyle { $0.shadowRadiusPt = v } },
+                        onCommit: { v in commitEditedStyle { $0.shadowRadiusPt = v } }
                     )
-                    sliderRow(
-                        title: "Horizontal Inset: \(Int(editedStyle.horizontalInsetPt.rounded())) pt",
-                        value: Binding(
-                            get: { editedStyle.horizontalInsetPt },
-                            set: { v in updateEditedStyle { $0.horizontalInsetPt = v } }
-                        ),
-                        range: 0...24,
-                        step: 1
-                    )
-                    sliderRow(
-                        title: "Vertical Inset: \(Int(editedStyle.verticalInsetPt.rounded())) pt",
-                        value: Binding(
-                            get: { editedStyle.verticalInsetPt },
-                            set: { v in updateEditedStyle { $0.verticalInsetPt = v } }
-                        ),
-                        range: 0...6,
-                        step: 1
-                    )
+
+                    if editedStyle.shadowRadiusPt > 0.01 {
+                        DebouncedSliderRow(
+                            title: "Shadow Opacity",
+                            value: editedStyle.shadowOpacity,
+                            range: 0...1,
+                            step: 0.05,
+                            valueText: { "\(Int(($0 * 100).rounded()))%" },
+                            onLiveChange: { v in previewEditedStyle { $0.shadowOpacity = v } },
+                            onCommit: { v in commitEditedStyle { $0.shadowOpacity = v } }
+                        )
+                    }
                 }
-
-                sliderRow(
-                    title: String(format: "Border Width: %.2f pt", editedStyle.borderWidthPt),
-                    value: Binding(
-                        get: { editedStyle.borderWidthPt },
-                        set: { v in updateEditedStyle { $0.borderWidthPt = v } }
-                    ),
-                    range: 0...3,
-                    step: 0.25
-                )
-
-                ColorPicker(
-                    "Border Color",
-                    selection: Binding(
-                        get: { editedStyle.borderColor.swiftUIColor },
-                        set: { color in updateEditedStyle { $0.borderColor = RgbaColor(swiftUIColor: color) } }
-                    ),
-                    supportsOpacity: true
-                )
-
-                sliderRow(
-                    title: "Shadow Radius: \(Int(editedStyle.shadowRadiusPt.rounded())) pt",
-                    value: Binding(
-                        get: { editedStyle.shadowRadiusPt },
-                        set: { v in updateEditedStyle { $0.shadowRadiusPt = v } }
-                    ),
-                    range: 0...16,
-                    step: 1
-                )
-
-                sliderRow(
-                    title: "Shadow Opacity: \(Int((editedStyle.shadowOpacity * 100).rounded()))%",
-                    value: Binding(
-                        get: { editedStyle.shadowOpacity },
-                        set: { v in updateEditedStyle { $0.shadowOpacity = v } }
-                    ),
-                    range: 0...1,
-                    step: 0.05
-                )
+                .disabled(!model.appearanceConfig.menuBarStylingEnabled)
+                .opacity(model.appearanceConfig.menuBarStylingEnabled ? 1.0 : 0.55)
             }
 
-            SwiftUI.Section("Barwise Bar Floating Panel Styling") {
-                Picker(
-                    "Barwise Bar Theme",
-                    selection: Binding(
-                        get: { model.appearanceConfig.barwiseBarThemeMode },
-                        set: { mode in
-                            model.updateBarwiseBarTheme(
-                                mode: mode,
-                                customTheme: model.appearanceConfig.customBarwiseBarTheme
-                            )
-                        }
-                    )
-                ) {
-                    Text("Match Menu Bar").tag(BarwiseBarThemeMode.matchMenuBar)
-                    Text("Custom Theme").tag(BarwiseBarThemeMode.custom)
-                }
-                .pickerStyle(.segmented)
-
-                if model.appearanceConfig.barwiseBarThemeMode == .matchMenuBar {
-                    Text("Inherits the active menu bar fill, border, and Light/Dark style while keeping its floating rounded shape. Falls back to native Liquid Glass when menu bar styling is Off.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    barwiseBarCustomEditor
-                }
-
-                Divider()
-
-                BarwiseBarSpacingSettingsSection(model: model)
-
-                Divider()
-
-                sliderRow(
-                    title: "Horizontal Padding: \(model.barwiseBarConfig.horizontalPaddingPt) pt",
-                    value: Binding(
-                        get: { Double(model.barwiseBarConfig.horizontalPaddingPt) },
-                        set: { v in model.updateBarwiseBar { $0.horizontalPaddingPt = UInt32(v.rounded()) } }
-                    ),
-                    range: 0...32,
-                    step: 1
-                )
-
-                sliderRow(
-                    title: "Vertical Padding: \(model.barwiseBarConfig.verticalPaddingPt) pt",
-                    value: Binding(
-                        get: { Double(model.barwiseBarConfig.verticalPaddingPt) },
-                        set: { v in model.updateBarwiseBar { $0.verticalPaddingPt = UInt32(v.rounded()) } }
-                    ),
-                    range: 0...24,
-                    step: 1
-                )
-            }
+            MenuBarSpacingSettingsSection(model: model)
 
             SwiftUI.Section("Reset") {
                 HStack {
@@ -327,7 +362,7 @@ struct AppearanceSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Reset Appearance to Defaults...") {
+                    Button("Reset Appearance to Defaults…") {
                         showResetAppearanceConfirm = true
                     }
                 }
@@ -353,15 +388,56 @@ struct AppearanceSettingsView: View {
             Text("Custom theme \"\(theme.name)\" will be permanently removed. If it is currently active, Barwise will switch back to Clear Glass.")
         }
         .confirmationDialog(
+            "Discard Unsaved Theme Modifications?",
+            isPresented: Binding(
+                get: { pendingThemeSwitchID != nil },
+                set: { if !$0 { pendingThemeSwitchID = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Discard Edits & Switch Theme", role: .destructive) {
+                if let nextID = pendingThemeSwitchID {
+                    liveStyleDraft = nil
+                    model.selectTheme(id: nextID)
+                }
+                pendingThemeSwitchID = nil
+            }
+            Button("Cancel", role: .cancel) {
+                pendingThemeSwitchID = nil
+            }
+        } message: {
+            Text("You have unsaved style edits on your current preset. Save them as a custom theme first if you want to keep them.")
+        }
+        .confirmationDialog(
+            editingDarkMode ? "Overwrite Dark Mode Style?" : "Overwrite Light Mode Style?",
+            isPresented: $showCopyModeConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(editingDarkMode ? "Copy Light → Dark" : "Copy Dark → Light", role: .destructive) {
+                let source = model.styleForEditing(darkMode: !editingDarkMode)
+                liveStyleDraft = nil
+                model.updateActiveStyle(darkMode: editingDarkMode, style: source)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                editingDarkMode
+                    ? "Your current Dark Mode menu bar colors, border, and shadow settings will be replaced with your Light Mode style."
+                    : "Your current Light Mode menu bar colors, border, and shadow settings will be replaced with your Dark Mode style."
+            )
+        }
+        .confirmationDialog(
             "Reset Appearance to Defaults?",
             isPresented: $showResetAppearanceConfirm,
             titleVisibility: .visible
         ) {
             Button("Reset Active Style (Keep Custom Themes)") {
+                liveStyleDraft = nil
                 model.resetAppearanceToDefault(preserveCustomThemes: true)
             }
             if !model.appearanceConfig.customThemes.isEmpty {
                 Button("Reset Everything & Delete Custom Themes", role: .destructive) {
+                    liveStyleDraft = nil
                     model.resetAppearanceToDefault(preserveCustomThemes: false)
                 }
             }
@@ -373,9 +449,44 @@ struct AppearanceSettingsView: View {
             if !didInitMode {
                 didInitMode = true
                 editingDarkMode = model.isSystemDarkMode
-                editingBarDarkMode = model.isSystemDarkMode
             }
         }
+        .onDisappear {
+            liveStyleDraft = nil
+            model.clearLiveAppearancePreviews()
+        }
+    }
+
+    // MARK: - Actions
+
+    private func commitNewCustomTheme() {
+        guard !trimmedCustomName.isEmpty, !isDuplicateThemeName else { return }
+        liveStyleDraft = nil
+        model.saveCurrentAsCustomTheme(name: trimmedCustomName)
+        newCustomThemeName = ""
+    }
+
+    private func requestThemeSwitch(to themeID: String) {
+        if model.hasUnsavedStyleOverride && model.appearanceConfig.activeThemeId != themeID {
+            pendingThemeSwitchID = themeID
+        } else {
+            liveStyleDraft = nil
+            model.selectTheme(id: themeID)
+        }
+    }
+
+    private func previewEditedStyle(_ mutate: (inout MenuBarStyle) -> Void) {
+        var next = editedStyle
+        mutate(&next)
+        liveStyleDraft = next
+        model.previewLiveMenuBarStyle(darkMode: editingDarkMode, style: next)
+    }
+
+    private func commitEditedStyle(_ mutate: (inout MenuBarStyle) -> Void) {
+        var next = editedStyle
+        mutate(&next)
+        liveStyleDraft = nil
+        model.updateActiveStyle(darkMode: editingDarkMode, style: next)
     }
 
     // MARK: - Subviews
@@ -385,7 +496,7 @@ struct AppearanceSettingsView: View {
         let previewStyle = preset.styleForMode(darkMode: model.isSystemDarkMode)
 
         return Button {
-            model.selectTheme(id: preset.id)
+            requestThemeSwitch(to: preset.id)
         } label: {
             VStack(alignment: .leading, spacing: 6) {
                 presetMiniPreview(style: previewStyle)
@@ -579,20 +690,21 @@ struct AppearanceSettingsView: View {
     }
 
     @ViewBuilder
-    private func fillDetailControls(
-        fill: MenuBarFill,
-        onUpdate: @escaping (MenuBarFill) -> Void
-    ) -> some View {
+    private func fillDetailControls(fill: MenuBarFill) -> some View {
         switch fill {
         case .liquidGlass(let opacity, let tint, let tintOpacity):
-            sliderRow(
-                title: "Glass Opacity: \(Int((opacity * 100).rounded()))%",
-                value: Binding(
-                    get: { opacity },
-                    set: { onUpdate(.liquidGlass(opacity: $0, tint: tint, tintOpacity: tintOpacity)) }
-                ),
+            DebouncedSliderRow(
+                title: "Glass Opacity",
+                value: opacity,
                 range: 0.1...1.0,
-                step: 0.05
+                step: 0.05,
+                valueText: { "\(Int(($0 * 100).rounded()))%" },
+                onLiveChange: { v in
+                    previewEditedStyle { $0.fill = .liquidGlass(opacity: v, tint: tint, tintOpacity: tintOpacity) }
+                },
+                onCommit: { v in
+                    commitEditedStyle { $0.fill = .liquidGlass(opacity: v, tint: tint, tintOpacity: tintOpacity) }
+                }
             )
             Toggle(
                 "Apply Color Tint Wash",
@@ -600,11 +712,13 @@ struct AppearanceSettingsView: View {
                     get: { tint != nil },
                     set: { enabled in
                         let defaultTint = RgbaColor(r: 0.15, g: 0.25, b: 0.45, a: 1.0)
-                        onUpdate(.liquidGlass(
-                            opacity: opacity,
-                            tint: enabled ? (tint ?? defaultTint) : nil,
-                            tintOpacity: enabled ? max(0.15, tintOpacity) : 0.0
-                        ))
+                        commitEditedStyle {
+                            $0.fill = .liquidGlass(
+                                opacity: opacity,
+                                tint: enabled ? (tint ?? defaultTint) : nil,
+                                tintOpacity: enabled ? max(0.15, tintOpacity) : 0.0
+                            )
+                        }
                     }
                 )
             )
@@ -614,23 +728,29 @@ struct AppearanceSettingsView: View {
                     selection: Binding(
                         get: { tint.swiftUIColor },
                         set: { c in
-                            onUpdate(.liquidGlass(
-                                opacity: opacity,
-                                tint: RgbaColor(swiftUIColor: c),
-                                tintOpacity: tintOpacity
-                            ))
+                            commitEditedStyle {
+                                $0.fill = .liquidGlass(
+                                    opacity: opacity,
+                                    tint: RgbaColor(swiftUIColor: c),
+                                    tintOpacity: tintOpacity
+                                )
+                            }
                         }
                     ),
                     supportsOpacity: false
                 )
-                sliderRow(
-                    title: "Tint Strength: \(Int((tintOpacity * 100).rounded()))%",
-                    value: Binding(
-                        get: { tintOpacity },
-                        set: { onUpdate(.liquidGlass(opacity: opacity, tint: tint, tintOpacity: $0)) }
-                    ),
+                DebouncedSliderRow(
+                    title: "Tint Strength",
+                    value: tintOpacity,
                     range: 0...0.85,
-                    step: 0.05
+                    step: 0.05,
+                    valueText: { "\(Int(($0 * 100).rounded()))%" },
+                    onLiveChange: { v in
+                        previewEditedStyle { $0.fill = .liquidGlass(opacity: opacity, tint: tint, tintOpacity: v) }
+                    },
+                    onCommit: { v in
+                        commitEditedStyle { $0.fill = .liquidGlass(opacity: opacity, tint: tint, tintOpacity: v) }
+                    }
                 )
             }
 
@@ -639,7 +759,7 @@ struct AppearanceSettingsView: View {
                 "Solid Fill Color",
                 selection: Binding(
                     get: { color.swiftUIColor },
-                    set: { c in onUpdate(.solidColor(color: RgbaColor(swiftUIColor: c))) }
+                    set: { c in commitEditedStyle { $0.fill = .solidColor(color: RgbaColor(swiftUIColor: c)) } }
                 ),
                 supportsOpacity: true
             )
@@ -650,11 +770,13 @@ struct AppearanceSettingsView: View {
                 selection: Binding(
                     get: { startColor.swiftUIColor },
                     set: { c in
-                        onUpdate(.linearGradient(
-                            startColor: RgbaColor(swiftUIColor: c),
-                            endColor: endColor,
-                            angleDegrees: angleDegrees
-                        ))
+                        commitEditedStyle {
+                            $0.fill = .linearGradient(
+                                startColor: RgbaColor(swiftUIColor: c),
+                                endColor: endColor,
+                                angleDegrees: angleDegrees
+                            )
+                        }
                     }
                 ),
                 supportsOpacity: true
@@ -664,130 +786,33 @@ struct AppearanceSettingsView: View {
                 selection: Binding(
                     get: { endColor.swiftUIColor },
                     set: { c in
-                        onUpdate(.linearGradient(
-                            startColor: startColor,
-                            endColor: RgbaColor(swiftUIColor: c),
-                            angleDegrees: angleDegrees
-                        ))
-                    }
-                ),
-                supportsOpacity: true
-            )
-            sliderRow(
-                title: "Gradient Angle: \(Int(angleDegrees.rounded()))°",
-                value: Binding(
-                    get: { angleDegrees },
-                    set: { angle in
-                        onUpdate(.linearGradient(
-                            startColor: startColor,
-                            endColor: endColor,
-                            angleDegrees: angle
-                        ))
-                    }
-                ),
-                range: 0...360,
-                step: 15
-            )
-        }
-    }
-
-    private var barwiseBarCustomEditor: some View {
-        let customTheme = model.appearanceConfig.customBarwiseBarTheme
-        let barStyle = editingBarDarkMode ? customTheme.dark : customTheme.light
-
-        return VStack(alignment: .leading, spacing: 10) {
-            Picker("Barwise Bar Mode", selection: $editingBarDarkMode) {
-                Text("Light Mode").tag(false)
-                Text("Dark Mode").tag(true)
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 220)
-
-            Picker(
-                "Barwise Bar Fill",
-                selection: Binding(
-                    get: { fillKind(barStyle.fill) },
-                    set: { kind in
-                        updateBarwiseBarCustomStyle { s in
-                            s.fill = defaultFill(for: kind, darkMode: editingBarDarkMode)
+                        commitEditedStyle {
+                            $0.fill = .linearGradient(
+                                startColor: startColor,
+                                endColor: RgbaColor(swiftUIColor: c),
+                                angleDegrees: angleDegrees
+                            )
                         }
                     }
-                )
-            ) {
-                Text("Liquid Glass").tag(FillKind.liquidGlass)
-                Text("Solid Color").tag(FillKind.solidColor)
-                Text("Linear Gradient").tag(FillKind.linearGradient)
-            }
-
-            fillDetailControls(
-                fill: barStyle.fill,
-                onUpdate: { newFill in updateBarwiseBarCustomStyle { $0.fill = newFill } }
-            )
-
-            sliderRow(
-                title: "Corner Radius: \(Int(barStyle.cornerRadiusPt.rounded())) pt",
-                value: Binding(
-                    get: { barStyle.cornerRadiusPt },
-                    set: { v in updateBarwiseBarCustomStyle { $0.cornerRadiusPt = v } }
-                ),
-                range: 6...24,
-                step: 1
-            )
-
-            sliderRow(
-                title: String(format: "Border Width: %.2f pt", barStyle.borderWidthPt),
-                value: Binding(
-                    get: { barStyle.borderWidthPt },
-                    set: { v in updateBarwiseBarCustomStyle { $0.borderWidthPt = v } }
-                ),
-                range: 0...3,
-                step: 0.25
-            )
-
-            ColorPicker(
-                "Border Color",
-                selection: Binding(
-                    get: { barStyle.borderColor.swiftUIColor },
-                    set: { c in updateBarwiseBarCustomStyle { $0.borderColor = RgbaColor(swiftUIColor: c) } }
                 ),
                 supportsOpacity: true
             )
-        }
-    }
-
-    // MARK: - Helpers
-
-    private enum FillKind: Hashable {
-        case liquidGlass
-        case solidColor
-        case linearGradient
-    }
-
-    private func fillKind(_ fill: MenuBarFill) -> FillKind {
-        switch fill {
-        case .liquidGlass: return .liquidGlass
-        case .solidColor: return .solidColor
-        case .linearGradient: return .linearGradient
-        }
-    }
-
-    private func defaultFill(for kind: FillKind, darkMode: Bool) -> MenuBarFill {
-        switch kind {
-        case .liquidGlass:
-            return .liquidGlass(
-                opacity: 0.86,
-                tint: darkMode ? RgbaColor(r: 0.10, g: 0.12, b: 0.16, a: 1.0) : RgbaColor(r: 0.98, g: 0.99, b: 1.0, a: 1.0),
-                tintOpacity: 0.20
-            )
-        case .solidColor:
-            return .solidColor(
-                color: darkMode ? RgbaColor(r: 0.06, g: 0.07, b: 0.09, a: 0.96) : RgbaColor(r: 0.95, g: 0.96, b: 0.98, a: 0.94)
-            )
-        case .linearGradient:
-            return .linearGradient(
-                startColor: darkMode ? RgbaColor(r: 0.09, g: 0.13, b: 0.22, a: 0.90) : RgbaColor(r: 0.90, g: 0.94, b: 0.99, a: 0.88),
-                endColor: darkMode ? RgbaColor(r: 0.18, g: 0.11, b: 0.24, a: 0.90) : RgbaColor(r: 0.96, g: 0.91, b: 0.98, a: 0.88),
-                angleDegrees: 0
+            DebouncedSliderRow(
+                title: "Gradient Angle",
+                value: angleDegrees,
+                range: 0...360,
+                step: 15,
+                valueText: { "\(Int($0.rounded()))°" },
+                onLiveChange: { angle in
+                    previewEditedStyle {
+                        $0.fill = .linearGradient(startColor: startColor, endColor: endColor, angleDegrees: angle)
+                    }
+                },
+                onCommit: { angle in
+                    commitEditedStyle {
+                        $0.fill = .linearGradient(startColor: startColor, endColor: endColor, angleDegrees: angle)
+                    }
+                }
             )
         }
     }
@@ -801,40 +826,6 @@ struct AppearanceSettingsView: View {
         case .fullWidth: return "Full Width"
         case .rounded: return "Rounded"
         case .split: return "Split / Paired Pills"
-        }
-    }
-
-    private func updateEditedStyle(_ mutate: (inout MenuBarStyle) -> Void) {
-        let current = editedStyle
-        var next = current
-        mutate(&next)
-        guard next != current else { return }
-        model.updateActiveStyle(darkMode: editingDarkMode, style: next)
-    }
-
-    private func updateBarwiseBarCustomStyle(_ mutate: (inout BarwiseBarStyle) -> Void) {
-        let current = model.appearanceConfig.customBarwiseBarTheme
-        var theme = current
-        if editingBarDarkMode {
-            mutate(&theme.dark)
-        } else {
-            mutate(&theme.light)
-        }
-        guard theme != current || model.appearanceConfig.barwiseBarThemeMode != .custom else { return }
-        model.updateBarwiseBarTheme(mode: .custom, customTheme: theme)
-    }
-
-    private func sliderRow(
-        title: String,
-        value: Binding<Double>,
-        range: ClosedRange<Double>,
-        step: Double
-    ) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Slider(value: value, in: range, step: step)
-                .frame(width: 210)
         }
     }
 }

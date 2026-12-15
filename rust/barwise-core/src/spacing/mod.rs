@@ -368,8 +368,8 @@ pub fn evaluate_spacing_status(
         };
         (
             SpacingStatusKind::Applied,
-            format!("Applied ({applied_label})"),
-            "Third-party menu bar apps adopt new spacing when they next launch (or after you log out and back in). Apple's built-in icons keep native spacing.".to_string(),
+            format!("Saved ({applied_label}) — applies on app relaunch or Log Out"),
+            "Third-party menu bar apps adopt updated spacing when they next launch, or all at once after you log out and back in. Apple's built-in icons keep native spacing.".to_string(),
         )
     };
 
@@ -382,6 +382,18 @@ pub fn evaluate_spacing_status(
         headline,
         detail,
     })
+}
+
+/// Formats the saved pre-Barwise baseline for clear restore button labels (e.g., `"12 pt"` or `"macOS Default"`).
+#[uniffi::export]
+pub fn format_spacing_baseline_label(baseline: Option<SpacingBaseline>) -> Option<String> {
+    let b = baseline?;
+    match (b.original_spacing, b.original_selection_padding) {
+        (None, None) => Some("macOS Default".to_string()),
+        (Some(s), Some(p)) if s == p => Some(format!("{s} pt")),
+        (Some(s), None) => Some(format!("{s} pt")),
+        (s, p) => Some(format!("{} / {}", format_opt_pt(s), format_opt_pt(p))),
+    }
 }
 
 /// Loads the persisted first-write-wins pre-Barwise spacing baseline if present.
@@ -598,6 +610,21 @@ mod tests {
 
         clear_spacing_baseline(path.clone()).expect("clear");
         assert_eq!(load_spacing_baseline(path).expect("after clear"), None);
+
+        assert_eq!(format_spacing_baseline_label(None), None);
+        assert_eq!(
+            format_spacing_baseline_label(Some(b1)),
+            Some("12 pt / 10 pt".to_string())
+        );
+        assert_eq!(
+            format_spacing_baseline_label(Some(SpacingBaseline {
+                schema_version: SPACING_BASELINE_SCHEMA_VERSION,
+                captured_at_unix_ms: 1,
+                original_spacing: None,
+                original_selection_padding: None,
+            })),
+            Some("macOS Default".to_string())
+        );
     }
 
     #[test]

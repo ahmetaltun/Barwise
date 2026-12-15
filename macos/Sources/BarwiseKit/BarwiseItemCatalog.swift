@@ -384,6 +384,19 @@ public enum BarwiseItemCatalog {
         appDisplayName: (String) -> String = defaultDisplayName(forBundleID:)
     ) -> (target: VisibilityTarget, title: String)? {
         let bundle = axItem.bundleID
+
+        // 0. Permanently protected non-Control-Center bundles MUST short-circuit BEFORE substring
+        //    heuristics so macOS 27.3's `AXVisualSupportAgent` (whose AX description mentions
+        //    "keyboard and mouse") can never be misclassified as Text Input or a user app (`M-029`).
+        if bundle.isEmpty
+            || bundle == "com.apple.accessibility.AXVisualSupportAgent"
+            || bundle == "AXVisualSupportAgent"
+            || bundle == "com.barwise.app"
+            || bundle == "Barwise"
+        {
+            return nil
+        }
+
         let combinedHints = [axItem.autosaveName, axItem.accessibilityDescription, axItem.title]
             .compactMap { $0?.lowercased() }
             .joined(separator: " ")

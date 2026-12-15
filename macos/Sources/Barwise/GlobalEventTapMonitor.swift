@@ -4,8 +4,11 @@ import CoreGraphics
 import Foundation
 import os
 
-/// Passive (`listenOnly`) `CGEventTap` monitor (`B6` / `A5`) with automatic `NSEvent` fallback
-/// when Accessibility has not yet been granted, delivering pointer events in top-left display coordinates.
+/// Demand-driven passive (`listenOnly`) `CGEventTap` monitor (`B6` / `A5` / `M-027`).
+///
+/// Installs strictly the narrowest event mask required by active features and tears down
+/// the tap completely (`CFMachPortInvalidate`) whenever demand is `.disabled` (e.g., when
+/// Barwise is Paused, in Presentation Mode, or all pointer triggers are disabled).
 final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
     private let logger = Logger(subsystem: "com.barwise.app", category: "events")
     private let lock = NSLock()
@@ -15,14 +18,22 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
     private var fallbackGlobalMonitor: Any?
     private var localKeyMonitor: Any?
     private var callback: (@Sendable (GlobalPointerEvent) -> Void)?
-    private var forwardMouseMoved = false
 
-    /// Controls whether high-frequency `.mouseMoved` events are forwarded onto `@MainActor`.
-    /// Keep `false` when hover triggers and drags are inactive so mouse movement has zero CPU cost (`M-017`).
-    func setTrackMouseMoved(_ enabled: Bool) {
+    private var desiredDemand: EventTapDemand = .disabled
+    private var installedDemand: EventTapDemand = .disabled
+    private var installedUsesCGEventTap = false
+    private var desiredLocalEscapeMonitor = false
+
+    /// Human-readable summary for diagnostic support reports.
+    var currentDemandSummary: String {
         lock.lock()
-        forwardMouseMoved = enabled
+        let demand = desiredDemand
+        let usesTap = installedUsesCGEventTap
         lock.unlock()
+        if demand == .disabled {
+            return demand.diagnosticSummary
+        }
+        return "\(demand.diagnosticSummary) [\(usesTap ? "CGEventTap" : "NSEvent fallback")]"
     }
 
     func startMonitoring(onEvent: @escaping @Sendable (GlobalPointerEvent) -> Void) {
@@ -31,121 +42,226 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
         lock.unlock()
 
         DispatchQueue.main.async { [weak self] in
-            self?.installOnMain()
+            self?.syncInstalledMonitorOnMain(forceReinstall: false)
         }
     }
 
     func stopMonitoring() {
         lock.lock()
         callback = nil
+        desiredDemand = .disabled
+        desiredLocalEscapeMonitor = false
         lock.unlock()
 
         DispatchQueue.main.async { [weak self] in
-            self?.removeOnMain()
+            self?.removeAllMonitorsOnMain(logTeardown: true)
         }
     }
 
-    /// Attempts to upgrade from `NSEvent` fallback to passive `CGEventTap` once Accessibility is granted,
-    /// or re-enable/reinstall an invalidated tap after wake, screen unlock, or permission changes (`4.3`).
-    func refreshMonitorMode() {
-        ensureTapActive()
+    /// Updates the narrowest required global pointer tap mask (`M-027`).
+    /// Strictly idempotent when demand is unchanged.
+    func setDemand(_ demand: EventTapDemand) {
+        lock.lock()
+        let changed = (desiredDemand != demand)
+        desiredDemand = demand
+        lock.unlock()
+
+        guard changed else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.syncInstalledMonitorOnMain(forceReinstall: false)
+        }
     }
 
+    /// Enables the local `Esc` monitor strictly while a floating Barwise panel or drag drop zone is open.
+    func setLocalEscapeMonitorEnabled(_ enabled: Bool) {
+        lock.lock()
+        let changed = (desiredLocalEscapeMonitor != enabled)
+        desiredLocalEscapeMonitor = enabled
+        lock.unlock()
+
+        guard changed else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.syncLocalEscapeMonitorOnMain()
+        }
+    }
+
+    /// Re-verifies tap health after wake, screen unlock, or trust transitions while respecting `desiredDemand`.
     func ensureTapActive() {
         DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let active = self.callback != nil
-            self.lock.unlock()
-            guard active else { return }
-
-            let trusted = AXIsProcessTrusted()
-            if let tap = self.eventTap {
-                if !trusted {
-                    self.logger.info("Accessibility revoked; switching pointer monitor to NSEvent fallback")
-                    self.removeOnMain()
-                    self.installOnMain()
-                } else if !CGEvent.tapIsEnabled(tap: tap) {
-                    CGEvent.tapEnable(tap: tap, enable: true)
-                    self.logger.info("Re-enabled passive CGEventTap after sleep/unlock")
-                }
-            } else if trusted {
-                self.removeOnMain()
-                self.installOnMain()
-            }
+            self?.syncInstalledMonitorOnMain(forceReinstall: false)
         }
     }
 
-    // MARK: - Main-Thread Setup
+    // MARK: - Main-Thread Lifecycle
 
-    private func installOnMain() {
-        removeOnMain()
+    private func syncInstalledMonitorOnMain(forceReinstall: Bool) {
+        lock.lock()
+        let hasCallback = (callback != nil)
+        let demand = desiredDemand
+        lock.unlock()
 
-        let mask: CGEventMask =
-            (1 << CGEventType.mouseMoved.rawValue)
-            | (1 << CGEventType.leftMouseDown.rawValue)
-            | (1 << CGEventType.leftMouseDragged.rawValue)
-            | (1 << CGEventType.leftMouseUp.rawValue)
+        guard hasCallback, demand != .disabled else {
+            if installedDemand != .disabled || eventTap != nil || fallbackGlobalMonitor != nil {
+                removeGlobalTapOnMain(logTeardown: true)
+            }
+            syncLocalEscapeMonitorOnMain()
+            return
+        }
 
+        let trusted = AXIsProcessTrusted()
+
+        if !forceReinstall && installedDemand == demand {
+            if trusted, let tap = eventTap {
+                if !CGEvent.tapIsEnabled(tap: tap) {
+                    CGEvent.tapEnable(tap: tap, enable: true)
+                    logger.info("Re-enabled passive CGEventTap (\(demand.diagnosticSummary, privacy: .public)) after sleep/unlock")
+                }
+                syncLocalEscapeMonitorOnMain()
+                return
+            }
+            if !trusted && !installedUsesCGEventTap && fallbackGlobalMonitor != nil {
+                syncLocalEscapeMonitorOnMain()
+                return
+            }
+        }
+
+        installGlobalTapOnMain(demand: demand, trusted: trusted)
+        syncLocalEscapeMonitorOnMain()
+    }
+
+    private func installGlobalTapOnMain(demand: EventTapDemand, trusted: Bool) {
+        removeGlobalTapOnMain(logTeardown: false)
+
+        let cgMask = cgEventMask(for: demand)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        if let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .tailAppendEventTap,
-            options: .listenOnly,
-            eventsOfInterest: mask,
-            callback: passiveEventTapCallback,
-            userInfo: refcon
-        ) {
+
+        if trusted,
+           let tap = CGEvent.tapCreate(
+               tap: .cgSessionEventTap,
+               place: .tailAppendEventTap,
+               options: .listenOnly,
+               eventsOfInterest: cgMask,
+               callback: passiveEventTapCallback,
+               userInfo: refcon
+           )
+        {
             let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
             eventTap = tap
             runLoopSource = source
-            logger.info("Installed passive CGEventTap for empty-space triggers and ⌘-drag")
+            installedDemand = demand
+            lock.lock()
+            installedUsesCGEventTap = true
+            lock.unlock()
+            logger.info("Installed passive CGEventTap (demand=\(demand.diagnosticSummary, privacy: .public))")
         } else {
-            // Safe fallback before Accessibility is granted: NSEvent global mouse monitor.
             fallbackGlobalMonitor = NSEvent.addGlobalMonitorForEvents(
-                matching: [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp]
+                matching: nsEventMask(for: demand)
             ) { [weak self] event in
                 self?.handleNSEvent(event)
             }
-            logger.info("Installed NSEvent global pointer fallback (passive CGEventTap awaiting Accessibility)")
-        }
-
-        // Local Esc key monitor for cancelling active drags / dismissing panels cleanly.
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            if event.keyCode == 53 { // kVK_Escape
-                let loc = MainActor.assumeIsolated {
-                    ScreenGeometryProvider.cocoaToTopLeft(NSEvent.mouseLocation)
-                }
-                self?.emit(GlobalPointerEvent(kind: .escapePressed, location: loc))
-            }
-            return event
+            installedDemand = demand
+            lock.lock()
+            installedUsesCGEventTap = false
+            lock.unlock()
+            logger.info("Installed NSEvent global pointer fallback (demand=\(demand.diagnosticSummary, privacy: .public))")
         }
     }
 
-    private func removeOnMain() {
+    private func removeGlobalTapOnMain(logTeardown: Bool) {
+        let hadTap = (eventTap != nil || fallbackGlobalMonitor != nil)
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
             runLoopSource = nil
         }
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
             eventTap = nil
         }
         if let monitor = fallbackGlobalMonitor {
             NSEvent.removeMonitor(monitor)
             fallbackGlobalMonitor = nil
         }
+        installedDemand = .disabled
+        lock.lock()
+        installedUsesCGEventTap = false
+        lock.unlock()
+        if logTeardown && hadTap {
+            logger.info("Tore down passive CGEventTap (demand=disabled)")
+        }
+    }
+
+    private func syncLocalEscapeMonitorOnMain() {
+        lock.lock()
+        let shouldInstall = (callback != nil) && desiredLocalEscapeMonitor
+        lock.unlock()
+
+        if shouldInstall {
+            guard localKeyMonitor == nil else { return }
+            localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+                if event.keyCode == 53 { // kVK_Escape
+                    let loc = MainActor.assumeIsolated {
+                        ScreenGeometryProvider.cocoaToTopLeft(NSEvent.mouseLocation)
+                    }
+                    self?.emit(GlobalPointerEvent(kind: .escapePressed, location: loc))
+                }
+                return event
+            }
+        } else if let local = localKeyMonitor {
+            NSEvent.removeMonitor(local)
+            localKeyMonitor = nil
+        }
+    }
+
+    private func removeAllMonitorsOnMain(logTeardown: Bool) {
+        removeGlobalTapOnMain(logTeardown: logTeardown)
         if let local = localKeyMonitor {
             NSEvent.removeMonitor(local)
             localKeyMonitor = nil
         }
     }
 
+    private func cgEventMask(for demand: EventTapDemand) -> CGEventMask {
+        let down = CGEventMask(1 << CGEventType.leftMouseDown.rawValue)
+        let rightDown = CGEventMask(1 << CGEventType.rightMouseDown.rawValue)
+        let drag = CGEventMask(1 << CGEventType.leftMouseDragged.rawValue)
+        let up = CGEventMask(1 << CGEventType.leftMouseUp.rawValue)
+        let move = CGEventMask(1 << CGEventType.mouseMoved.rawValue)
+        switch demand {
+        case .disabled:
+            return 0
+        case .clickOnly:
+            return down | rightDown
+        case .clickAndDrag:
+            return down | rightDown | drag | up
+        case .fullPointer:
+            return down | rightDown | drag | up | move
+        }
+    }
+
+    private func nsEventMask(for demand: EventTapDemand) -> NSEvent.EventTypeMask {
+        switch demand {
+        case .disabled:
+            return []
+        case .clickOnly:
+            return [.leftMouseDown, .rightMouseDown]
+        case .clickAndDrag:
+            return [.leftMouseDown, .rightMouseDown, .leftMouseDragged, .leftMouseUp]
+        case .fullPointer:
+            return [.mouseMoved, .leftMouseDown, .rightMouseDown, .leftMouseDragged, .leftMouseUp]
+        }
+    }
+
+    // MARK: - Event Delivery
+
     fileprivate func handleCGEvent(type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let tap = eventTap {
+            lock.lock()
+            let shouldReenable = (desiredDemand != .disabled)
+            lock.unlock()
+            if shouldReenable, let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
             return
@@ -154,13 +270,11 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
         let kind: GlobalEventKind
         switch type {
         case .mouseMoved:
-            lock.lock()
-            let shouldForward = forwardMouseMoved
-            lock.unlock()
-            guard shouldForward else { return }
             kind = .mouseMoved
         case .leftMouseDown:
             kind = .leftMouseDown
+        case .rightMouseDown:
+            kind = .rightMouseDown
         case .leftMouseDragged:
             kind = .leftMouseDragged
         case .leftMouseUp:
@@ -176,7 +290,8 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
                 kind: kind,
                 location: BarwisePoint(x: Double(cgLoc.x), y: Double(cgLoc.y)),
                 commandPressed: flags.contains(.maskCommand),
-                optionPressed: flags.contains(.maskAlternate)
+                optionPressed: flags.contains(.maskAlternate),
+                controlPressed: flags.contains(.maskControl)
             )
         )
     }
@@ -185,13 +300,11 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
         let kind: GlobalEventKind
         switch event.type {
         case .mouseMoved:
-            lock.lock()
-            let shouldForward = forwardMouseMoved
-            lock.unlock()
-            guard shouldForward else { return }
             kind = .mouseMoved
         case .leftMouseDown:
             kind = .leftMouseDown
+        case .rightMouseDown:
+            kind = .rightMouseDown
         case .leftMouseDragged:
             kind = .leftMouseDragged
         case .leftMouseUp:
@@ -209,7 +322,8 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
                 kind: kind,
                 location: loc,
                 commandPressed: flags.contains(.command),
-                optionPressed: flags.contains(.option)
+                optionPressed: flags.contains(.option),
+                controlPressed: flags.contains(.control)
             )
         )
     }
@@ -228,9 +342,10 @@ private func passiveEventTapCallback(
     _ event: CGEvent,
     _ refcon: UnsafeMutableRawPointer?
 ) -> Unmanaged<CGEvent>? {
-    if let refcon {
-        let monitor = Unmanaged<GlobalEventTapMonitor>.fromOpaque(refcon).takeUnretainedValue()
-        monitor.handleCGEvent(type: type, event: event)
+    guard let refcon else {
+        return Unmanaged.passUnretained(event)
     }
+    let monitor = Unmanaged<GlobalEventTapMonitor>.fromOpaque(refcon).takeUnretainedValue()
+    monitor.handleCGEvent(type: type, event: event)
     return Unmanaged.passUnretained(event)
 }

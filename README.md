@@ -50,10 +50,13 @@ All global shortcuts use Carbon `RegisterEventHotKey` (zero Input Monitoring per
 
 Barwise follows strict **least-privilege** design with **zero Screen Recording permission** and **zero Full Disk Access**:
 
-1. **Accessibility** — Used to observe `MenuBarAgent` layout changes, mirror hidden app menus without flicker, detect opt-in empty-space clicks/hovers and `⌘`-drags, and hug Split Pill overlays around live menu bar bounds.
+1. **Accessibility / System & App Protection Override (macOS 27.3+)** — Used to observe `MenuBarAgent` layout changes, mirror hidden app menus without flicker, detect enabled pointer triggers (`⌘`-drag, opt-in empty-space clicks/hovers), and hug Split Pill overlays around live menu bar bounds.
+   - **macOS 27.3+ Note:** Apple split Accessibility into assistive-only *Accessibility* and **System & App Protection Override** (`System Settings → Privacy & Security → System & App Protection Override`). For new installations on 27.3+, click **`+` → Recently Requested → Barwise** and choose **Override System Protections** *(not "Choose Apps")* so Barwise can observe `MenuBarAgent` and all menu bar apps. Barwise still has **zero** Screen Recording and **zero** Full Disk Access.
+   - **macOS 27.3+ Menu Bar Indicator:** Apple displays a Live Activity pill (`AXVisualSupportAgent`) whenever any app uses this permission. Barwise never bypasses Apple's indicator—instead it minimizes its event-tap footprint (tearing down `CGEventTap` completely when Paused, in Presentation Mode, or when pointer triggers are disabled), and you can silence the Live Activity badge per app via **`(i)` → Live Activities** inside *System & App Protection Override*.
 2. **Explicit 2-File Access (`NSOpenPanel` + Security-Scoped Bookmarks):**
    - `~/Library/Group Containers/group.com.apple.controlcenter/Library/Preferences/group.com.apple.controlcenter.plist` (app visibility switches)
    - `~/Library/Group Containers/com.apple.MenuBar/Library/Preferences/com.apple.MenuBar.plist` (cursor-free icon ordering)
+   - *(Avoids macOS 27.3's hardened Full Disk Access confirmation wall completely.)*
 
 The **Guided Setup Assistant** walks through all three grants on first launch (and can be re-run anytime from **Settings → General & Backup**). If a permission is skipped or revoked later, Barwise enters a calm partial **Degraded Mode** (warning icon + actionable banner) while keeping unaffected features running.
 
