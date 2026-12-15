@@ -53,6 +53,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
     private var isScanInFlight = false
     private var pendingScanRequested = false
     private var hasCompletedInitialScan = false
+    private var layoutGenerationCounter: UInt64 = 0
     private var onSnapshotUpdatedCallback: (@Sendable () -> Void)?
 
     /// Registers a callback invoked on the main queue whenever a background AX scan finishes.
@@ -256,6 +257,108 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         return snapshot
     }
 
+    /// Monotonically incremented whenever `MenuBarAgent` emits `AXLayoutChanged`.
+    func menuBarLayoutGeneration() -> UInt64 {
+        lock.lock()
+        let gen = layoutGenerationCounter
+        lock.unlock()
+        return gen
+    }
+
+    func scheduleSnapshotRefresh() {
+        scheduleBackgroundSnapshotRefresh()
+    }
+
+    /// Fast, targeted live `AXExtrasMenuBar` query for ONLY the specified bundle IDs / PID
+    /// (never reads the stale pre-hide background snapshot cache, and avoids scanning unrelated apps).
+    func liveExtraMenuBarItems(forBundleIDs bundleIDs: [String], preferredPID: Int32?) -> [AXMenuBarItemInfo] {
+        guard AXIsProcessTrusted() else { return [] }
+
+        var targets: [(bundleID: String, pid: pid_t)] = []
+        var seenPIDs = Set<pid_t>()
+
+        if let preferredPID, preferredPID > 0,
+           let running = NSRunningApplication(processIdentifier: preferredPID),
+           !running.isTerminated
+        {
+            let resolvedBundle = running.bundleIdentifier ?? bundleIDs.first ?? ""
+            if seenPIDs.insert(preferredPID).inserted {
+                targets.append((resolvedBundle, preferredPID))
+            }
+        }
+
+        for bundleID in bundleIDs where !bundleID.isEmpty {
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            for app in apps where !app.isTerminated {
+                if seenPIDs.insert(app.processIdentifier).inserted {
+                    targets.append((bundleID, app.processIdentifier))
+                }
+            }
+        }
+
+        var results: [AXMenuBarItemInfo] = []
+        for target in targets {
+            let children = extraMenuBarChildren(
+                forPID: target.pid,
+                bundleID: target.bundleID,
+                timeoutSeconds: Self.scanMessagingTimeoutSeconds
+            )
+            for (index, child) in children.enumerated() {
+                AXUIElementSetMessagingTimeout(child, Self.scanMessagingTimeoutSeconds)
+                let frame = readAXFrame(of: child)
+                let isVisible: Bool
+                if let frame {
+                    isVisible = frame.width > 0
+                        && frame.height > 0
+                        && frame.x > 20.0
+                        && frame.y >= -2.0
+                        && frame.y <= 60.0
+                } else {
+                    isVisible = false
+                }
+                let title = readAXString(child, attribute: kAXTitleAttribute as CFString)
+                    ?? readAXString(child, attribute: kAXValueAttribute as CFString)
+                let desc = readAXString(child, attribute: kAXDescriptionAttribute as CFString)
+                    ?? readAXString(child, attribute: kAXHelpAttribute as CFString)
+                let identifier = readAXString(child, attribute: kAXIdentifierAttribute as CFString)
+
+                results.append(
+                    AXMenuBarItemInfo(
+                        bundleID: target.bundleID,
+                        pid: target.pid,
+                        title: title,
+                        itemIndex: index,
+                        autosaveName: identifier,
+                        accessibilityDescription: desc,
+                        frame: isVisible ? frame : nil,
+                        isVisibleOnBar: isVisible
+                    )
+                )
+            }
+        }
+        return results
+    }
+
+    func isMenuBarItemSelected(bundleID: String, pid: Int32, itemIndex: Int) -> Bool {
+        guard AXIsProcessTrusted(),
+              let resolvedPID = resolveLivePID(bundleID: bundleID, preferredPID: pid),
+              let itemElement = extraMenuBarItemElement(
+                  pid: resolvedPID,
+                  bundleID: bundleID,
+                  itemIndex: itemIndex,
+                  timeoutSeconds: Self.scanMessagingTimeoutSeconds
+              )
+        else {
+            return false
+        }
+        if readAXBool(itemElement, attribute: kAXSelectedAttribute as CFString) == true {
+            return true
+        }
+        var shownMenuRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(itemElement, "AXShownMenuUIElement" as CFString, &shownMenuRef)
+        return err == .success && shownMenuRef != nil
+    }
+
     /// Live `AXUIElementCopyElementAtPosition` hit-test at top-left screen coordinates (`2.4`),
     /// resolving third-party apps, Spotlight, Text Input, and Control Center system items.
     func extraMenuBarItem(at point: BarwisePoint) -> AXMenuBarItemInfo? {
@@ -322,27 +425,55 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
     }
 
     func readMirroredMenu(bundleID: String, pid: Int32, itemIndex: Int) -> [MirroredMenuEntry]? {
-        guard AXIsProcessTrusted(), pid > 0 else { return nil }
+        guard AXIsProcessTrusted() else {
+            logger.info("readMirroredMenu(\(bundleID, privacy: .public)): skipped (AX not trusted)")
+            return nil
+        }
+        guard let resolvedPID = resolveLivePID(bundleID: bundleID, preferredPID: pid) else {
+            logger.info("readMirroredMenu(\(bundleID, privacy: .public)): no live PID (passed=\(pid, privacy: .public))")
+            return nil
+        }
         guard let itemElement = extraMenuBarItemElement(
-            pid: pid,
+            pid: resolvedPID,
+            bundleID: bundleID,
             itemIndex: itemIndex,
             timeoutSeconds: Self.menuMirrorTimeoutSeconds
         ) else {
+            logger.info("readMirroredMenu(\(bundleID, privacy: .public), pid=\(resolvedPID, privacy: .public), idx=\(itemIndex, privacy: .public)): AXExtrasMenuBar item not found")
             return nil
         }
 
+        AXUIElementSetMessagingTimeout(itemElement, Self.menuMirrorTimeoutSeconds)
         guard let menuElement = locateAXMenu(forStatusItem: itemElement) else {
+            let childRoles = describeChildRoles(of: itemElement)
+            let actions = describeActionNames(of: itemElement)
+            logger.info(
+                "readMirroredMenu(\(bundleID, privacy: .public), pid=\(resolvedPID, privacy: .public), idx=\(itemIndex, privacy: .public)): no AXMenu child found (children=\(childRoles, privacy: .public), actions=\(actions, privacy: .public))"
+            )
             return nil
         }
 
+        AXUIElementSetMessagingTimeout(menuElement, Self.menuMirrorTimeoutSeconds)
         let entries = readAXMenuEntries(menuElement: menuElement, pathPrefix: [], depth: 0)
-        return entries.isEmpty ? nil : entries
+        if entries.isEmpty {
+            logger.info(
+                "readMirroredMenu(\(bundleID, privacy: .public), pid=\(resolvedPID, privacy: .public), idx=\(itemIndex, privacy: .public)): AXMenu had 0 entries"
+            )
+            return nil
+        }
+        return entries
     }
 
     func pressMirroredMenuItem(bundleID: String, pid: Int32, itemIndex: Int, axPath: [Int]) -> Bool {
-        guard AXIsProcessTrusted(), pid > 0, !axPath.isEmpty else { return false }
+        guard AXIsProcessTrusted(),
+              !axPath.isEmpty,
+              let resolvedPID = resolveLivePID(bundleID: bundleID, preferredPID: pid)
+        else {
+            return false
+        }
         guard let itemElement = extraMenuBarItemElement(
-            pid: pid,
+            pid: resolvedPID,
+            bundleID: bundleID,
             itemIndex: itemIndex,
             timeoutSeconds: Self.menuMirrorTimeoutSeconds
         ),
@@ -353,6 +484,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
 
         var currentMenu = rootMenu
         for (stepIdx, childIndex) in axPath.enumerated() {
+            AXUIElementSetMessagingTimeout(currentMenu, Self.menuMirrorTimeoutSeconds)
             var childrenRef: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(currentMenu, kAXChildrenAttribute as CFString, &childrenRef)
             guard err == .success,
@@ -362,6 +494,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
                 return false
             }
             let targetItem = children[childIndex]
+            AXUIElementSetMessagingTimeout(targetItem, Self.menuMirrorTimeoutSeconds)
             if stepIdx == axPath.count - 1 {
                 let pressErr = AXUIElementPerformAction(targetItem, kAXPressAction as CFString)
                 return pressErr == .success
@@ -396,6 +529,8 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         }
         down.setIntegerValueField(.mouseEventClickState, value: 1)
         up.setIntegerValueField(.mouseEventClickState, value: 1)
+        down.setIntegerValueField(.eventSourceUserData, value: BarwiseSyntheticEventTag.userData)
+        up.setIntegerValueField(.eventSourceUserData, value: BarwiseSyntheticEventTag.userData)
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         return true
@@ -566,6 +701,20 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         }
     }
 
+    private func resolveLivePID(bundleID: String, preferredPID: Int32) -> pid_t? {
+        if preferredPID > 0,
+           let running = NSRunningApplication(processIdentifier: preferredPID),
+           !running.isTerminated
+        {
+            return preferredPID
+        }
+        guard !bundleID.isEmpty else { return nil }
+        return NSRunningApplication
+            .runningApplications(withBundleIdentifier: bundleID)
+            .first(where: { !$0.isTerminated })?
+            .processIdentifier
+    }
+
     private func extraMenuBarChildren(
         forPID pid: pid_t,
         bundleID: String? = nil,
@@ -581,6 +730,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
             return []
         }
         let extrasBar = unsafeDowncast(extrasRef, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(extrasBar, timeoutSeconds)
         var childrenRef: CFTypeRef?
         let childErr = AXUIElementCopyAttributeValue(extrasBar, kAXChildrenAttribute as CFString, &childrenRef)
         guard childErr == .success, let children = childrenRef as? [AXUIElement] else {
@@ -593,25 +743,73 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
 
     private func extraMenuBarItemElement(
         pid: pid_t,
+        bundleID: String? = nil,
         itemIndex: Int,
         timeoutSeconds: Float
     ) -> AXUIElement? {
-        let children = extraMenuBarChildren(forPID: pid, timeoutSeconds: timeoutSeconds)
+        let children = extraMenuBarChildren(
+            forPID: pid,
+            bundleID: bundleID,
+            timeoutSeconds: timeoutSeconds
+        )
         guard children.indices.contains(itemIndex) else { return nil }
         return children[itemIndex]
     }
 
     private func locateAXMenu(forStatusItem item: AXUIElement) -> AXUIElement? {
+        // 1. Standard AXChildren -> AXMenu
         var childrenRef: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &childrenRef)
-        if err == .success, let children = childrenRef as? [AXUIElement] {
+        if AXUIElementCopyAttributeValue(item, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement]
+        {
             for child in children {
                 if readAXString(child, attribute: kAXRoleAttribute as CFString) == (kAXMenuRole as String) {
                     return child
                 }
             }
         }
+        // 2. Fallback: AXShownMenuUIElement
+        var shownRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(item, "AXShownMenuUIElement" as CFString, &shownRef) == .success,
+           let shownRef,
+           CFGetTypeID(shownRef) == AXUIElementGetTypeID()
+        {
+            return unsafeDowncast(shownRef, to: AXUIElement.self)
+        }
+        // 3. Fallback: AXChildrenInNavigationOrder -> AXMenu
+        var navRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(item, "AXChildrenInNavigationOrder" as CFString, &navRef) == .success,
+           let navChildren = navRef as? [AXUIElement]
+        {
+            for child in navChildren {
+                if readAXString(child, attribute: kAXRoleAttribute as CFString) == (kAXMenuRole as String) {
+                    return child
+                }
+            }
+        }
         return nil
+    }
+
+    private func describeChildRoles(of element: AXUIElement) -> String {
+        var childrenRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef)
+        guard err == .success else {
+            return "AXError(\(err.rawValue))"
+        }
+        guard let children = childrenRef as? [AXUIElement] else {
+            return "[]"
+        }
+        let roles = children.map { readAXString($0, attribute: kAXRoleAttribute as CFString) ?? "?" }
+        return "[\(roles.joined(separator: ","))]"
+    }
+
+    private func describeActionNames(of element: AXUIElement) -> String {
+        var namesRef: CFArray?
+        let err = AXUIElementCopyActionNames(element, &namesRef)
+        guard err == .success, let names = namesRef as? [String] else {
+            return "AXError(\(err.rawValue))"
+        }
+        return "[\(names.joined(separator: ","))]"
     }
 
     private func locateSubmenu(ofMenuItem item: AXUIElement) -> AXUIElement? {
@@ -629,6 +827,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         depth: Int
     ) -> [MirroredMenuEntry] {
         guard depth < 4 else { return [] }
+        AXUIElementSetMessagingTimeout(menuElement, Self.menuMirrorTimeoutSeconds)
         var childrenRef: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(menuElement, kAXChildrenAttribute as CFString, &childrenRef)
         guard err == .success, let children = childrenRef as? [AXUIElement] else {
@@ -638,7 +837,15 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         var entries: [MirroredMenuEntry] = []
         for (idx, child) in children.enumerated() {
             let role = readAXString(child, attribute: kAXRoleAttribute as CFString) ?? ""
-            let title = readAXString(child, attribute: kAXTitleAttribute as CFString) ?? ""
+            let rawTitle = readAXString(child, attribute: kAXTitleAttribute as CFString) ?? ""
+            let title: String
+            if !rawTitle.isEmpty {
+                title = rawTitle
+            } else {
+                title = readAXString(child, attribute: kAXDescriptionAttribute as CFString)
+                    ?? readAXString(child, attribute: kAXValueAttribute as CFString)
+                    ?? ""
+            }
             let markChar = readAXString(child, attribute: kAXMenuItemMarkCharAttribute as CFString)
             let isEnabled = readAXBool(child, attribute: kAXEnabledAttribute as CFString) ?? true
             let path = pathPrefix + [idx]
@@ -656,6 +863,9 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
                 continue
             }
 
+            let cmdChar = readAXString(child, attribute: kAXMenuItemCmdCharAttribute as CFString)
+            let cmdModifiers = readAXMenuModifierMask(of: child, hasCmdChar: !(cmdChar ?? "").isEmpty)
+
             var subEntries: [MirroredMenuEntry] = []
             if let submenu = locateSubmenu(ofMenuItem: child) {
                 subEntries = readAXMenuEntries(menuElement: submenu, pathPrefix: path, depth: depth + 1)
@@ -667,12 +877,39 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
                     isEnabled: isEnabled,
                     isSeparator: false,
                     markChar: markChar,
+                    keyEquivalent: cmdChar?.lowercased(),
+                    keyEquivalentModifierMask: cmdModifiers,
                     children: subEntries,
                     axPath: path
                 )
             )
         }
         return entries
+    }
+
+    private func readAXMenuModifierMask(of element: AXUIElement, hasCmdChar: Bool) -> UInt? {
+        guard hasCmdChar else { return nil }
+        var ref: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, kAXMenuItemCmdModifiersAttribute as CFString, &ref)
+        guard err == .success, let rawNum = ref as? NSNumber else {
+            return NSEvent.ModifierFlags.command.rawValue
+        }
+        let bits = rawNum.intValue
+        // AXMenuItemCmdModifiers bitmask: 0 = Command, 1 = Shift, 2 = Option, 4 = Control, 8 = No Command
+        var flags: NSEvent.ModifierFlags = []
+        if (bits & 8) == 0 {
+            flags.insert(.command)
+        }
+        if (bits & 1) != 0 {
+            flags.insert(.shift)
+        }
+        if (bits & 2) != 0 {
+            flags.insert(.option)
+        }
+        if (bits & 4) != 0 {
+            flags.insert(.control)
+        }
+        return flags.rawValue
     }
 
     private func readAXFrame(of element: AXUIElement) -> BarwiseRect? {
@@ -902,10 +1139,11 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
     }
 
     fileprivate func handleAXLayoutChanged() {
-        scheduleBackgroundSnapshotRefresh()
         lock.lock()
+        layoutGenerationCounter &+= 1
         let callback = onLayoutChangedCallback
         lock.unlock()
+        scheduleBackgroundSnapshotRefresh()
         callback?()
     }
 

@@ -1,0 +1,65 @@
+{
+  "color-space-for-untagged-svg-colors" : "display-p3",
+  "fill" : {
+    "automatic-gradient" : "display-p3:0.14118,0.14902,0.18039,1.00000"
+  },
+  "fill-specializations" : [
+    {
+      "appearance" : "dark",
+      "value" : {
+        "automatic-gradient" : "display-p3:0.09804,0.10588,0.12941,1.00000"
+      }
+    }
+  ],
+  "groups" : [
+    {
+      "blur-material" : 0.4,
+      "layers" : [
+        {
+          "glass" : true,
+          "image-name" : "bar-top.svg",
+          "name" : "Top Bar"
+        },
+        {
+          "glass" : true,
+          "image-name" : "bar-bottom.svg",
+          "name" : "Bottom Bar"
+        }
+      ],
+      "lighting" : "individual",
+      "name" : "Barwise Monogram",
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.42
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.5
+      }
+    },
+    {
+      "hidden-specializations" : [
+        {
+          "appearance" : "tinted",
+          "value" : true
+        }
+      ],
+      "layers" : [
+        {
+          "glass" : false,
+          "image-name" : "bg-obsidian-prism.svg",
+          "name" : "Obsidian Prism Backdrop"
+        }
+      ],
+      "name" : "Background",
+      "shadow" : {
+        "kind" : "none",
+        "opacity" : 0.0
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : "shared"
+  }
+}

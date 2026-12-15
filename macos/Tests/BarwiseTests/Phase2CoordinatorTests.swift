@@ -106,12 +106,17 @@ private final class P2MockVisibilityBackend: VisibilityBackend, @unchecked Senda
 private final class P2MockAccessibilityClient: AccessibilityClient, @unchecked Sendable {
     private let lock = NSLock()
     var visibleItems: [AXMenuBarItemInfo] = []
+    var liveItemsOverride: [AXMenuBarItemInfo]?
     var allItems: [AXMenuBarItemInfo] = []
     var directHitItem: AXMenuBarItemInfo?
+    var hitTestHandler: (@Sendable (BarwisePoint) -> AXMenuBarItemInfo?)?
     var appMenuFrames: [BarwiseRect] = []
     var mirroredMenus: [String: [MirroredMenuEntry]] = [:]
+    var layoutGeneration: UInt64 = 0
+    var selectedMenuKeys: Set<String> = []
     private(set) var pressedMenuPaths: [(String, Int, [Int])] = []
     private(set) var sentHIDClicks: [BarwisePoint] = []
+    private(set) var snapshotRefreshRequests: Int = 0
 
     func isTrusted(prompt: Bool) -> Bool { true }
 
@@ -129,8 +134,44 @@ private final class P2MockAccessibilityClient: AccessibilityClient, @unchecked S
 
     func extraMenuBarItem(at point: BarwisePoint) -> AXMenuBarItemInfo? {
         lock.lock()
+        let handler = hitTestHandler
+        let fixed = directHitItem
+        lock.unlock()
+        if let handler {
+            return handler(point)
+        }
+        return fixed
+    }
+
+    func menuBarLayoutGeneration() -> UInt64 {
+        lock.lock()
         defer { lock.unlock() }
-        return directHitItem
+        return layoutGeneration
+    }
+
+    func liveExtraMenuBarItems(forBundleIDs bundleIDs: [String], preferredPID: Int32?) -> [AXMenuBarItemInfo] {
+        lock.lock()
+        let source = liveItemsOverride ?? visibleItems
+        lock.unlock()
+        let bundleSet = Set(bundleIDs)
+        return source.filter { item in
+            if let preferredPID, preferredPID > 0, item.pid == preferredPID {
+                return true
+            }
+            return bundleSet.contains(item.bundleID)
+        }
+    }
+
+    func isMenuBarItemSelected(bundleID: String, pid: Int32, itemIndex: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return selectedMenuKeys.contains("\(bundleID)::\(itemIndex)")
+    }
+
+    func scheduleSnapshotRefresh() {
+        lock.lock()
+        snapshotRefreshRequests += 1
+        lock.unlock()
     }
 
     func frontmostAppMenuFrames() -> [BarwiseRect] {
@@ -1112,4 +1153,491 @@ func dragDropSystemControlsAndInBarReorder() async throws {
     bar.syncFromVisibility()
     #expect(bar.items.first?.id == lastItem.id)
     #expect(bar.items[1].id == firstItem.id)
+}
+
+@Test("Transient reveal refuses stale L-017 coordinate occupied by neighbor (Stats) and clicks verified Rectangle frame on first try")
+@MainActor
+func transientRevealRefusesStaleFrameOccupiedByNeighborAndClicksVerifiedTarget() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend(trackedApps: [
+        trackedEntry("com.knollsoft.Rectangle", allowed: true),
+        trackedEntry("eu.exelban.Stats", allowed: true),
+    ])
+    let ax = P2MockAccessibilityClient()
+    // Pre-hide stale L-017 frame: Rectangle still reports x=1120 even while hidden,
+    // and Stats is now physically drawn at x=1120!
+    let staleRectFrame = BarwiseRect(x: 1120, y: 3, width: 24, height: 24)
+    let statsLiveItem = AXMenuBarItemInfo(
+        bundleID: "eu.exelban.Stats",
+        pid: 3730,
+        title: "CPU",
+        itemIndex: 0,
+        frame: BarwiseRect(x: 1110, y: 3, width: 48, height: 24),
+        isVisibleOnBar: true
+    )
+    ax.visibleItems = [
+        AXMenuBarItemInfo(
+            bundleID: "com.knollsoft.Rectangle",
+            pid: 1182,
+            title: "Rectangle",
+            itemIndex: 0,
+            frame: staleRectFrame,
+            isVisibleOnBar: true
+        ),
+        statsLiveItem,
+    ]
+    ax.liveItemsOverride = ax.visibleItems
+    ax.hitTestHandler = { point in
+        // Initially Stats owns x=1110..1158
+        if point.x >= 1110 && point.x <= 1158 {
+            return statsLiveItem
+        }
+        return nil
+    }
+
+    let windows = P2MockWindowList()
+    let screens = P2MockScreens()
+    let clock = MockClock()
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+    try visibility.updateSection(target: .app(id: "com.knollsoft.Rectangle"), section: .hidden)
+    #expect(backend.isAppAllowed("com.knollsoft.Rectangle") == false)
+
+    let invocation = ItemInvocationCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        windowList: windows,
+        screens: screens,
+        clock: clock
+    )
+
+    let rectangleItem = BarwiseBarItem(
+        id: "app:com.knollsoft.Rectangle::0",
+        target: .app(id: "com.knollsoft.Rectangle"),
+        title: "Rectangle",
+        subtitle: "com.knollsoft.Rectangle",
+        section: .hidden,
+        bundleID: "com.knollsoft.Rectangle",
+        pid: 1182,
+        axItemIndex: 0
+    )
+
+    let res = invocation.invoke(item: rectangleItem, at: BarwisePoint(x: 1200, y: 60))
+    #expect(res == .transientRevealStarted(target: .app(id: "com.knollsoft.Rectangle")))
+    #expect(backend.isAppAllowed("com.knollsoft.Rectangle") == true)
+
+    // At t=50ms and t=90ms, MenuBarAgent has not finished relocating Rectangle yet -> Stats still owns 1132.
+    // Barwise MUST refuse to click Stats!
+    await yieldTasks()
+    clock.advance(by: .milliseconds(50))
+    await yieldTasks()
+    #expect(ax.sentHIDClicks.isEmpty)
+
+    clock.advance(by: .milliseconds(40))
+    await yieldTasks()
+    #expect(ax.sentHIDClicks.isEmpty)
+
+    // Now MenuBarAgent finishes laying out Rectangle at its REAL position x=1040, and hit-test confirms Rectangle!
+    let freshRectangleItem = AXMenuBarItemInfo(
+        bundleID: "com.knollsoft.Rectangle",
+        pid: 1182,
+        title: "Rectangle",
+        itemIndex: 0,
+        frame: BarwiseRect(x: 1040, y: 3, width: 24, height: 24),
+        isVisibleOnBar: true
+    )
+    ax.layoutGeneration += 1
+    ax.liveItemsOverride = [freshRectangleItem, statsLiveItem]
+    ax.hitTestHandler = { point in
+        if point.x >= 1040 && point.x <= 1064 {
+            return freshRectangleItem
+        }
+        return statsLiveItem
+    }
+
+    clock.advance(by: .milliseconds(40))
+    await yieldTasks()
+
+    // Click lands strictly on Rectangle's verified center (1052, 15) — never Stats!
+    #expect(ax.sentHIDClicks == [BarwisePoint(x: 1052, y: 15)])
+    #expect(ax.snapshotRefreshRequests >= 1)
+
+    // Simulate Rectangle's NSMenu staying selected via AX signal, then closing -> re-hides cleanly.
+    ax.selectedMenuKeys.insert("com.knollsoft.Rectangle::0")
+    clock.advance(by: .milliseconds(100))
+    await yieldTasks()
+    #expect(backend.isAppAllowed("com.knollsoft.Rectangle") == true)
+
+    ax.selectedMenuKeys.removeAll()
+    clock.advance(by: .milliseconds(100))
+    await yieldTasks()
+    #expect(backend.isAppAllowed("com.knollsoft.Rectangle") == false)
+}
+
+@Test("Transient reveal aborts safely with zero HID clicks if coordinate remains owned by another app")
+@MainActor
+func transientRevealAbortsSafelyWithoutBlindClickWhenOccupiedByOtherApp() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend(trackedApps: [
+        trackedEntry("com.knollsoft.Rectangle", allowed: true),
+        trackedEntry("eu.exelban.Stats", allowed: true),
+    ])
+    let ax = P2MockAccessibilityClient()
+    let staleRect = AXMenuBarItemInfo(
+        bundleID: "com.knollsoft.Rectangle",
+        pid: 1182,
+        title: "Rectangle",
+        itemIndex: 0,
+        frame: BarwiseRect(x: 1120, y: 3, width: 24, height: 24),
+        isVisibleOnBar: true
+    )
+    let statsItem = AXMenuBarItemInfo(
+        bundleID: "eu.exelban.Stats",
+        pid: 3730,
+        title: "Stats",
+        itemIndex: 0,
+        frame: BarwiseRect(x: 1110, y: 3, width: 48, height: 24),
+        isVisibleOnBar: true
+    )
+    ax.visibleItems = [staleRect, statsItem]
+    ax.liveItemsOverride = [staleRect, statsItem]
+    ax.directHitItem = statsItem // Always occupied by Stats!
+
+    let clock = MockClock()
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+    try visibility.updateSection(target: .app(id: "com.knollsoft.Rectangle"), section: .hidden)
+
+    let invocation = ItemInvocationCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        windowList: P2MockWindowList(),
+        screens: P2MockScreens(),
+        clock: clock
+    )
+
+    let rectangleItem = BarwiseBarItem(
+        id: "app:com.knollsoft.Rectangle::0",
+        target: .app(id: "com.knollsoft.Rectangle"),
+        title: "Rectangle",
+        subtitle: "com.knollsoft.Rectangle",
+        section: .hidden,
+        bundleID: "com.knollsoft.Rectangle",
+        pid: 1182,
+        axItemIndex: 0
+    )
+
+    _ = invocation.invoke(item: rectangleItem, at: BarwisePoint(x: 1200, y: 60))
+    await yieldTasks()
+    for _ in 0..<30 {
+        clock.advance(by: .milliseconds(50))
+        await yieldTasks()
+    }
+
+    // Must never fire a blind click onto Stats, and must restore Rectangle to hidden cleanly.
+    #expect(ax.sentHIDClicks.isEmpty)
+    #expect(backend.isAppAllowed("com.knollsoft.Rectangle") == false)
+    #expect(invocation.lastInvocationError?.contains("eu.exelban.Stats") == true)
+}
+
+@Test("Transient reveal matches Control Center system controls by semantic identity rather than index 0")
+@MainActor
+func transientRevealMatchesSystemControlBySemanticIdentity() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend(
+        trackedApps: [],
+        systemControls: [.wifi: .controlCenterInt(value: 18)]
+    )
+    let ax = P2MockAccessibilityClient()
+    let clockItem = AXMenuBarItemInfo(
+        bundleID: "com.apple.controlcenter",
+        pid: 500,
+        title: nil,
+        itemIndex: 0,
+        autosaveName: "Clock",
+        accessibilityDescription: "Clock",
+        frame: BarwiseRect(x: 1420, y: 0, width: 70, height: 30),
+        isVisibleOnBar: true
+    )
+    let wifiItem = AXMenuBarItemInfo(
+        bundleID: "com.apple.controlcenter",
+        pid: 500,
+        title: nil,
+        itemIndex: 2,
+        autosaveName: "WiFi",
+        accessibilityDescription: "Wi-Fi",
+        frame: BarwiseRect(x: 1300, y: 0, width: 26, height: 30),
+        isVisibleOnBar: true
+    )
+    ax.visibleItems = [clockItem]
+    ax.liveItemsOverride = [clockItem, wifiItem]
+    ax.hitTestHandler = { point in
+        if point.x >= 1300 && point.x <= 1326 {
+            return wifiItem
+        }
+        return clockItem
+    }
+
+    let clock = MockClock()
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+    try visibility.updateSection(target: .systemControl(control: .wifi), section: .hidden)
+
+    let invocation = ItemInvocationCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        windowList: P2MockWindowList(),
+        screens: P2MockScreens(),
+        clock: clock
+    )
+
+    let barWifi = BarwiseBarItem(
+        id: "sys:Wifi",
+        target: .systemControl(control: .wifi),
+        title: "Wi-Fi",
+        subtitle: "System Control",
+        section: .hidden,
+        sfSymbolName: "wifi",
+        bundleID: "com.apple.controlcenter",
+        pid: nil,
+        axItemIndex: 0,
+        positionKey: "module:WiFi"
+    )
+
+    _ = invocation.invoke(item: barWifi, at: BarwisePoint(x: 1200, y: 60))
+    await yieldTasks()
+    clock.advance(by: .milliseconds(50))
+    await yieldTasks()
+
+    // Must click Wi-Fi (1313, 15), NOT Clock (index 0 at 1455, 15)!
+    #expect(ax.sentHIDClicks == [BarwisePoint(x: 1313, y: 15)])
+}
+
+@Test("AX menu mirroring succeeds when item.pid is nil and HoverClickController suppresses empty-space clicks during transient reveal")
+@MainActor
+func mirroringWithNilPIDAndHoverClickSuppressedDuringTransientReveal() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend(trackedApps: [
+        trackedEntry("com.knollsoft.Rectangle", allowed: true),
+        trackedEntry("com.example.popover", allowed: true),
+    ])
+    let ax = P2MockAccessibilityClient()
+    ax.mirroredMenus["com.knollsoft.Rectangle::0"] = [
+        MirroredMenuEntry(title: "Left Half", keyEquivalent: "a", axPath: [0]),
+    ]
+
+    let screens = P2MockScreens()
+    let clock = MockClock()
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+    try visibility.updateEmptySpaceTriggers(
+        EmptySpaceTriggerConfig(clickEnabled: true, hoverEnabled: true, hoverDelayMs: 200)
+    )
+    try visibility.updateSection(target: .app(id: "com.knollsoft.Rectangle"), section: .hidden)
+    try visibility.updateSection(target: .app(id: "com.example.popover"), section: .hidden)
+
+    let invocation = ItemInvocationCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        windowList: P2MockWindowList(),
+        screens: screens,
+        clock: clock
+    )
+    let hoverClick = HoverClickController(
+        visibility: visibility,
+        accessibility: ax,
+        screens: screens,
+        clock: clock
+    )
+
+    // 1. Even with pid == nil, AX menu mirroring attempts live resolution and presents without revealing.
+    let rectFallback = BarwiseBarItem(
+        id: "app:com.knollsoft.Rectangle::fallback",
+        target: .app(id: "com.knollsoft.Rectangle"),
+        title: "Rectangle",
+        subtitle: "com.knollsoft.Rectangle",
+        section: .hidden,
+        bundleID: "com.knollsoft.Rectangle",
+        pid: nil,
+        axItemIndex: 0
+    )
+    let res = invocation.invoke(item: rectFallback, at: BarwisePoint(x: 1200, y: 60))
+    #expect(res == .mirroredMenuPresented(entryCount: 1))
+    #expect(backend.isAppAllowed("com.knollsoft.Rectangle") == false)
+
+    // 2. While transient reveal is active for a popover app, empty-space clicks are suppressed.
+    let popItem = BarwiseBarItem(
+        id: "app:com.example.popover::0",
+        target: .app(id: "com.example.popover"),
+        title: "Popover",
+        subtitle: "com.example.popover",
+        section: .hidden,
+        bundleID: "com.example.popover",
+        pid: 444,
+        axItemIndex: 0
+    )
+    _ = invocation.invoke(item: popItem, at: BarwisePoint(x: 1200, y: 60))
+    #expect(visibility.transientRevealTarget == .app(id: "com.example.popover"))
+
+    let handled = hoverClick.handlePointerEvent(
+        GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 500, y: 15))
+    )
+    #expect(!handled)
+    #expect(!visibility.engineState.isRevealed)
+
+    invocation.cancelActiveTransientReveal()
+}
+
+@Test("Transient reveal temporarily places hidden icon to the left of all visible items and restores original slot on close")
+@MainActor
+func transientRevealTemporarilyPlacesIconOnLeftAndRestoresOriginalPosition() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Rectangle's saved slot (330.0) sits right between Stats RAM (300.0) and Stats GPU (360.0),
+    // with Stats CPU leftmost at 410.0.
+    let backend = P2MockVisibilityBackend(
+        trackedApps: [
+            trackedEntry("com.knollsoft.Rectangle", allowed: true),
+            trackedEntry("eu.exelban.Stats", allowed: true),
+        ],
+        positions: [
+            PositionEntry(key: "module:Clock", position: 0.0),
+            PositionEntry(key: "status:eu.exelban.Stats::RAM_mini", position: 300.0),
+            PositionEntry(key: "status:com.knollsoft.Rectangle::Item-0", position: 330.0),
+            PositionEntry(key: "status:eu.exelban.Stats::GPU_mini", position: 360.0),
+            PositionEntry(key: "status:eu.exelban.Stats::CPU_mini", position: 410.0),
+        ]
+    )
+    let ax = P2MockAccessibilityClient()
+    let statsCPU = AXMenuBarItemInfo(
+        bundleID: "eu.exelban.Stats",
+        pid: 3730,
+        title: "CPU",
+        itemIndex: 0,
+        frame: BarwiseRect(x: 1050, y: 0, width: 42, height: 30),
+        isVisibleOnBar: true
+    )
+    let rectLeftEdge = AXMenuBarItemInfo(
+        bundleID: "com.knollsoft.Rectangle",
+        pid: 1182,
+        title: "Rectangle",
+        itemIndex: 0,
+        frame: BarwiseRect(x: 1018, y: 0, width: 24, height: 30),
+        isVisibleOnBar: true
+    )
+    ax.visibleItems = [statsCPU]
+    ax.liveItemsOverride = [rectLeftEdge, statsCPU]
+    ax.hitTestHandler = { point in
+        if point.x >= 1018 && point.x <= 1042 {
+            return rectLeftEdge
+        }
+        return statsCPU
+    }
+
+    let screens = P2MockScreens()
+    let clock = MockClock()
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+    try visibility.updateSection(target: .app(id: "com.knollsoft.Rectangle"), section: .hidden)
+
+    let invocation = ItemInvocationCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        windowList: P2MockWindowList(),
+        screens: screens,
+        clock: clock
+    )
+
+    let rectangleItem = BarwiseBarItem(
+        id: "app:com.knollsoft.Rectangle::0",
+        target: .app(id: "com.knollsoft.Rectangle"),
+        title: "Rectangle",
+        subtitle: "com.knollsoft.Rectangle",
+        section: .hidden,
+        bundleID: "com.knollsoft.Rectangle",
+        pid: 1182,
+        axItemIndex: 0,
+        positionKey: "status:com.knollsoft.Rectangle::Item-0"
+    )
+
+    // 1. Trigger transient reveal: ample space between notch (maxX=856) and Stats CPU (x=1050) -> shifted left of 410.0!
+    let res = invocation.invoke(item: rectangleItem, at: BarwisePoint(x: 1200, y: 60))
+    #expect(res == .transientRevealStarted(target: .app(id: "com.knollsoft.Rectangle")))
+    #expect(visibility.hasActiveTransientPositionOverride)
+    #expect(backend.position(for: "status:com.knollsoft.Rectangle::Item-0") == 450.0) // 410.0 + 40.0 (left of Stats CPU!)
+    #expect(backend.position(for: "status:eu.exelban.Stats::CPU_mini") == 410.0) // Stats untouched
+
+    // 2. Click lands cleanly at Rectangle's left-edge frame, then menu opens and closes -> original 330.0 is restored!
+    await yieldTasks()
+    clock.advance(by: .milliseconds(50))
+    await yieldTasks()
+    #expect(ax.sentHIDClicks == [BarwisePoint(x: 1030, y: 15)])
+
+    ax.selectedMenuKeys.insert("com.knollsoft.Rectangle::0")
+    clock.advance(by: .milliseconds(100))
+    await yieldTasks()
+    #expect(backend.position(for: "status:com.knollsoft.Rectangle::Item-0") == 450.0)
+
+    ax.selectedMenuKeys.removeAll()
+    clock.advance(by: .milliseconds(100))
+    await yieldTasks()
+    #expect(backend.isAppAllowed("com.knollsoft.Rectangle") == false)
+    #expect(!visibility.hasActiveTransientPositionOverride)
+    #expect(backend.position(for: "status:com.knollsoft.Rectangle::Item-0") == 330.0)
+
+    // 3. Notch overflow guard: if visible icons already crowd right up to the notch (x=870 vs notch maxX=856),
+    //    Barwise skips the left shift so the revealed icon is not pushed behind the notch.
+    ax.visibleItems = [
+        AXMenuBarItemInfo(
+            bundleID: "eu.exelban.Stats",
+            pid: 3730,
+            title: "CPU",
+            itemIndex: 0,
+            frame: BarwiseRect(x: 870, y: 0, width: 42, height: 30),
+            isVisibleOnBar: true
+        )
+    ]
+    _ = invocation.invoke(item: rectangleItem, at: BarwisePoint(x: 1200, y: 60))
+    #expect(!visibility.hasActiveTransientPositionOverride)
+    #expect(backend.position(for: "status:com.knollsoft.Rectangle::Item-0") == 330.0)
+    invocation.cancelActiveTransientReveal()
 }

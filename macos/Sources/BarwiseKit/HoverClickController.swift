@@ -82,8 +82,9 @@ public final class HoverClickController {
     public func handlePointerEvent(_ event: GlobalPointerEvent) -> Bool {
         let triggers = visibility.config.emptySpaceTriggers
 
-        // Suppress triggers while paused, in Presentation Mode, or during a ⌘-drag.
+        // Suppress triggers while paused, in Presentation Mode, during transient reveal, or during a ⌘-drag.
         if visibility.engineState.isPaused
+            || visibility.transientRevealTarget != nil
             || visibility.core.isPresentationActive(
                 state: visibility.engineState,
                 config: visibility.config

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- Harmonious frosted crystal plane balanced with top bar -->
+    <linearGradient id="glassFaceBottom" x1="0.06" y1="0.0" x2="0.94" y2="1.0">
+      <stop offset="0%" stop-color="#e2e5f2" stop-opacity="0.68"/>
+      <stop offset="48%" stop-color="#bcc2d4" stop-opacity="0.50"/>
+      <stop offset="100%" stop-color="#969eb5" stop-opacity="0.40"/>
+    </linearGradient>
+    <!-- Quiet hairline prism-violet & crystal bevel rim -->
+    <linearGradient id="prismRimBottom" x1="0.0" y1="0.0" x2="1.0" y2="1.0">
+      <stop offset="0%" stop-color="#eef0fa" stop-opacity="0.86"/>
+      <stop offset="35%" stop-color="#ccbcf0" stop-opacity="0.72"/>
+      <stop offset="72%" stop-color="#adb7cc" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#f2f4ff" stop-opacity="0.90"/>
+    </linearGradient>
+  </defs>
+  <!-- Lower horizontal D-bar (x: 246..802, y: 540..794, w: 556, h: 254, rL: 26, rR: 127) -->
+  <path d="M 272 540 H 675 A 127 127 0 0 1 675 794 H 272 A 26 26 0 0 1 246 768 V 566 A 26 26 0 0 1 272 540 Z"
+        fill="url(#glassFaceBottom)"/>
+  <!-- Crisp restrained beveled inner rim -->
+  <path d="M 272 543.5 H 675 A 123.5 123.5 0 0 1 675 790.5 H 272 A 22.5 22.5 0 0 1 249.5 768 V 566 A 22.5 22.5 0 0 1 272 543.5 Z"
+        fill="none" stroke="url(#prismRimBottom)" stroke-width="5"/>
+</svg>

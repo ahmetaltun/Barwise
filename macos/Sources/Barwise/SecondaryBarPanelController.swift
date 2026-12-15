@@ -185,8 +185,20 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
         menu.autoenablesItems = false
         populateMenu(menu, from: entries, item: item)
 
+        // Anchor cleanly beneath the floating Barwise Bar panel so the menu never overlaps tiles.
+        let effectiveAnchor: BarwisePoint
+        if let barFrame = currentTopLeftFrame {
+            effectiveAnchor = BarwisePoint(
+                x: anchorPoint.x,
+                y: max(anchorPoint.y, barFrame.y + barFrame.height + 4.0)
+            )
+        } else {
+            effectiveAnchor = anchorPoint
+        }
+
         coordinator.setMirroredMenuOpen(true)
-        let cocoaPoint = ScreenGeometryProvider.topLeftToCocoa(anchorPoint)
+        defer { coordinator.setMirroredMenuOpen(false) }
+        let cocoaPoint = ScreenGeometryProvider.topLeftToCocoa(effectiveAnchor)
         menu.popUp(positioning: nil, at: cocoaPoint, in: nil)
     }
 
@@ -205,7 +217,14 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
                 continue
             }
 
-            let menuItem = NSMenuItem(title: entry.title, action: nil, keyEquivalent: "")
+            let menuItem = NSMenuItem(
+                title: entry.title,
+                action: nil,
+                keyEquivalent: entry.keyEquivalent ?? ""
+            )
+            if let maskRaw = entry.keyEquivalentModifierMask, !(entry.keyEquivalent ?? "").isEmpty {
+                menuItem.keyEquivalentModifierMask = NSEvent.ModifierFlags(rawValue: maskRaw)
+            }
             menuItem.isEnabled = entry.isEnabled
             if let mark = entry.markChar, !mark.isEmpty {
                 menuItem.state = (mark == "-") ? .mixed : .on

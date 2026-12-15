@@ -13,14 +13,17 @@ public enum ItemInvocationResult: Equatable, Sendable {
 ///    triggers `menuNeedsUpdate`, and hands mirrored entries to AppKit to pop up a native `NSMenu`
 ///    directly beneath the clicked tile/row, sending `AXPress` on selection.
 /// 2. **Fallback (Popovers / `MenuBarExtra(.window)` / System Controls):** Auto-conceals Barwise Bar,
-///    transiently reveals the target without altering its saved section, waits for a valid AX frame,
-///    dispatches a real HID click, monitors open popover/menu windows via Rust `barwise-core::geometry`
-///    (filtering `< 4x4 pt` / `< 0.05` opacity overlays and unwrapping symmetric shadow wrappers),
+///    transiently reveals the target without altering its saved section, waits for `MenuBarAgent` to
+///    draw the live target and verifies pixel ownership via `AXUIElementCopyElementAtPosition` (never
+///    blindly clicking stale `L-017` pre-hide coordinates occupied by a neighbor app), dispatches a
+///    tagged HID click, monitors open popover/menu windows via Rust `barwise-core::geometry`,
 ///    and automatically re-hides once the popover closes (or after a 2s no-window safety timeout).
 @MainActor
 public final class ItemInvocationCoordinator {
-    public static let revealPollIntervalMs: Int64 = 50
-    public static let revealFrameTimeoutMs: Int64 = 800
+    public static let initialRevealSettleMs: Int64 = 50
+    public static let revealPollIntervalMs: Int64 = 40
+    public static let revealFrameTimeoutMs: Int64 = 1_000
+    public static let ambiguousSettleFloorMs: Int64 = 250
     public static let popoverPollIntervalMs: Int64 = 100
     public static let noWindowSafetyTimeoutMs: Int64 = 2_000
     public static let maxPopoverWatchDurationMs: Int64 = 120_000
@@ -36,6 +39,9 @@ public final class ItemInvocationCoordinator {
 
     /// AppKit hook presenting a mirrored native `NSMenu` beneath the clicked tile or search row.
     public var onPresentMirroredMenu: ((BarwiseBarItem, [MirroredMenuEntry], BarwisePoint) -> Void)?
+
+    /// Optional structured diagnostic log callback wired to AppKit `os.Logger`.
+    public var onDiagnosticLog: ((String) -> Void)?
 
     private var transientTask: Task<Void, Never>?
 
@@ -54,7 +60,7 @@ public final class ItemInvocationCoordinator {
     }
 
     /// Invokes `item` using AX Menu Mirroring first (unless `forceTransientReveal == true`),
-    /// falling back automatically to transient reveal + HID click for popovers & window extras.
+    /// falling back automatically to verified transient reveal + HID click for popovers & window extras.
     @discardableResult
     public func invoke(
         item: BarwiseBarItem,
@@ -63,23 +69,30 @@ public final class ItemInvocationCoordinator {
     ) -> ItemInvocationResult {
         lastInvocationError = nil
 
-        // 1. Primary zero-flicker AX Menu Mirroring path
-        if !forceTransientReveal,
-           let bundleID = item.bundleID,
-           let pid = item.pid,
-           pid > 0,
-           let entries = accessibility.readMirroredMenu(
-               bundleID: bundleID,
-               pid: pid,
-               itemIndex: item.axItemIndex
-           ),
-           !entries.isEmpty
-        {
-            onPresentMirroredMenu?(item, entries, anchorPoint)
-            return .mirroredMenuPresented(entryCount: entries.count)
+        // 1. Primary zero-flicker AX Menu Mirroring path (third-party apps; system controls have
+        //    shared ControlCenter PIDs / custom popovers and must use verified transient reveal).
+        if !forceTransientReveal, case .app = item.target {
+            let candidates = candidateBundleIDs(for: item)
+            let preferredPID = item.pid ?? 0
+            for bundleID in candidates {
+                if let entries = accessibility.readMirroredMenu(
+                    bundleID: bundleID,
+                    pid: preferredPID,
+                    itemIndex: item.axItemIndex
+                ), !entries.isEmpty {
+                    onDiagnosticLog?(
+                        "Invoked \(item.fullDisplayName) via zero-flicker AX menu mirror (bundle=\(bundleID), entries=\(entries.count))"
+                    )
+                    onPresentMirroredMenu?(item, entries, anchorPoint)
+                    return .mirroredMenuPresented(entryCount: entries.count)
+                }
+            }
+            onDiagnosticLog?(
+                "AX menu mirror unavailable for \(item.fullDisplayName) (bundles=\(candidates.joined(separator: ",")), pid=\(preferredPID), idx=\(item.axItemIndex)); falling back to transient reveal"
+            )
         }
 
-        // 2. Fallback: Transient Reveal (if hidden) + real HID click + popover close watch
+        // 2. Fallback: Transient Reveal (if hidden) + verified HID click + popover close watch
         cancelActiveTransientReveal()
 
         // Decision 3: Auto-conceal Barwise Bar so newly opened popovers are never obscured.
@@ -89,26 +102,72 @@ public final class ItemInvocationCoordinator {
 
         let needsTransientReveal = item.section != .visible
         if !needsTransientReveal {
-            // Item is already visible on the top bar: click it directly if its AX frame is known.
-            if let frame = locateVisibleFrame(for: item) {
+            // Item is already visible on the top bar: query live AX frame and verify no different app owns that pixel.
+            let candidates = candidateBundleIDs(for: item)
+            let liveItems = accessibility.liveExtraMenuBarItems(
+                forBundleIDs: candidates,
+                preferredPID: item.pid
+            )
+            if let matched = matchAXItem(for: item, in: liveItems, candidateBundleIDs: Set(candidates)),
+               let frame = matched.frame
+            {
                 let center = BarwisePoint(
                     x: frame.x + frame.width * 0.5,
                     y: frame.y + frame.height * 0.5
                 )
+                let hit = accessibility.extraMenuBarItem(at: center)
+                let verification = verifyHitOwner(
+                    hit: hit,
+                    targetItem: item,
+                    matched: matched,
+                    candidateBundleIDs: Set(candidates)
+                )
+                if case .differentApp(let ownerBundle, let ownerPID) = verification {
+                    let message = "Aborted click for visible \(item.fullDisplayName): live hit-test at (\(Int(center.x)),\(Int(center.y))) hit \(ownerBundle) (PID \(ownerPID))."
+                    lastInvocationError = message
+                    onDiagnosticLog?(message)
+                    return .failed(reason: message)
+                }
                 if accessibility.sendHIDClick(at: center) {
+                    onDiagnosticLog?(
+                        "Direct HID click dispatched for visible \(item.fullDisplayName) at (\(Int(center.x)),\(Int(center.y)))"
+                    )
                     return .hidClickedVisibleItem
                 }
             }
             let message = "Could not locate visible menu bar frame for \(item.fullDisplayName)."
             lastInvocationError = message
+            onDiagnosticLog?(message)
             return .failed(reason: message)
         }
 
+        // Capture pre-reveal layout generation & stale L-017 frame BEFORE mutating trackedApplications.
+        let preRevealGeneration = accessibility.menuBarLayoutGeneration()
+        let candidates = candidateBundleIDs(for: item)
+        let preRevealFrame = matchAXItem(
+            for: item,
+            in: accessibility.visibleExtraMenuBarItems(),
+            candidateBundleIDs: Set(candidates)
+        )?.frame
+
+        let placeAtLeftEdge = canPlaceTransientItemAtLeftEdge(for: item)
         activeTransientTarget = item.target
-        visibility.beginTransientReveal(for: item.target)
+        visibility.beginTransientReveal(
+            for: item.target,
+            preferredPositionKey: item.positionKey,
+            placeAtLeftEdge: placeAtLeftEdge
+        )
+        onDiagnosticLog?(
+            "Started transient reveal for \(item.fullDisplayName) (placeAtLeftEdge=\(placeAtLeftEdge), posKey=\(item.positionKey ?? "none"))"
+        )
 
         transientTask = Task { @MainActor [weak self] in
-            await self?.runTransientRevealLifecycle(for: item)
+            await self?.runTransientRevealLifecycle(
+                for: item,
+                candidateBundleIDs: candidates,
+                preRevealGeneration: preRevealGeneration,
+                preRevealFrame: preRevealFrame
+            )
         }
 
         return .transientRevealStarted(target: item.target)
@@ -117,14 +176,22 @@ public final class ItemInvocationCoordinator {
     /// Executes `AXPress` on a selected entry inside a mirrored `NSMenu` and auto-conceals Barwise Bar.
     @discardableResult
     public func selectMirroredMenuItem(item: BarwiseBarItem, axPath: [Int]) -> Bool {
-        guard let bundleID = item.bundleID, let pid = item.pid, pid > 0 else {
-            return false
+        let candidates = candidateBundleIDs(for: item)
+        let preferredPID = item.pid ?? 0
+        var ok = false
+        for bundleID in candidates {
+            if accessibility.pressMirroredMenuItem(
+                bundleID: bundleID,
+                pid: preferredPID,
+                itemIndex: item.axItemIndex,
+                axPath: axPath
+            ) {
+                ok = true
+                break
+            }
         }
-        let ok = accessibility.pressMirroredMenuItem(
-            bundleID: bundleID,
-            pid: pid,
-            itemIndex: item.axItemIndex,
-            axPath: axPath
+        onDiagnosticLog?(
+            "Mirrored menu selection for \(item.fullDisplayName) path=\(axPath) -> \(ok ? "ok" : "failed")"
         )
         // Decision 3: Auto-conceal Barwise Bar after executing a mirrored menu action.
         if visibility.engineState.isRevealed {
@@ -145,7 +212,18 @@ public final class ItemInvocationCoordinator {
 
     // MARK: - Transient Reveal Lifecycle
 
-    private func runTransientRevealLifecycle(for item: BarwiseBarItem) async {
+    private enum HitVerification: Equatable {
+        case verifiedTarget
+        case differentApp(bundleID: String, pid: Int32)
+        case ambiguous
+    }
+
+    private func runTransientRevealLifecycle(
+        for item: BarwiseBarItem,
+        candidateBundleIDs: [String],
+        preRevealGeneration: UInt64,
+        preRevealFrame: BarwiseRect?
+    ) async {
         defer {
             if activeTransientTarget == item.target {
                 activeTransientTarget = nil
@@ -153,15 +231,88 @@ public final class ItemInvocationCoordinator {
             }
         }
 
-        // 1. Wait up to 800ms for MenuBarAgent to draw the temporarily un-hidden item.
+        let candidateSet = Set(candidateBundleIDs)
+
+        // 1. Always allow an initial settle beat so MenuBarAgent receives the cfprefsd patch
+        //    instead of reading stale L-017 pre-hide coordinates at t=0ms.
         var elapsedRevealMs: Int64 = 0
-        var revealedFrame: BarwiseRect?
-        var resolvedPID: Int32? = item.pid
+        do {
+            try await clock.sleep(for: .milliseconds(Self.initialRevealSettleMs))
+        } catch {
+            return
+        }
+        elapsedRevealMs += Self.initialRevealSettleMs
+
+        // 2. Poll targeted single-app live AX coordinates and verify live pixel ownership via
+        //    AXUIElementCopyElementAtPosition before posting any HID click.
+        var verifiedFrame: BarwiseRect?
+        var resolvedPID: Int32 = item.pid ?? 0
+        var resolvedBundleID: String = item.bundleID ?? candidateBundleIDs.first ?? ""
+        var resolvedItemIndex: Int = item.axItemIndex
+        var lastMismatchDescription: String?
 
         while !Task.isCancelled && elapsedRevealMs <= Self.revealFrameTimeoutMs {
-            if let matched = locateVisibleItem(for: item), let frame = matched.frame {
-                revealedFrame = frame
-                resolvedPID = matched.pid
+            let liveItems = accessibility.liveExtraMenuBarItems(
+                forBundleIDs: candidateBundleIDs,
+                preferredPID: resolvedPID > 0 ? resolvedPID : item.pid
+            )
+
+            if let matched = matchAXItem(for: item, in: liveItems, candidateBundleIDs: candidateSet),
+               let frame = matched.frame
+            {
+                let clickPoint = BarwisePoint(
+                    x: frame.x + frame.width * 0.5,
+                    y: frame.y + frame.height * 0.5
+                )
+                let hit = accessibility.extraMenuBarItem(at: clickPoint)
+                let verification = verifyHitOwner(
+                    hit: hit,
+                    targetItem: item,
+                    matched: matched,
+                    candidateBundleIDs: candidateSet
+                )
+
+                switch verification {
+                case .verifiedTarget:
+                    verifiedFrame = frame
+                    resolvedPID = matched.pid
+                    resolvedBundleID = matched.bundleID
+                    resolvedItemIndex = matched.itemIndex
+                    onDiagnosticLog?(
+                        "Transient reveal verified via hit-test for \(item.fullDisplayName) at (\(Int(clickPoint.x)),\(Int(clickPoint.y))) after \(elapsedRevealMs)ms (pid=\(matched.pid))"
+                    )
+
+                case .differentApp(let ownerBundle, let ownerPID):
+                    // Hard refusal: never click a coordinate currently owned by another app (e.g. Stats).
+                    lastMismatchDescription = "\(ownerBundle) (PID \(ownerPID)) at (\(Int(clickPoint.x)),\(Int(clickPoint.y)))"
+
+                case .ambiguous:
+                    let currentGen = accessibility.menuBarLayoutGeneration()
+                    let layoutAdvanced = currentGen != preRevealGeneration
+                    let frameChanged = (preRevealFrame == nil) || !framesNearlyEqual(frame, preRevealFrame)
+                    let settledEnough = layoutAdvanced || frameChanged || elapsedRevealMs >= Self.ambiguousSettleFloorMs
+
+                    if settledEnough && !pointCollidesWithNotchOrOtherVisibleItem(
+                        clickPoint,
+                        excludingBundleIDs: candidateSet,
+                        excludingPID: matched.pid
+                    ) {
+                        verifiedFrame = frame
+                        resolvedPID = matched.pid
+                        resolvedBundleID = matched.bundleID
+                        resolvedItemIndex = matched.itemIndex
+                        onDiagnosticLog?(
+                            "Transient reveal accepted (ambiguous hit-test) for \(item.fullDisplayName) at (\(Int(clickPoint.x)),\(Int(clickPoint.y))) after \(elapsedRevealMs)ms (layoutAdvanced=\(layoutAdvanced), frameChanged=\(frameChanged))"
+                        )
+                    }
+                }
+
+                if verifiedFrame != nil {
+                    break
+                }
+            }
+
+            if elapsedRevealMs >= Self.revealFrameTimeoutMs {
                 break
             }
             do {
@@ -172,25 +323,34 @@ public final class ItemInvocationCoordinator {
             elapsedRevealMs += Self.revealPollIntervalMs
         }
 
-        guard !Task.isCancelled, let frame = revealedFrame else {
-            lastInvocationError = "Timed out waiting for \(item.fullDisplayName) to appear on the menu bar."
+        guard !Task.isCancelled, let frame = verifiedFrame else {
+            let reason: String
+            if let mismatch = lastMismatchDescription {
+                reason = "Aborted transient click for \(item.fullDisplayName): MenuBarAgent never placed it cleanly (occupied by \(mismatch))."
+            } else {
+                reason = "Timed out waiting for \(item.fullDisplayName) to appear on the menu bar."
+            }
+            lastInvocationError = reason
+            onDiagnosticLog?(reason)
             return
         }
 
-        // 2. Dispatch real HID-sourced click at the revealed item's center.
+        // 3. Dispatch tagged HID-sourced click at the verified revealed item's center.
         let clickPoint = BarwisePoint(
             x: frame.x + frame.width * 0.5,
             y: frame.y + frame.height * 0.5
         )
         guard accessibility.sendHIDClick(at: clickPoint) else {
-            lastInvocationError = "Failed to dispatch HID click for \(item.fullDisplayName)."
+            let msg = "Failed to dispatch HID click for \(item.fullDisplayName)."
+            lastInvocationError = msg
+            onDiagnosticLog?(msg)
             return
         }
+        accessibility.scheduleSnapshotRefresh()
 
-        // 3. Watch for the app's popover / MenuBarExtra(.window) to appear and then close.
+        // 4. Watch for the app's popover / MenuBarExtra(.window) / NSMenu to appear and then close.
         let display = screens.displayGeometry(containing: clickPoint)
         let menuBarBottomY = display.screenBounds.y + display.menuBarHeight
-        let targetPID = resolvedPID ?? 0
 
         var elapsedWaitMs: Int64 = 0
         var sawPopoverOpen = false
@@ -204,9 +364,9 @@ public final class ItemInvocationCoordinator {
             elapsedWaitMs += Self.popoverPollIntervalMs
 
             let openWindows: [ClassifiedPopoverWindow]
-            if targetPID > 0 {
+            if resolvedPID > 0 {
                 openWindows = visibility.core.detectOpenPopoverWindows(
-                    ownerPID: targetPID,
+                    ownerPID: resolvedPID,
                     windows: windowList.listWindows(),
                     menuBarBottomY: menuBarBottomY,
                     screenBounds: display.screenBounds
@@ -215,33 +375,238 @@ public final class ItemInvocationCoordinator {
                 openWindows = []
             }
 
-            if !openWindows.isEmpty {
+            let isAXMenuSelected = resolvedPID > 0 && accessibility.isMenuBarItemSelected(
+                bundleID: resolvedBundleID,
+                pid: resolvedPID,
+                itemIndex: resolvedItemIndex
+            )
+
+            if !openWindows.isEmpty || isAXMenuSelected {
                 sawPopoverOpen = true
             } else if sawPopoverOpen {
-                // Popover opened and has now closed — re-hide cleanly!
+                // Popover/menu opened and has now closed — re-hide cleanly!
+                onDiagnosticLog?(
+                    "Transient reveal finished for \(item.fullDisplayName) after \(elapsedWaitMs)ms (menu/popover closed)"
+                )
                 return
             } else if elapsedWaitMs >= Self.noWindowSafetyTimeoutMs {
-                // Decision 3: 2s safety timeout when no popover window ever opened.
+                // Decision 3: 2s safety timeout when no popover/menu window ever opened.
+                onDiagnosticLog?(
+                    "Transient reveal safety timeout (\(Self.noWindowSafetyTimeoutMs)ms) reached for \(item.fullDisplayName); re-hiding"
+                )
                 return
             }
         }
     }
 
-    private func locateVisibleFrame(for item: BarwiseBarItem) -> BarwiseRect? {
-        locateVisibleItem(for: item)?.frame
+    // MARK: - Target & Ownership Matching
+
+    private func candidateBundleIDs(for item: BarwiseBarItem) -> [String] {
+        var result: [String] = []
+        func appendUnique(_ id: String?) {
+            guard let id, !id.isEmpty, !result.contains(id) else { return }
+            result.append(id)
+        }
+
+        appendUnique(item.bundleID)
+        switch item.target {
+        case .app(let appID):
+            appendUnique(appID)
+            if let entry = visibility.discoveredApps.first(where: { $0.key.canonicalID == appID }) {
+                for loc in entry.menuItemLocations {
+                    appendUnique(loc.canonicalID)
+                }
+            }
+        case .systemControl(let control):
+            switch control {
+            case .spotlight:
+                appendUnique("com.apple.Spotlight")
+                appendUnique("com.apple.campo")
+                appendUnique("com.apple.controlcenter")
+            case .textInput:
+                appendUnique("com.apple.TextInputMenuAgent")
+            default:
+                appendUnique("com.apple.controlcenter")
+                appendUnique("com.apple.systemuiserver")
+            }
+        }
+        return result
     }
 
-    private func locateVisibleItem(for item: BarwiseBarItem) -> AXMenuBarItemInfo? {
-        let visible = accessibility.visibleExtraMenuBarItems()
-        guard let bundleID = item.bundleID else { return nil }
-        let byBundle = visible.filter { $0.bundleID == bundleID }
-        if let exactIndex = byBundle.first(where: { $0.itemIndex == item.axItemIndex }) {
-            return exactIndex
+    private func matchAXItem(
+        for item: BarwiseBarItem,
+        in candidates: [AXMenuBarItemInfo],
+        candidateBundleIDs: Set<String>
+    ) -> AXMenuBarItemInfo? {
+        let matching = candidates.filter { ax in
+            ax.isVisibleOnBar
+                && ax.frame != nil
+                && candidateBundleIDs.contains(ax.bundleID)
         }
-        if let label = item.itemLabel,
-           let byLabel = byBundle.first(where: { $0.displayLabel == label }) {
+        guard !matching.isEmpty else { return nil }
+
+        // System controls share Control Center's bundle ID (and default axItemIndex == 0):
+        // match strictly by semantic system-control identity first so we never hit Clock/BentoBox.
+        if case .systemControl(let control) = item.target {
+            if let exactControl = matching.first(where: { ax in
+                BarwiseItemCatalog.resolveManageableTarget(
+                    forAXItem: ax,
+                    isProtected: { visibility.core.isProtectedAppID($0) }
+                )?.target == .systemControl(control: control)
+            }) {
+                return exactControl
+            }
+            if let label = item.itemLabel?.lowercased() {
+                if let byLabel = matching.first(where: { $0.displayLabel?.lowercased() == label }) {
+                    return byLabel
+                }
+            }
+            return matching.count == 1 ? matching.first : nil
+        }
+
+        // Third-party apps: match by autosaveName/positionKey suffix -> displayLabel -> axItemIndex -> first.
+        if let posKey = item.positionKey, let sepRange = posKey.range(of: "::") {
+            let suffix = String(posKey[sepRange.upperBound...])
+            if !suffix.isEmpty,
+               let exactAutosave = matching.first(where: { $0.autosaveName == suffix })
+            {
+                return exactAutosave
+            }
+        }
+        if let label = item.itemLabel, !label.isEmpty,
+           let byLabel = matching.first(where: { $0.displayLabel == label })
+        {
             return byLabel
         }
-        return byBundle.first
+        if let exactIndex = matching.first(where: { $0.itemIndex == item.axItemIndex }) {
+            return exactIndex
+        }
+        return matching.first
+    }
+
+    private func verifyHitOwner(
+        hit: AXMenuBarItemInfo?,
+        targetItem: BarwiseBarItem,
+        matched: AXMenuBarItemInfo,
+        candidateBundleIDs: Set<String>
+    ) -> HitVerification {
+        guard let hit else {
+            return .ambiguous
+        }
+        if hit.bundleID.isEmpty || hit.bundleID == "com.apple.MenuBarAgent" {
+            return .ambiguous
+        }
+
+        if case .systemControl(let control) = targetItem.target {
+            if let resolved = BarwiseItemCatalog.resolveManageableTarget(
+                forAXItem: hit,
+                isProtected: { visibility.core.isProtectedAppID($0) }
+            ) {
+                return resolved.target == .systemControl(control: control)
+                    ? .verifiedTarget
+                    : .differentApp(bundleID: hit.bundleID, pid: hit.pid)
+            }
+            // Control Center returned Clock/BentoBox or another unmanageable module.
+            return .differentApp(bundleID: hit.bundleID, pid: hit.pid)
+        }
+
+        if (matched.pid > 0 && hit.pid == matched.pid) || candidateBundleIDs.contains(hit.bundleID) {
+            return .verifiedTarget
+        }
+        return .differentApp(bundleID: hit.bundleID, pid: hit.pid)
+    }
+
+    private func pointCollidesWithNotchOrOtherVisibleItem(
+        _ point: BarwisePoint,
+        excludingBundleIDs: Set<String>,
+        excludingPID: Int32
+    ) -> Bool {
+        let display = screens.displayGeometry(containing: point)
+        if let notch = display.notchRect,
+           point.x >= notch.x && point.x <= notch.x + notch.width
+            && point.y >= notch.y && point.y <= notch.y + notch.height
+        {
+            return true
+        }
+
+        var hiddenAppIDs = Set<String>()
+        for entry in visibility.discoveredApps where !entry.isAllowed {
+            if let canonical = entry.key.canonicalID {
+                hiddenAppIDs.insert(canonical)
+            }
+            for loc in entry.menuItemLocations {
+                if let helperID = loc.canonicalID {
+                    hiddenAppIDs.insert(helperID)
+                }
+            }
+        }
+
+        for other in accessibility.visibleExtraMenuBarItems() {
+            if other.pid == excludingPID || excludingBundleIDs.contains(other.bundleID) {
+                continue
+            }
+            if hiddenAppIDs.contains(other.bundleID) {
+                continue
+            }
+            guard let frame = other.frame else { continue }
+            if point.x >= frame.x && point.x <= frame.x + frame.width
+                && point.y >= frame.y && point.y <= frame.y + frame.height
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func canPlaceTransientItemAtLeftEdge(for item: BarwiseBarItem) -> Bool {
+        let display = screens.activeDisplayGeometry()
+        guard !display.isFullscreenHidden else { return false }
+
+        let leftBoundaryX: Double
+        if let notch = display.notchRect {
+            leftBoundaryX = notch.x + notch.width + 8.0
+        } else {
+            let appMenuMaxX = accessibility
+                .frontmostAppMenuFrames()
+                .map { $0.x + $0.width }
+                .max() ?? 0.0
+            leftBoundaryX = max(display.screenBounds.x + 8.0, appMenuMaxX + 8.0)
+        }
+
+        var hiddenAppIDs = Set<String>()
+        for entry in visibility.discoveredApps where !entry.isAllowed {
+            if let canonical = entry.key.canonicalID {
+                hiddenAppIDs.insert(canonical)
+            }
+            for loc in entry.menuItemLocations {
+                if let helperID = loc.canonicalID {
+                    hiddenAppIDs.insert(helperID)
+                }
+            }
+        }
+
+        var visibleLeftEdges: [Double] = accessibility
+            .visibleExtraMenuBarItems()
+            .filter { !hiddenAppIDs.contains($0.bundleID) }
+            .compactMap { $0.frame?.x }
+        if let anchor = screens.anchorStatusItemFrame(), anchor.width > 0.5 {
+            visibleLeftEdges.append(anchor.x)
+        }
+
+        guard let leftmostVisibleX = visibleLeftEdges.min() else {
+            // No visible status items measured yet — plenty of room on the left edge.
+            return true
+        }
+
+        let estimatedRequiredWidth = max(36.0, Double(max(1, item.siblingCount)) * 32.0)
+        return (leftmostVisibleX - leftBoundaryX) >= estimatedRequiredWidth
+    }
+
+    private func framesNearlyEqual(_ lhs: BarwiseRect, _ rhs: BarwiseRect?) -> Bool {
+        guard let rhs else { return false }
+        return abs(lhs.x - rhs.x) < 1.5
+            && abs(lhs.y - rhs.y) < 1.5
+            && abs(lhs.width - rhs.width) < 1.5
+            && abs(lhs.height - rhs.height) < 1.5
     }
 }

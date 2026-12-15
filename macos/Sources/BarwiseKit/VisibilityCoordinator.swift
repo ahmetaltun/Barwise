@@ -40,6 +40,7 @@ public final class VisibilityCoordinator {
     private var stallVerificationTask: Task<Void, Never>?
     private var layoutDebounceTask: Task<Void, Never>?
     private var isStarted = false
+    private var transientPositionBackup: (target: VisibilityTarget, originalEntries: [PositionEntry])?
 
     public init(
         core: CoreBridge = CoreBridge(),
@@ -382,16 +383,39 @@ public final class VisibilityCoordinator {
     }
 
     /// Temporarily reveals `target` on the top menu bar without changing its saved section rule (`B5`).
-    public func beginTransientReveal(for target: VisibilityTarget) {
+    /// When `placeAtLeftEdge` is `true`, temporarily moves the hidden item's `TrailingItemPreferredPositions`
+    /// slot(s) to the far left of all other menu bar items before enabling `isAllowed = true`, and restores
+    /// the original saved position(s) once `endTransientReveal(for:)` re-hides it.
+    public func beginTransientReveal(
+        for target: VisibilityTarget,
+        preferredPositionKey: String? = nil,
+        placeAtLeftEdge: Bool = false
+    ) {
+        restoreTransientPositionBackupIfNeeded()
+        if placeAtLeftEdge {
+            applyTemporaryLeftEdgePosition(for: target, preferredPositionKey: preferredPositionKey)
+        }
         transientRevealTarget = target
         refreshAndReconcile()
     }
 
-    /// Ends an active transient reveal and immediately reconciles visibility back to its saved section.
+    /// Ends an active transient reveal, immediately reconciles visibility back to its saved section,
+    /// and restores any temporarily shifted `TrailingItemPreferredPositions` slot(s).
     public func endTransientReveal(for target: VisibilityTarget) {
-        guard transientRevealTarget == target else { return }
+        guard transientRevealTarget == target else {
+            if transientPositionBackup?.target == target {
+                restoreTransientPositionBackupIfNeeded()
+            }
+            return
+        }
         transientRevealTarget = nil
         refreshAndReconcile()
+        restoreTransientPositionBackupIfNeeded()
+    }
+
+    /// Returns whether a temporary left-edge position override is currently active for `target`.
+    public var hasActiveTransientPositionOverride: Bool {
+        transientPositionBackup != nil
     }
 
     public func activeDisplayRevealMode() -> RevealMode {
@@ -644,6 +668,8 @@ public final class VisibilityCoordinator {
         stallVerificationTask?.cancel()
         stallVerificationTask = nil
         stallDetectedTargets = []
+        transientRevealTarget = nil
+        restoreTransientPositionBackupIfNeeded()
 
         do {
             let plan = try core.journalRestorePlan(journalPath: journalPath)
@@ -770,6 +796,145 @@ public final class VisibilityCoordinator {
         guard let separatorRange = remainder.range(of: "::") else { return nil }
         let bundleID = String(remainder[..<separatorRange.lowerBound])
         return bundleID.isEmpty ? nil : bundleID
+    }
+
+    // MARK: - Temporary Left-Edge Transient Positioning
+
+    private func applyTemporaryLeftEdgePosition(
+        for target: VisibilityTarget,
+        preferredPositionKey: String?
+    ) {
+        guard let currentPositions = try? backend.readPreferredPositions(), !currentPositions.isEmpty else {
+            return
+        }
+
+        let targetEntries = matchingPositionEntries(
+            for: target,
+            preferredPositionKey: preferredPositionKey,
+            in: currentPositions
+        )
+        guard !targetEntries.isEmpty else { return }
+
+        let targetKeys = Set(targetEntries.map(\.key))
+        let otherMaxPosition = currentPositions
+            .filter { !targetKeys.contains($0.key) && $0.position.isFinite && $0.position >= 0.0 && $0.position <= 5_000.0 }
+            .map(\.position)
+            .max() ?? 100.0
+
+        // Preserve relative order among a multi-item app's icons while placing all of them cleanly
+        // to the left of every other visible item on the menu bar (larger distance from right edge = further left).
+        let sortedOriginals = targetEntries.sorted { lhs, rhs in
+            if lhs.position != rhs.position {
+                return lhs.position < rhs.position
+            }
+            return lhs.key < rhs.key
+        }
+
+        let baseLeftPosition = otherMaxPosition + 40.0
+        let temporaryPatches: [PositionEntry] = sortedOriginals.enumerated().map { idx, entry in
+            PositionEntry(
+                key: entry.key,
+                position: baseLeftPosition + Double(idx) * 24.0
+            )
+        }
+
+        do {
+            try backend.applyPreferredPositionPatches(temporaryPatches)
+            transientPositionBackup = (target: target, originalEntries: sortedOriginals)
+            preferredPositions = (try? backend.readPreferredPositions()) ?? preferredPositions
+        } catch {
+            // Non-fatal: if position patching fails, fall back cleanly to the app's existing saved slot.
+            transientPositionBackup = nil
+        }
+    }
+
+    private func restoreTransientPositionBackupIfNeeded() {
+        guard let backup = transientPositionBackup else { return }
+        transientPositionBackup = nil
+        guard !backup.originalEntries.isEmpty else { return }
+        do {
+            try backend.applyPreferredPositionPatches(backup.originalEntries)
+            preferredPositions = (try? backend.readPreferredPositions()) ?? preferredPositions
+        } catch {
+            // Best-effort restore; leave lastErrorMessage untouched if normal hide succeeded.
+        }
+    }
+
+    private func matchingPositionEntries(
+        for target: VisibilityTarget,
+        preferredPositionKey: String?,
+        in positions: [PositionEntry]
+    ) -> [PositionEntry] {
+        var matched: [PositionEntry] = []
+        var seenKeys = Set<String>()
+
+        func isProtectedPositionKey(_ key: String) -> Bool {
+            if key == "module:Clock" || key == "module:BentoBox-0" {
+                return true
+            }
+            if let bundle = Self.extractBundleID(fromPositionKey: key),
+               core.isProtectedAppID(bundle)
+            {
+                return true
+            }
+            return false
+        }
+
+        func appendIfValid(_ entry: PositionEntry) {
+            guard !isProtectedPositionKey(entry.key), seenKeys.insert(entry.key).inserted else {
+                return
+            }
+            matched.append(entry)
+        }
+
+        if let preferredPositionKey,
+           let direct = positions.first(where: { $0.key == preferredPositionKey })
+        {
+            appendIfValid(direct)
+        }
+
+        switch target {
+        case .app(let appID):
+            var candidatePrefixes = Set<String>([appID])
+            if let entry = discoveredApps.first(where: { $0.key.canonicalID == appID }) {
+                for loc in entry.menuItemLocations {
+                    if let canonical = loc.canonicalID {
+                        candidatePrefixes.insert(canonical)
+                        if canonical.hasPrefix("file://"),
+                           let url = URL(string: canonical)
+                        {
+                            let binaryName = url.lastPathComponent
+                            if !binaryName.isEmpty {
+                                candidatePrefixes.insert(binaryName)
+                            }
+                        }
+                    }
+                }
+            }
+            for pos in positions {
+                if let bundle = Self.extractBundleID(fromPositionKey: pos.key),
+                   candidatePrefixes.contains(bundle)
+                {
+                    appendIfValid(pos)
+                }
+            }
+
+        case .systemControl(let control):
+            let expectedKeys: Set<String>
+            switch control {
+            case .spotlight:
+                expectedKeys = ["status:com.apple.campo::Item-0", "status:com.apple.Spotlight::Item-0"]
+            case .textInput:
+                expectedKeys = ["status:com.apple.TextInputMenuAgent::Item-0"]
+            default:
+                expectedKeys = ["module:\(control.stableKey)"]
+            }
+            for pos in positions where expectedKeys.contains(pos.key) {
+                appendIfValid(pos)
+            }
+        }
+
+        return matched
     }
 
     private func notifyChanged() {

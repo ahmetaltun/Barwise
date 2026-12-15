@@ -217,6 +217,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         invocation.onPresentMirroredMenu = { [weak barPanel] barItem, entries, anchorPoint in
             barPanel?.presentMirroredMenu(for: barItem, entries: entries, at: anchorPoint)
         }
+        let invocationLogger = Logger(subsystem: "com.barwise.app", category: "invocation")
+        invocation.onDiagnosticLog = { message in
+            invocationLogger.info("\(message, privacy: .public)")
+        }
         hoverClick.isPointerOverBarwiseBar = { [weak barPanel, weak screens] in
             guard let barPanel, let screens else { return false }
             return barPanel.containsTopLeftPoint(screens.currentMouseLocation())

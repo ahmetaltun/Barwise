@@ -86,12 +86,20 @@ public struct AXMenuBarItemInfo: Equatable, Hashable, Sendable {
     }
 }
 
+/// Magic `CGEventField.eventSourceUserData` tag attached to synthetic clicks posted by Barwise
+/// so `GlobalEventTapMonitor` ignores Barwise's own HID clicks instead of re-triggering empty-space reveal.
+public enum BarwiseSyntheticEventTag {
+    public static let userData: Int64 = 0x4257_4953 // "BWIS"
+}
+
 /// Snapshot of a single mirrored `AXMenuItem` entry (supports nested submenus, `2.2` / `B5`).
 public struct MirroredMenuEntry: Equatable, Hashable, Sendable {
     public var title: String
     public var isEnabled: Bool
     public var isSeparator: Bool
     public var markChar: String?
+    public var keyEquivalent: String?
+    public var keyEquivalentModifierMask: UInt?
     public var children: [MirroredMenuEntry]
     /// Zero-based index path through `AXMenu` -> `AXMenuItem` children used to invoke `AXPress`.
     public var axPath: [Int]
@@ -101,6 +109,8 @@ public struct MirroredMenuEntry: Equatable, Hashable, Sendable {
         isEnabled: Bool = true,
         isSeparator: Bool = false,
         markChar: String? = nil,
+        keyEquivalent: String? = nil,
+        keyEquivalentModifierMask: UInt? = nil,
         children: [MirroredMenuEntry] = [],
         axPath: [Int]
     ) {
@@ -108,6 +118,8 @@ public struct MirroredMenuEntry: Equatable, Hashable, Sendable {
         self.isEnabled = isEnabled
         self.isSeparator = isSeparator
         self.markChar = markChar
+        self.keyEquivalent = keyEquivalent
+        self.keyEquivalentModifierMask = keyEquivalentModifierMask
         self.children = children
         self.axPath = axPath
     }
@@ -227,6 +239,12 @@ public protocol AccessibilityClient: Sendable {
 
     // Phase 4.3 macOS 27.3+ runtime diagnostics extension
     func accessibilityDiagnostics() -> AccessibilityRuntimeDiagnostics
+
+    // Targeted live invocation verification extensions (prevents stale L-017 transient-reveal clicks)
+    func menuBarLayoutGeneration() -> UInt64
+    func liveExtraMenuBarItems(forBundleIDs bundleIDs: [String], preferredPID: Int32?) -> [AXMenuBarItemInfo]
+    func isMenuBarItemSelected(bundleID: String, pid: Int32, itemIndex: Int) -> Bool
+    func scheduleSnapshotRefresh()
 }
 
 public extension AccessibilityClient {
@@ -261,6 +279,26 @@ public extension AccessibilityClient {
             isMenuBarAgentAttached: trusted
         )
     }
+
+    func menuBarLayoutGeneration() -> UInt64 {
+        0
+    }
+
+    func liveExtraMenuBarItems(forBundleIDs bundleIDs: [String], preferredPID: Int32?) -> [AXMenuBarItemInfo] {
+        let bundleSet = Set(bundleIDs)
+        return visibleExtraMenuBarItems().filter { item in
+            if let preferredPID, preferredPID > 0, item.pid == preferredPID {
+                return true
+            }
+            return bundleSet.contains(item.bundleID)
+        }
+    }
+
+    func isMenuBarItemSelected(bundleID: String, pid: Int32, itemIndex: Int) -> Bool {
+        false
+    }
+
+    func scheduleSnapshotRefresh() {}
 }
 
 /// Protocol wrapping `CGWindowListCopyWindowInfo` for popover detection (`2.2`) and drag fallback (`2.4`).

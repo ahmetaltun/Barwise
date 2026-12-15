@@ -222,3 +222,17 @@ A curated log of technical facts, architecture insights, and verified macOS 27 U
   4. Real pre-27.3 `layout-state.json` on the upgraded VM already contained a stale `Hidden` rule for `com.apple.accessibility.AXVisualSupportAgent`; adding `normalize_protected_system_rules()` in `load_layout_config` and `.barwise.json` import migrated it losslessly without dropping any user rules.
   5. Full `./scripts/vm-verify.sh` passed **17/17** on macOS 27.3 (`26C62`) with zero Error/Fault logs, preserved System & App Protection Override grant across release rebuilds, narrow demand-driven `CGEventTap` (`Click & Drag`, zero `mouseMoved`), `MenuBarAgent` restart auto-reattach, `SIGTERM` clean quit, and `SIGKILL` WAL crash recovery.
 - **Impact on Barwise:** Phase 4.3 macOS 27.3+ hardening is verified end-to-end on real macOS 27.3 (`26C62`) with 75 Rust tests + 60 Swift tests + 17/17 VM checks green.
+
+### L-024 — Transient reveal requires live per-PID AX polling + `AXUIElementCopyElementAtPosition` ownership verification + tagged synthetic `CGEvent`s
+- **Date:** 2026-12-15
+- **Confidence:** `[Verified in VM — macOS 27.3 (26C62)]`
+- **Area:** `Accessibility`
+- **Finding:** Because hidden macOS 27 apps can retain stale on-screen `AXExtrasMenuBar` frames (`L-017`), reading the background AX snapshot right after `beginTransientReveal` can return a stale coordinate occupied by a neighboring visible app (e.g., `Stats`). Live VM logs (`22:06:36–22:07:54`) confirmed that after switching to a `50ms` settle beat + targeted single-app live AX polling + `AXUIElementCopyElementAtPosition` ownership verification + tagged synthetic `CGEvent`s (`0x4257_4953`), every click (`Rectangle`, `FakeItems Popover/Window`, `Spotlight`, `Text Input`) verified and hit the exact target in `50ms` on the first try.
+- **Impact on Barwise:** Permanently eliminates wrong-app transient-reveal clicks (`M-032`) and prevents Barwise's synthetic HID clicks from re-triggering empty-space clicks.
+
+### L-025 — macOS 27.2+ SDK apps remove `AXExtrasMenuBar` items while hidden (`isAllowed = false`), and temporary left-edge `TrailingItemPreferredPositions` patching keeps transient reveals tidy
+- **Date:** 2026-12-15
+- **Confidence:** `[Verified in VM — macOS 27.3 (26C62)]` (AX tear-down observed in live logs; temporary left-edge positioning unit-tested & deployed to VM)
+- **Area:** `MenuBar`
+- **Finding:** On macOS 27.3 (`26C62`), apps linked against the macOS 27.2 SDK (`Rectangle 2.0.5`) expose zero `AXExtrasMenuBar` children while `isAllowed == false` (`AXExtrasMenuBar item not found`), then immediately expose their item at `50ms` once `isAllowed = true`; whereas apps linked against macOS 26.2 SDK (`FakeItems`) keep their `AXExtrasMenuBar` `AXMenu` readable while hidden (zero-flicker mirroring works for Static and Dynamic menus). Additionally, patching a hidden item's `TrailingItemPreferredPositions` to `maxOtherPos + 40pt` before flipping `isAllowed = true` (guarded against notch overflow) places temporarily revealed icons cleanly on the far left of visible items (never splitting `Stats` icons), and restoring original positions after re-hiding preserves permanent order.
+- **Impact on Barwise:** `VisibilityCoordinator.beginTransientReveal(..., placeAtLeftEdge: true)` + `endTransientReveal` now automatically stage and restore temporary far-left placement during transient reveals.

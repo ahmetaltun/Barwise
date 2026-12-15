@@ -240,9 +240,17 @@ private struct GuidedOnboardingView: View {
     private var welcomeStep: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 14) {
-                Image(systemName: "menubar.rectangle")
-                    .font(.system(size: 40, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
+                if let appIcon = NSApplication.shared.applicationIconImage {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 56, height: 56)
+                        .accessibilityLabel("Barwise")
+                } else {
+                    Image(systemName: "menubar.rectangle")
+                        .font(.system(size: 40, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Welcome to Barwise")
                         .font(.title.bold())

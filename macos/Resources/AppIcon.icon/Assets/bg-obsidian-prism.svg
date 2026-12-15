@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <!-- Primary charcoal-graphite to obsidian diagonal/vertical backdrop -->
+    <linearGradient id="obsidianBase" x1="0.15" y1="0.0" x2="0.85" y2="1.0">
+      <stop offset="0%" stop-color="#323b42"/>
+      <stop offset="38%" stop-color="#21252c"/>
+      <stop offset="72%" stop-color="#13151a"/>
+      <stop offset="100%" stop-color="#0b0d10"/>
+    </linearGradient>
+    <!-- Quiet aubergine / prism-violet tonal undertone in upper-right -->
+    <radialGradient id="prismVioletGlow" cx="0.82" cy="0.18" r="0.62" fx="0.86" fy="0.14">
+      <stop offset="0%" stop-color="#483261" stop-opacity="0.46"/>
+      <stop offset="48%" stop-color="#2e223d" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#14131a" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Soft cool slate studio lift from upper-left -->
+    <radialGradient id="graphiteLift" cx="0.18" cy="0.16" r="0.58">
+      <stop offset="0%" stop-color="#46525c" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#1c2026" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#obsidianBase)"/>
+  <rect width="1024" height="1024" fill="url(#graphiteLift)"/>
+  <rect width="1024" height="1024" fill="url(#prismVioletGlow)"/>
+</svg>

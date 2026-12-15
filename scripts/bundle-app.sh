@@ -94,6 +94,7 @@ swift build --package-path "$MACOS_DIR" -c "$CONFIGURATION" --arch arm64 --produ
 BIN_DIR="$(swift build --package-path "$MACOS_DIR" -c "$CONFIGURATION" --arch arm64 --show-bin-path)"
 EXECUTABLE="$BIN_DIR/Barwise"
 INFO_PLIST="$MACOS_DIR/Resources/Info.plist"
+APP_ICON_BUNDLE="$MACOS_DIR/Resources/AppIcon.icon"
 
 if [[ ! -x "$EXECUTABLE" ]]; then
   echo "Error: built Barwise executable not found at $EXECUTABLE" >&2
@@ -103,13 +104,43 @@ if [[ ! -f "$INFO_PLIST" ]]; then
   echo "Error: Info.plist not found at $INFO_PLIST" >&2
   exit 1
 fi
+if [[ ! -d "$APP_ICON_BUNDLE" ]]; then
+  echo "Error: AppIcon.icon bundle not found at $APP_ICON_BUNDLE" >&2
+  exit 1
+fi
 
-echo "[bundle-app] Step 3/4: Assembling $APP_BUNDLE..."
+echo "[bundle-app] Step 3/4: Assembling $APP_BUNDLE (including Liquid Glass AppIcon)..."
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$EXECUTABLE" "$APP_BUNDLE/Contents/MacOS/Barwise"
 cp "$INFO_PLIST" "$APP_BUNDLE/Contents/Info.plist"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
+
+PARTIAL_ICON_PLIST="$BUILD_DIR/AppIcon-partial-info.plist"
+ACTOOL_LOG="$BUILD_DIR/actool.log"
+if ! xcrun actool \
+  "$APP_ICON_BUNDLE" \
+  --compile "$APP_BUNDLE/Contents/Resources" \
+  --output-format human-readable-text \
+  --notices --warnings --errors \
+  --output-partial-info-plist "$PARTIAL_ICON_PLIST" \
+  --app-icon AppIcon \
+  --include-all-app-icons \
+  --enable-on-demand-resources NO \
+  --development-region en \
+  --target-device mac \
+  --minimum-deployment-target 26.0 \
+  --platform macosx >"$ACTOOL_LOG" 2>&1; then
+  echo "Error: Failed to compile $APP_ICON_BUNDLE with actool:" >&2
+  cat "$ACTOOL_LOG" >&2
+  exit 1
+fi
+rm -f "$PARTIAL_ICON_PLIST" "$ACTOOL_LOG"
+
+if [[ ! -f "$APP_BUNDLE/Contents/Resources/Assets.car" || ! -f "$APP_BUNDLE/Contents/Resources/AppIcon.icns" ]]; then
+  echo "Error: actool did not emit expected Assets.car and AppIcon.icns into $APP_BUNDLE/Contents/Resources" >&2
+  exit 1
+fi
 
 ARCH_INFO="$(file "$APP_BUNDLE/Contents/MacOS/Barwise")"
 echo "[bundle-app] Binary architecture: $ARCH_INFO"

@@ -267,6 +267,12 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
             return
         }
 
+        // Ignore synthetic clicks posted by Barwise itself (e.g. during transient reveal)
+        // so they never re-trigger HoverClickController empty-space reveal or outside-click handlers.
+        if event.getIntegerValueField(.eventSourceUserData) == BarwiseSyntheticEventTag.userData {
+            return
+        }
+
         let kind: GlobalEventKind
         switch type {
         case .mouseMoved:
@@ -297,6 +303,11 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
     }
 
     private func handleNSEvent(_ event: NSEvent) {
+        // Ignore synthetic clicks posted by Barwise itself (e.g. during transient reveal).
+        if event.cgEvent?.getIntegerValueField(.eventSourceUserData) == BarwiseSyntheticEventTag.userData {
+            return
+        }
+
         let kind: GlobalEventKind
         switch event.type {
         case .mouseMoved:
