@@ -41,6 +41,10 @@ local.mk
 *.log
 /tmp/
 
+# Python
+__pycache__/
+*.pyc
+
 # Graphify
 graphify-out/
 

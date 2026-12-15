@@ -88,7 +88,7 @@ def verify(dmg,layout=None,capture=None,source_app=None):
         try:
             from ds_store import DSStore
             with DSStore.open(str(root/'.DS_Store'),'r') as ds:
-                seen={(entry.filename,entry.code) for entry in ds}
+                seen={(entry.filename, entry.code.decode('ascii', errors='replace') if isinstance(entry.code, bytes) else str(entry.code)) for entry in ds}
             missing=[key for key in [(app.name,'Iloc'),('Applications','Iloc')] if key not in seen]
             if missing: raise RuntimeError(f'Finder icon location metadata absent: {missing}')
             result['finder_icon_metadata']='PRESENT'
@@ -102,6 +102,10 @@ def verify(dmg,layout=None,capture=None,source_app=None):
                 if openproc.returncode:
                     result['screenshot']='FAILED (Finder did not open)'
                 else:
+                    import time
+                    time.sleep(2.0)
+                    command(['osascript','-e',f'tell application "Finder" to activate'],timeout=15)
+                    time.sleep(0.5)
                     capture.parent.mkdir(parents=True,exist_ok=True)
                     image=command(['screencapture','-x',str(capture)],timeout=40)
                     result['screenshot']=str(capture) if image.returncode==0 and capture.exists() else 'FAILED'

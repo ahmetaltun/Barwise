@@ -43,12 +43,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBarSeparatorController: MenuBarSeparatorController?
     private var settingsWindowController: BarwiseSettingsWindowController?
     private var onboardingWindowController: GuidedOnboardingWindowController?
+    private var updateController: SparkleUpdaterController?
 
     private var statusItem: NSStatusItem?
     private var lastStatusIconKey: String = ""
     private var wasHoveringAnchorIcon = false
     private var wasSearchPaletteVisible = false
     private var isPresentingEmptySpaceMenu = false
+    private var hasPerformedCleanShutdown = false
     private var wakeRecoveryTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -169,6 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onboardingStore: onboardingStore,
             macOSVersion: MacOSVersion.current
         )
+        let updater = SparkleUpdaterController(fallbackVersion: health.version)
         let settingsWindow = BarwiseSettingsWindowController(
             visibility: visibility,
             presentation: presentation,
@@ -176,6 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             spacing: spacing,
             permissionHealth: permissionHealth,
             loginItemManager: loginItemManager,
+            updateChecker: updater,
             screenProvider: screens,
             fileAccess: fileAccessManager,
             accessibility: accessibilityBridge
@@ -204,6 +208,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBarSeparatorController = menuBarSeparators
         settingsWindowController = settingsWindow
         onboardingWindowController = onboardingWindow
+        updateController = updater
+
+        updater.onWillRelaunchForUpdate = { [weak self] in
+            self?.performCleanShutdown()
+        }
+        updater.isPresentationModeActive = { [weak self] in
+            self?.presentationCoordinator?.isPresentationActive ?? false
+        }
 
         // Wire reactive bridges cleanly
         secondaryBar.onPresentationChanged = { [weak self] in
@@ -498,6 +510,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func performCleanShutdown() {
+        guard !hasPerformedCleanShutdown else { return }
+        hasPerformedCleanShutdown = true
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
         onboardingWindowController?.close(markCompleted: false)
@@ -934,6 +948,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         openSettings.target = self
         menu.addItem(openSettings)
+
+        let checkForUpdates = NSMenuItem(
+            title: "Check for Updates…",
+            action: (updateController?.snapshot.canCheckForUpdates == true) ? #selector(checkForUpdates(_:)) : nil,
+            keyEquivalent: ""
+        )
+        checkForUpdates.isEnabled = updateController?.snapshot.canCheckForUpdates == true
+        checkForUpdates.target = self
+        menu.addItem(checkForUpdates)
 
         // Compact 1-click Theme Preset switcher (C6 / 3.2)
         let themeItem = NSMenuItem(title: "Menu Bar Theme", action: nil, keyEquivalent: "")
@@ -1413,6 +1436,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         logger.info("Copied unified log command to pasteboard")
     }
 
+    @objc private func checkForUpdates(_ sender: Any?) {
+        updateController?.checkForUpdates()
+    }
+
     @objc private func quitBarwise(_ sender: Any?) {
         NSApplication.shared.terminate(self)
     }
@@ -1424,6 +1451,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "Barwise")
+        let updatesItem = NSMenuItem(
+            title: "Check for Updates…",
+            action: #selector(checkForUpdates(_:)),
+            keyEquivalent: ""
+        )
+        updatesItem.target = self
+        appMenu.addItem(updatesItem)
+        appMenu.addItem(.separator())
         let settingsItem = NSMenuItem(
             title: "Settings…",
             action: #selector(openSettingsWindow(_:)),

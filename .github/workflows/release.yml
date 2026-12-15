@@ -1,0 +1,295 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build & publish (e.g., v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Sign, Notarize, DMG & Sparkle Release
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "Error: tag '$TAG' must match vMAJOR.MINOR.PATCH (e.g., v1.0.0)." >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Preflight version alignment & required secrets
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          PLIST_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' macos/Resources/Info.plist)"
+          PLIST_ED_KEY="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' macos/Resources/Info.plist || true)"
+          CARGO_VER="$(awk -F'"' '/^version *= *"/ { print $2; exit }' rust/Cargo.toml)"
+
+          if [[ "$PLIST_VER" != "$VERSION" ]]; then
+            echo "Error: Info.plist CFBundleShortVersionString ($PLIST_VER) != tag version ($VERSION). Run ./scripts/bump-version.sh $VERSION." >&2
+            exit 1
+          fi
+          if [[ "$CARGO_VER" != "$VERSION" ]]; then
+            echo "Error: rust/Cargo.toml version ($CARGO_VER) != tag version ($VERSION). Run ./scripts/bump-version.sh $VERSION." >&2
+            exit 1
+          fi
+          if [[ -z "${PLIST_ED_KEY// }" ]]; then
+            echo "Error: SUPublicEDKey in macos/Resources/Info.plist is empty. Generate Sparkle keys and commit the public key first." >&2
+            exit 1
+          fi
+
+          for var in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID SPARKLE_PRIVATE_KEY; do
+            if [[ -z "${!var:-}" ]]; then
+              echo "Error: Required GitHub Secret '$var' is not configured." >&2
+              exit 1
+            fi
+          done
+          echo "Preflight OK for Barwise v$VERSION"
+
+      - name: Install Rust toolchain (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Cache SwiftPM build & Sparkle artifacts
+        uses: actions/cache@v4
+        with:
+          path: macos/.build
+          key: ${{ runner.os }}-spm-${{ hashFiles('macos/Package.swift', 'macos/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
+      - name: Set up Python & install DMG packaging tools (Pillow + dmgbuild)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Pillow and dmgbuild
+        run: python3 -m pip install --upgrade Pillow dmgbuild
+
+      - name: Run host test gate
+        run: ./scripts/test-all.sh
+
+      - name: Import Developer ID signing certificate into ephemeral keychain
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="$RUNNER_TEMP/barwise-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -base64 32)"
+          CERT_PATH="$RUNNER_TEMP/developer-id.p12"
+
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          rm -f "$CERT_PATH"
+
+      - name: Build and Developer ID sign Barwise.app
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: ./scripts/bundle-app.sh --release --distribution
+
+      - name: Notarize and staple Barwise.app
+        shell: bash
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          APP_ZIP="$RUNNER_TEMP/Barwise-app-notarize.zip"
+          ditto -c -k --keepParent build/Barwise.app "$APP_ZIP"
+          xcrun notarytool submit "$APP_ZIP" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          rm -f "$APP_ZIP"
+          xcrun stapler staple build/Barwise.app
+          xcrun stapler validate build/Barwise.app
+
+      - name: Build, sign, notarize and staple premium DMG
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          DMG_PATH="dist/Barwise-${VERSION}-arm64.dmg"
+          ./scripts/package-dmg.sh \
+            --app build/Barwise.app \
+            --output "$DMG_PATH" \
+            --overwrite
+
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --timestamp "$DMG_PATH"
+          xcrun notarytool submit "$DMG_PATH" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple "$DMG_PATH"
+          xcrun stapler validate "$DMG_PATH"
+          spctl --assess --type open --context context:primary-signature -vv "$DMG_PATH"
+
+          # Recompute SHA-256 on the final signed & stapled DMG
+          (
+            cd dist
+            shasum -a 256 "$(basename "$DMG_PATH")" > SHA256SUMS.txt
+          )
+          cat dist/SHA256SUMS.txt
+
+      - name: Generate EdDSA-signed Sparkle appcast.xml
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          DMG_PATH="dist/Barwise-${VERSION}-arm64.dmg"
+          SIGN_UPDATE="macos/.build/artifacts/sparkle/Sparkle/bin/sign_update"
+          if [[ ! -x "$SIGN_UPDATE" ]]; then
+            echo "Error: Sparkle sign_update binary not found at $SIGN_UPDATE" >&2
+            exit 1
+          fi
+
+          ED_KEY_FILE="$RUNNER_TEMP/sparkle_ed_private.key"
+          umask 077
+          printf '%s' "$SPARKLE_PRIVATE_KEY" > "$ED_KEY_FILE"
+
+          PREV_APPCAST="$RUNNER_TEMP/previous-appcast.xml"
+          PREV_ARGS=()
+          if curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/appcast.xml" -o "$PREV_APPCAST"; then
+            PREV_ARGS=(--previous-appcast "$PREV_APPCAST")
+          fi
+
+          python3 scripts/generate-appcast.py \
+            --dmg "$DMG_PATH" \
+            --info-plist build/Barwise.app/Contents/Info.plist \
+            --sign-update "$SIGN_UPDATE" \
+            --ed-key-file "$ED_KEY_FILE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --tag "$TAG" \
+            --changelog CHANGELOG.md \
+            "${PREV_ARGS[@]}" \
+            --output dist/appcast.xml
+
+          rm -f "$ED_KEY_FILE" "$PREV_APPCAST"
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          DMG_PATH="dist/Barwise-${VERSION}-arm64.dmg"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+
+          python3 - CHANGELOG.md "$VERSION" "$NOTES_FILE" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          changelog = Path(sys.argv[1]).read_text(encoding="utf-8")
+          version = sys.argv[2]
+          out_path = Path(sys.argv[3])
+          pattern = re.compile(
+              rf"^##\s+\[?v?{re.escape(version)}\]?[^\n]*\n(.*?)(?=^##\s+|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(changelog)
+          body = match.group(1).strip() if match else f"Barwise {version} release."
+          out_path.write_text(body + "\n", encoding="utf-8")
+          PY
+
+          {
+            echo ""
+            echo "---"
+            echo "### Installation & Verification"
+            echo "1. Download \`$(basename "$DMG_PATH")\` (signed with Developer ID and notarized by Apple)."
+            echo "2. Open the DMG and drag **Barwise** into **Applications**."
+            echo "3. Future updates are delivered automatically via Sparkle (EdDSA-verified)."
+            echo ""
+            echo "**SHA-256:**"
+            echo '```text'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$NOTES_FILE"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG_PATH" dist/appcast.xml dist/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --title "Barwise $TAG" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" \
+              "$DMG_PATH" \
+              dist/appcast.xml \
+              dist/SHA256SUMS.txt \
+              --title "Barwise $TAG" \
+              --notes-file "$NOTES_FILE"
+          fi
+
+      - name: Clean up ephemeral signing keychain & keys
+        if: always()
+        shell: bash
+        run: |
+          security delete-keychain "$RUNNER_TEMP/barwise-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/sparkle_ed_private.key" "$RUNNER_TEMP/previous-appcast.xml"

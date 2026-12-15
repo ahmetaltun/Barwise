@@ -1,0 +1,31 @@
+name: Feature Request
+description: Propose an improvement aligned with Barwise's Menu Bar Customization or Barwise Bar focus.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Barwise stays intentionally focused on **Menu Bar Customization** and the **Toggleable Secondary Bar ("Barwise Bar")** for macOS 27 (Apple Silicon) with least-privilege permissions (no Screen Recording or Full Disk Access in v1).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Need
+      description: What menu bar workflow feels clunky or missing today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you would like this to behave.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered (Optional)
+      description: Any workarounds or alternative designs you considered.

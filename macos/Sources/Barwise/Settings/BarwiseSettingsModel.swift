@@ -26,6 +26,7 @@ final class BarwiseSettingsModel: ObservableObject {
 
     @Published var permissionSnapshot: PermissionHealthSnapshot
     @Published var loginItemStatus: LoginItemStatus = .notRegistered
+    @Published var updateSnapshot: UpdateStatusSnapshot
     @Published var hideMenuBarIcon = false
     @Published var isPaused = false
     @Published var isPresentationActive = false
@@ -98,6 +99,7 @@ final class BarwiseSettingsModel: ObservableObject {
     private let spacing: MenuBarSpacingCoordinator
     private let permissionHealth: PermissionHealthCoordinator
     private let loginItemManager: any LoginItemManaging
+    private let updateChecker: any UpdateChecking
     private let screenProvider: ScreenGeometryProvider
     private let fileAccess: FileAccessManager
     private let accessibility: AccessibilityBridge
@@ -113,6 +115,7 @@ final class BarwiseSettingsModel: ObservableObject {
         spacing: MenuBarSpacingCoordinator,
         permissionHealth: PermissionHealthCoordinator,
         loginItemManager: any LoginItemManaging,
+        updateChecker: any UpdateChecking,
         screenProvider: ScreenGeometryProvider,
         fileAccess: FileAccessManager,
         accessibility: AccessibilityBridge
@@ -123,10 +126,12 @@ final class BarwiseSettingsModel: ObservableObject {
         self.spacing = spacing
         self.permissionHealth = permissionHealth
         self.loginItemManager = loginItemManager
+        self.updateChecker = updateChecker
         self.screenProvider = screenProvider
         self.fileAccess = fileAccess
         self.accessibility = accessibility
         self.permissionSnapshot = permissionHealth.snapshot
+        self.updateSnapshot = updateChecker.snapshot
         self.systemControls = visibility.core.allSystemControls()
         self.appearanceConfig = overlay.config
         self.builtinPresets = overlay.builtinPresets
@@ -137,6 +142,9 @@ final class BarwiseSettingsModel: ObservableObject {
         self.menuBarSpacingBaselineLabel = spacing.baselineDisplayLabel
         self.menuBarSpacingBaselineMatchesDefault = spacing.baselineMatchesMacOSDefault
         self.resolvedBarwiseBarSpacing = visibility.core.resolveBarwiseBarSpacing(config: visibility.config)
+        updateChecker.onSnapshotChanged = { [weak self] snapshot in
+            self?.assignIfChanged(\.updateSnapshot, snapshot)
+        }
         syncFromCoordinators()
     }
 
@@ -304,6 +312,7 @@ final class BarwiseSettingsModel: ObservableObject {
         assignIfChanged(\.permissionSnapshot, nextPermission)
         if refreshSystemHealth {
             assignIfChanged(\.loginItemStatus, loginItemManager.currentStatus())
+            assignIfChanged(\.updateSnapshot, updateChecker.snapshot)
             assignIfChanged(\.connectedDisplays, screenProvider.connectedDisplayInfos())
             spacing.refreshSystemState()
         }
@@ -407,6 +416,23 @@ final class BarwiseSettingsModel: ObservableObject {
             loginItemStatus = loginItemManager.currentStatus()
             reportActionError(key: "login.item", title: "Could not update Launch at Login", error: error)
         }
+    }
+
+    // MARK: - Software Updates (Sparkle)
+
+    func checkForUpdates() {
+        updateChecker.checkForUpdates()
+        assignIfChanged(\.updateSnapshot, updateChecker.snapshot)
+    }
+
+    func setAutomaticallyChecksForUpdates(_ enabled: Bool) {
+        updateChecker.setAutomaticallyChecksForUpdates(enabled)
+        assignIfChanged(\.updateSnapshot, updateChecker.snapshot)
+    }
+
+    func setAutomaticallyDownloadsUpdates(_ enabled: Bool) {
+        updateChecker.setAutomaticallyDownloadsUpdates(enabled)
+        assignIfChanged(\.updateSnapshot, updateChecker.snapshot)
     }
 
     func setHideMenuBarIcon(_ hidden: Bool) {

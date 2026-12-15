@@ -7,20 +7,55 @@ BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/Barwise.app"
 
 CONFIGURATION="release"
-for arg in "$@"; do
-  case "$arg" in
+DISTRIBUTION=0
+VERSION_OVERRIDE=""
+BUILD_NUMBER_OVERRIDE=""
+PUBLIC_ED_KEY_OVERRIDE=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --debug)
       CONFIGURATION="debug"
+      shift
       ;;
     --release)
       CONFIGURATION="release"
+      shift
+      ;;
+    --distribution)
+      DISTRIBUTION=1
+      CONFIGURATION="release"
+      shift
+      ;;
+    --version)
+      VERSION_OVERRIDE="${2:-}"
+      shift 2
+      ;;
+    --build-number)
+      BUILD_NUMBER_OVERRIDE="${2:-}"
+      shift 2
+      ;;
+    --public-ed-key)
+      PUBLIC_ED_KEY_OVERRIDE="${2:-}"
+      shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--release|--debug]"
+      cat <<'EOF'
+Usage: bundle-app.sh [--release|--debug] [--distribution]
+                     [--version X.Y.Z] [--build-number N] [--public-ed-key KEY]
+
+Options:
+  --release         Build release configuration (default)
+  --debug           Build debug configuration
+  --distribution    Sign with Hardened Runtime + Apple secure timestamp (Developer ID)
+  --version         Override CFBundleShortVersionString in bundled Info.plist
+  --build-number    Override CFBundleVersion in bundled Info.plist
+  --public-ed-key   Override SUPublicEDKey in bundled Info.plist
+EOF
       exit 0
       ;;
     *)
-      echo "Error: unknown argument '$arg'. Use --release or --debug." >&2
+      echo "Error: unknown argument '$1'. Run with --help for usage." >&2
       exit 2
       ;;
   esac
@@ -36,6 +71,15 @@ resolve_signing_identity() {
   if [[ -n "${BARWISE_SIGN_IDENTITY:-}" ]]; then
     echo "$BARWISE_SIGN_IDENTITY"
     return 0
+  fi
+  if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+    echo "$APPLE_SIGNING_IDENTITY"
+    return 0
+  fi
+
+  if [[ "$DISTRIBUTION" -eq 1 ]]; then
+    echo "Error: --distribution requires BARWISE_SIGN_IDENTITY or APPLE_SIGNING_IDENTITY (Developer ID Application)." >&2
+    exit 1
   fi
 
   local all_matches count detected
@@ -76,6 +120,7 @@ EOF
 }
 
 SIGN_IDENTITY="$(resolve_signing_identity)"
+echo "[bundle-app] Signing mode: $([[ "$DISTRIBUTION" -eq 1 ]] && echo 'distribution (Hardened Runtime + timestamp)' || echo 'local dev/VM')"
 echo "[bundle-app] Using signing identity: $SIGN_IDENTITY"
 
 # Verify identity exists in Keychain before spending time compiling
@@ -85,19 +130,24 @@ if ! security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"$SIGN_ID
   exit 1
 fi
 
-echo "[bundle-app] Step 1/4: Building Rust core ($CONFIGURATION, aarch64-apple-darwin)..."
+echo "[bundle-app] Step 1/5: Building Rust core ($CONFIGURATION, aarch64-apple-darwin)..."
 "$ROOT_DIR/scripts/build-rust.sh" "--$CONFIGURATION"
 
-echo "[bundle-app] Step 2/4: Building Swift executable ($CONFIGURATION, arm64)..."
+echo "[bundle-app] Step 2/5: Building Swift executable ($CONFIGURATION, arm64)..."
 swift build --package-path "$MACOS_DIR" -c "$CONFIGURATION" --arch arm64 --product Barwise
 
 BIN_DIR="$(swift build --package-path "$MACOS_DIR" -c "$CONFIGURATION" --arch arm64 --show-bin-path)"
 EXECUTABLE="$BIN_DIR/Barwise"
+SPARKLE_FRAMEWORK_SRC="$BIN_DIR/Sparkle.framework"
 INFO_PLIST="$MACOS_DIR/Resources/Info.plist"
 APP_ICON_BUNDLE="$MACOS_DIR/Resources/AppIcon.icon"
 
 if [[ ! -x "$EXECUTABLE" ]]; then
   echo "Error: built Barwise executable not found at $EXECUTABLE" >&2
+  exit 1
+fi
+if [[ ! -d "$SPARKLE_FRAMEWORK_SRC" ]]; then
+  echo "Error: Sparkle.framework not found at $SPARKLE_FRAMEWORK_SRC" >&2
   exit 1
 fi
 if [[ ! -f "$INFO_PLIST" ]]; then
@@ -109,12 +159,36 @@ if [[ ! -d "$APP_ICON_BUNDLE" ]]; then
   exit 1
 fi
 
-echo "[bundle-app] Step 3/4: Assembling $APP_BUNDLE (including Liquid Glass AppIcon)..."
+echo "[bundle-app] Step 3/5: Assembling $APP_BUNDLE (Liquid Glass AppIcon + Sparkle.framework)..."
 rm -rf "$APP_BUNDLE"
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Frameworks"
 cp "$EXECUTABLE" "$APP_BUNDLE/Contents/MacOS/Barwise"
 cp "$INFO_PLIST" "$APP_BUNDLE/Contents/Info.plist"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
+
+# Optional Info.plist overrides for release automation
+BUNDLED_PLIST="$APP_BUNDLE/Contents/Info.plist"
+if [[ -n "$VERSION_OVERRIDE" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION_OVERRIDE" "$BUNDLED_PLIST"
+fi
+if [[ -n "$BUILD_NUMBER_OVERRIDE" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER_OVERRIDE" "$BUNDLED_PLIST"
+fi
+if [[ -n "$PUBLIC_ED_KEY_OVERRIDE" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $PUBLIC_ED_KEY_OVERRIDE" "$BUNDLED_PLIST"
+fi
+
+# Embed Sparkle.framework preserving macOS framework symlinks
+SPARKLE_FRAMEWORK_DST="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
+ditto "$SPARKLE_FRAMEWORK_SRC" "$SPARKLE_FRAMEWORK_DST"
+
+# Barwise is non-sandboxed; remove unused Sparkle sandbox XPC services per Sparkle official docs
+rm -rf "$SPARKLE_FRAMEWORK_DST/Versions/B/XPCServices" "$SPARKLE_FRAMEWORK_DST/XPCServices"
+
+# Ensure the executable searches Contents/Frameworks at runtime
+if ! otool -l "$APP_BUNDLE/Contents/MacOS/Barwise" | grep -Fq "@executable_path/../Frameworks"; then
+  install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_BUNDLE/Contents/MacOS/Barwise"
+fi
 
 PARTIAL_ICON_PLIST="$BUILD_DIR/AppIcon-partial-info.plist"
 ACTOOL_LOG="$BUILD_DIR/actool.log"
@@ -149,14 +223,25 @@ if [[ "$ARCH_INFO" != *"arm64"* ]]; then
   exit 1
 fi
 
-echo "[bundle-app] Step 4/4: Signing and verifying $APP_BUNDLE..."
-codesign \
-  --force \
-  --deep \
-  --timestamp=none \
-  --sign "$SIGN_IDENTITY" \
-  "$APP_BUNDLE"
+echo "[bundle-app] Step 4/5: Signing Sparkle.framework and Barwise.app inside-out (no --deep)..."
+SIGN_FLAGS=(--force --sign "$SIGN_IDENTITY")
+if [[ "$DISTRIBUTION" -eq 1 ]]; then
+  SIGN_FLAGS+=(--options runtime --timestamp)
+else
+  SIGN_FLAGS+=(--timestamp=none)
+fi
 
+# Sign nested Sparkle helpers inside-out per Sparkle documentation
+if [[ -e "$SPARKLE_FRAMEWORK_DST/Versions/B/Autoupdate" ]]; then
+  codesign "${SIGN_FLAGS[@]}" "$SPARKLE_FRAMEWORK_DST/Versions/B/Autoupdate"
+fi
+if [[ -d "$SPARKLE_FRAMEWORK_DST/Versions/B/Updater.app" ]]; then
+  codesign "${SIGN_FLAGS[@]}" "$SPARKLE_FRAMEWORK_DST/Versions/B/Updater.app"
+fi
+codesign "${SIGN_FLAGS[@]}" "$SPARKLE_FRAMEWORK_DST"
+codesign "${SIGN_FLAGS[@]}" "$APP_BUNDLE"
+
+echo "[bundle-app] Step 5/5: Verifying code signature and designated requirement..."
 codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 DESIGNATED_REQ="$(codesign -d -r - "$APP_BUNDLE" 2>&1 || true)"
 echo "[bundle-app] Designated requirement:"
@@ -169,4 +254,6 @@ fi
 echo ""
 echo "[bundle-app] SUCCESS: $APP_BUNDLE"
 echo "[bundle-app] SAFETY REMINDER: NEVER launch Barwise.app on this host Mac."
-echo "[bundle-app] Next step: run ./scripts/deploy-vm.sh for macOS 27 UTM VM instructions."
+if [[ "$DISTRIBUTION" -eq 0 ]]; then
+  echo "[bundle-app] Next step: run ./scripts/deploy-vm.sh for macOS 27 UTM VM instructions."
+fi

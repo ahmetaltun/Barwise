@@ -178,8 +178,71 @@ struct GeneralSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            SwiftUI.Section {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Barwise \(model.updateSnapshot.versionSummary)")
+                            .font(.subheadline.weight(.medium))
+                        Text(updateStatusSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Check for Updates…") {
+                        model.checkForUpdates()
+                    }
+                    .disabled(!model.updateSnapshot.canCheckForUpdates)
+                }
+                .padding(.vertical, 2)
+
+                Toggle(
+                    "Automatically check for updates",
+                    isOn: Binding(
+                        get: { model.updateSnapshot.automaticallyChecksForUpdates },
+                        set: { model.setAutomaticallyChecksForUpdates($0) }
+                    )
+                )
+                .disabled(!model.updateSnapshot.isConfigured)
+
+                Toggle(
+                    "Automatically download updates",
+                    isOn: Binding(
+                        get: { model.updateSnapshot.automaticallyDownloadsUpdates },
+                        set: { model.setAutomaticallyDownloadsUpdates($0) }
+                    )
+                )
+                .disabled(!model.updateSnapshot.isConfigured || !model.updateSnapshot.automaticallyChecksForUpdates)
+
+                if let note = model.updateSnapshot.statusNote {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.secondary)
+                        Text(note)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            } header: {
+                Text("Software Updates")
+            } footer: {
+                Text("Updates are delivered over HTTPS from GitHub Releases and verified with EdDSA (Ed25519) signatures via Sparkle. No telemetry or usage data is sent.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
+    }
+
+    private var updateStatusSubtitle: String {
+        if !model.updateSnapshot.isConfigured {
+            return "Update feed unavailable in this local development build."
+        }
+        if let lastCheck = model.updateSnapshot.lastUpdateCheckDate {
+            return "Last checked \(lastCheck.formatted(date: .abbreviated, time: .shortened))."
+        }
+        return "Signed & notarized releases delivered via Sparkle."
     }
 
     // MARK: - Subviews

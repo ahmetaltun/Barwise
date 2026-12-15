@@ -17,6 +17,9 @@ let package = Package(
         .executable(name: "Barwise", targets: ["Barwise"]),
         .executable(name: "FakeItems", targets: ["FakeItems"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.9.6")
+    ],
     targets: [
         .target(
             name: "CBarwiseCoreFFI",
@@ -43,7 +46,8 @@ let package = Package(
         .executableTarget(
             name: "Barwise",
             dependencies: [
-                .target(name: "BarwiseKit")
+                .target(name: "BarwiseKit"),
+                .product(name: "Sparkle", package: "Sparkle")
             ],
             path: "Sources/Barwise"
         ),

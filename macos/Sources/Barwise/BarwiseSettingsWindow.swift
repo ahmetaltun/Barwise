@@ -15,6 +15,7 @@ final class BarwiseSettingsWindowController: NSObject, NSWindowDelegate {
         spacing: MenuBarSpacingCoordinator,
         permissionHealth: PermissionHealthCoordinator,
         loginItemManager: any LoginItemManaging,
+        updateChecker: any UpdateChecking,
         screenProvider: ScreenGeometryProvider,
         fileAccess: FileAccessManager,
         accessibility: AccessibilityBridge
@@ -26,6 +27,7 @@ final class BarwiseSettingsWindowController: NSObject, NSWindowDelegate {
             spacing: spacing,
             permissionHealth: permissionHealth,
             loginItemManager: loginItemManager,
+            updateChecker: updateChecker,
             screenProvider: screenProvider,
             fileAccess: fileAccess,
             accessibility: accessibility

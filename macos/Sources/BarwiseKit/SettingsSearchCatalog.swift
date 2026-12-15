@@ -112,6 +112,13 @@ public enum SettingsSearchCatalog {
             subtitle: "Auto-enable during display mirroring or Screen Sharing",
             keywords: ["presentation", "clean mode", "screen share", "mirroring", "projector", "pause"]
         ),
+        SettingsSearchItem(
+            id: "general.updates",
+            pane: .general,
+            title: "Software Updates",
+            subtitle: "Check for Barwise updates and configure automatic update downloads",
+            keywords: ["update", "updates", "sparkle", "version", "release", "upgrade", "automatic", "download"]
+        ),
 
         // Menu Bar Layout
         SettingsSearchItem(

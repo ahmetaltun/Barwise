@@ -1,0 +1,71 @@
+name: Bug Report
+description: Report a bug, crash, or macOS 27 compatibility issue in Barwise.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use [Private Vulnerability Reporting](https://github.com/ahmetaltun/Barwise/security/advisories/new) instead of a public issue.
+
+  - type: input
+    id: barwise_version
+    attributes:
+      label: Barwise Version
+      description: Found in Barwise Settings → General → Software Updates (e.g., v1.0.0 (10000)).
+      placeholder: "v1.0.0 (10000)"
+    validations:
+      required: true
+
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS 27 Version & Build
+      description: Run `sw_vers` in Terminal and paste the ProductVersion and BuildVersion.
+      placeholder: "macOS 27.3 (26C62)"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Mac Model & Display Setup
+      description: Apple Silicon model, notch presence, and any external displays.
+      placeholder: "MacBook Pro M4 Pro (built-in notch display + 4K external)"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: permissions
+    attributes:
+      label: Granted Permissions
+      description: Check all permissions currently granted in Barwise Settings → General → Permissions & Privacy.
+      options:
+        - label: Accessibility / System & App Protection Override (Full Override)
+        - label: App Visibility File (group.com.apple.controlcenter.plist)
+        - label: Menu Bar Order File (com.apple.MenuBar.plist)
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open Barwise Settings → ...
+        2. Trigger ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostic Report or Logs (Optional)
+      description: Export a path-redacted Diagnostic Report from **Barwise Settings → Backup & Troubleshooting** and paste relevant excerpts or drag-and-drop the file here.
