@@ -1,0 +1,31 @@
+# API reference
+
+## Scope and stability
+
+{{IMPLEMENTED_API_VERSION_AND_SUPPORTED_CLIENTS}}
+
+## Authentication
+
+{{ACTUAL_AUTH_SCHEME_WITH_NONSECRET_EXAMPLE}}
+
+## Base URL / transport
+
+{{VERIFIED_BASE_URL_OR_LOCAL_ENDPOINT}}
+
+## Example request and response
+
+```http
+{{VERIFIED_REQUEST_NO_REAL_CREDENTIALS}}
+```
+
+```json
+{{VERIFIED_RESPONSE_OR_EXPLICITLY_ILLUSTRATIVE_EXAMPLE}}
+```
+
+## Errors, limits and pagination
+
+{{DOCUMENTED_REAL_ERROR_CODES_LIMITS_AND_PAGINATION}}
+
+## Schema or generated docs
+
+{{LINK_TO_CANONICAL_OPENAPI_GRAPHQL_GRPC_SOURCE_WHEN_AVAILABLE}}

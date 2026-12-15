@@ -19,17 +19,9 @@ final class BarwiseFloatingPanel: NSPanel {
 @MainActor
 final class SecondaryBarViewModel: ObservableObject {
     @Published var entries: [BarwiseBarEntry] = []
-    @Published var barConfig: BarwiseBarConfig = BarwiseBarConfig(
-        position: .underIcon,
-        iconSizePt: 22,
-        itemSpacingPt: 8,
-        horizontalPaddingPt: 12,
-        verticalPaddingPt: 6,
-        showLabels: false,
-        autoHide: .outsideClickOrEscape,
-        autoHideDelayMs: 400,
-        hoverAnchorToReveal: false,
-        hoverDelayMs: 200
+    @Published var barConfig: BarwiseBarConfig = CoreBridge().defaultBarwiseBarConfig()
+    @Published var resolvedSpacing: ResolvedBarwiseBarSpacing = BarwiseBarLayoutMetrics.defaultResolvedSpacing(
+        for: CoreBridge().defaultBarwiseBarConfig()
     )
     @Published var includeAlwaysHidden: Bool = false
     @Published var inBarDropIndex: Int?
@@ -147,6 +139,10 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
         if viewModel.barConfig != coordinator.barConfig {
             viewModel.barConfig = coordinator.barConfig
         }
+        let nextResolvedSpacing = coordinator.resolvedSpacing
+        if viewModel.resolvedSpacing != nextResolvedSpacing {
+            viewModel.resolvedSpacing = nextResolvedSpacing
+        }
         let nextIncludeAlways = visibility.engineState.includeAlwaysHidden
         if viewModel.includeAlwaysHidden != nextIncludeAlways {
             viewModel.includeAlwaysHidden = nextIncludeAlways
@@ -163,7 +159,8 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
         let cfg = coordinator.barConfig
         let neededW = BarwiseBarLayoutMetrics.requiredContentWidth(
             entries: coordinator.entries,
-            config: cfg
+            config: cfg,
+            resolvedSpacing: nextResolvedSpacing
         )
         let nextScroll = neededW > targetRect.width + 2.0
         if viewModel.needsHorizontalScroll != nextScroll {
@@ -288,8 +285,9 @@ private struct BarwiseBarView: View {
 
     var body: some View {
         let cfg = model.barConfig
-        let spacing = CGFloat(cfg.itemSpacingPt)
-        let tileWidth = CGFloat(BarwiseBarLayoutMetrics.tileWidth(for: cfg))
+        let resolvedSpacing = model.resolvedSpacing
+        let tileWidth = CGFloat(BarwiseBarLayoutMetrics.tileWidth(for: cfg, resolvedSpacing: resolvedSpacing))
+        let hoverHighlightWidth = CGFloat(BarwiseBarLayoutMetrics.hoverHighlightWidth(for: cfg, resolvedSpacing: resolvedSpacing))
 
         HStack(alignment: .center, spacing: 10) {
             if model.entries.isEmpty {
@@ -300,10 +298,10 @@ private struct BarwiseBarView: View {
                     .padding(.horizontal, 8)
             } else if model.needsHorizontalScroll {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    tileRow(cfg: cfg, spacing: spacing, tileWidth: tileWidth)
+                    tileRow(cfg: cfg, tileWidth: tileWidth, hoverHighlightWidth: hoverHighlightWidth)
                 }
             } else {
-                tileRow(cfg: cfg, spacing: spacing, tileWidth: tileWidth)
+                tileRow(cfg: cfg, tileWidth: tileWidth, hoverHighlightWidth: hoverHighlightWidth)
             }
 
             Divider()
@@ -351,8 +349,12 @@ private struct BarwiseBarView: View {
             .barwiseLiquidGlassBackground(cornerRadius: 14)
     }
 
-    private func tileRow(cfg: BarwiseBarConfig, spacing: CGFloat, tileWidth: CGFloat) -> some View {
-        HStack(alignment: .center, spacing: spacing) {
+    private func tileRow(
+        cfg: BarwiseBarConfig,
+        tileWidth: CGFloat,
+        hoverHighlightWidth: CGFloat
+    ) -> some View {
+        HStack(alignment: .center, spacing: 0) {
             ForEach(Array(model.entries.enumerated()), id: \.element.id) { index, entry in
                 if model.inBarDropIndex == index {
                     inBarInsertionIndicator(height: max(22, CGFloat(cfg.iconSizePt) + 6))
@@ -363,6 +365,7 @@ private struct BarwiseBarView: View {
                         item: item,
                         iconSize: CGFloat(cfg.iconSizePt),
                         tileWidth: tileWidth,
+                        hoverHighlightWidth: hoverHighlightWidth,
                         showLabel: cfg.showLabels,
                         isBeingDragged: model.draggingItemID == item.id,
                         onInvoke: { forceTransient in
@@ -404,6 +407,7 @@ private struct BarwiseTileView: View {
     let item: BarwiseBarItem
     let iconSize: CGFloat
     let tileWidth: CGFloat
+    let hoverHighlightWidth: CGFloat
     let showLabel: Bool
     let isBeingDragged: Bool
     let onInvoke: (Bool) -> Void
@@ -447,10 +451,13 @@ private struct BarwiseTileView: View {
         }
         .frame(width: tileWidth)
         .padding(.vertical, 4)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(isHovered ? Color.primary.opacity(0.12) : Color.clear)
-        )
+        .background {
+            if isHovered {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: hoverHighlightWidth)
+            }
+        }
         .opacity(isBeingDragged ? 0.35 : (item.section == .alwaysHidden ? 0.72 : 1.0))
         .contentShape(Rectangle())
         .help(item.fullDisplayName + (item.section == .alwaysHidden ? " (Always Hidden)" : ""))

@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var frontmostCoordinator: FrontmostAppCoordinator?
     private var presentationCoordinator: PresentationCoordinator?
     private var overlayCoordinator: OverlayCoordinator?
+    private var menuBarSpacingCoordinator: MenuBarSpacingCoordinator?
 
     private var secondaryBarCoordinator: SecondaryBarCoordinator?
     private var itemInvocationCoordinator: ItemInvocationCoordinator?
@@ -57,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let configPath = supportDir.appendingPathComponent("layout-state.json").path
         let journalPath = supportDir.appendingPathComponent("recovery-journal.json").path
         let appearancePath = supportDir.appendingPathComponent("appearance-state.json").path
+        let spacingBaselinePath = supportDir.appendingPathComponent("spacing-baseline.json").path
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = item
@@ -104,6 +106,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             screens: screens,
             appearanceObserver: appearanceObserver,
             appearancePath: appearancePath
+        )
+        let spacingBackend = SystemMenuBarSpacingBackend()
+        let spacing = MenuBarSpacingCoordinator(
+            core: coreBridge,
+            visibility: visibility,
+            backend: spacingBackend,
+            baselinePath: spacingBaselinePath
         )
 
         let nameResolver: (String) -> String = { appID in
@@ -169,6 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             visibility: visibility,
             presentation: presentation,
             overlay: overlay,
+            spacing: spacing,
             permissionHealth: permissionHealth,
             loginItemManager: loginItemManager,
             screenProvider: screens,
@@ -186,6 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         frontmostCoordinator = frontmost
         presentationCoordinator = presentation
         overlayCoordinator = overlay
+        menuBarSpacingCoordinator = spacing
         secondaryBarCoordinator = secondaryBar
         itemInvocationCoordinator = invocation
         hoverClickController = hoverClick
@@ -264,6 +275,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         settingsWindow.model.onCopyLogCommand = { [weak self] in
             self?.copyLogCommand(nil)
+        }
+        settingsWindow.model.onRelaunchBarwise = { [weak self] in
+            self?.relaunchApplicationCleanly()
+        }
+        settingsWindow.model.onPreviewLiveBarwiseBarSpacing = { [weak self] preview in
+            self?.secondaryBarCoordinator?.setLiveSpacingPreview(preview)
         }
 
         onboardingWindow.model.onRequestAccessibility = { [weak self] in
@@ -349,6 +366,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.onAppearanceStateChanged = { [weak self] in
             self?.settingsWindowController?.scheduleSyncFromCoordinators(refreshSystemHealth: false)
         }
+        spacing.onStateChanged = { [weak self] in
+            self?.settingsWindowController?.scheduleSyncFromCoordinators(refreshSystemHealth: false)
+        }
         frontmost.onFrontmostAppChanged = { [weak self] _ in
             guard let self else { return }
             var needsAXRefresh = false
@@ -430,6 +450,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         frontmost.start()
         presentation.start()
         overlay.start()
+        spacing.start()
         barPanel.applyResolvedTheme(overlay.resolvedBarwiseBarStyle)
         syncTopMenuBarSeparators()
         syncPriorityBundleIDs()
@@ -1092,7 +1113,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     recoveryNotice: visibility.recoveryNotice,
                     unifiedLogs: logs,
                     logSourceDescription: logSource,
-                    homeDirectoryPath: FileManager.default.homeDirectoryForCurrentUser.path
+                    homeDirectoryPath: FileManager.default.homeDirectoryForCurrentUser.path,
+                    menuBarSpacingSnapshot: self.menuBarSpacingCoordinator?.systemSnapshot,
+                    menuBarSpacingStatus: self.menuBarSpacingCoordinator?.statusSummary
                 )
             },
             onComplete: { [weak self] result in
@@ -1117,6 +1140,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func disableMenuBarTheme(_ sender: Any?) {
         try? overlayCoordinator?.setStylingEnabled(false)
+    }
+
+    private func relaunchApplicationCleanly() {
+        let bundlePath = Bundle.main.bundleURL.path
+        guard bundlePath.hasSuffix(".app") else {
+            logger.warning("Skipping relaunch: not running from an .app bundle (\(bundlePath, privacy: .public))")
+            return
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "sleep 0.6; /usr/bin/open -n \"$1\"", "--", bundlePath]
+        do {
+            try process.run()
+            logger.info("Scheduled clean relaunch of \(bundlePath, privacy: .public)")
+            NSApp.terminate(nil)
+        } catch {
+            logger.error("Failed to schedule Barwise relaunch: \(error.localizedDescription, privacy: .public)")
+            settingsWindowController?.model.lastErrorMessage =
+                "Could not relaunch Barwise automatically: \(error.localizedDescription)"
+        }
     }
 
     @objc private func selectThemePreset(_ sender: NSMenuItem) {

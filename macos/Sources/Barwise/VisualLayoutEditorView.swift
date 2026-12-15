@@ -759,6 +759,20 @@ struct VisualLayoutEditorView: View {
                 .frame(width: 180)
             }
 
+            HStack {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Menu Bar Item Spacing")
+                    Text(model.menuBarSpacingStatus.headline)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Customize in Appearance →") {
+                    model.selectedTab = .appearance
+                }
+                .font(.caption)
+            }
+
             Divider()
 
             Text("Connected Displays")

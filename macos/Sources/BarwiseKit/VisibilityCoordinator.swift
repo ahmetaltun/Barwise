@@ -294,6 +294,12 @@ public final class VisibilityCoordinator {
         notifyChanged()
     }
 
+    public func updateMenuBarSpacing(_ spacing: MenuBarSpacingConfig) throws {
+        let updated = try core.updateMenuBarSpacing(config: config, menuBarSpacing: spacing)
+        try persistConfig(updated)
+        notifyChanged()
+    }
+
     public func updateEmptySpaceTriggers(_ triggers: EmptySpaceTriggerConfig) throws {
         let updated = try core.updateEmptySpaceTriggers(config: config, triggers: triggers)
         try persistConfig(updated)

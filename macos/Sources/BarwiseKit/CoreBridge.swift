@@ -732,6 +732,103 @@ public struct CoreBridge: Sendable {
         )
     }
 
+    // MARK: - Top Menu Bar Horizontal Spacing
+
+    public func defaultMenuBarSpacingConfig() -> MenuBarSpacingConfig {
+        BarwiseCoreBindings.defaultMenuBarSpacingConfig()
+    }
+
+    public func spacingConfig(
+        forPreset preset: MenuBarSpacingPreset,
+        current: MenuBarSpacingConfig
+    ) throws -> MenuBarSpacingConfig {
+        try mapError {
+            try BarwiseCoreBindings.spacingConfigForPreset(preset: preset, current: current)
+        }
+    }
+
+    public func spacingConfigWithCustomValues(
+        spacingPt: UInt32,
+        linkSelectionPadding: Bool,
+        selectionPaddingPt: UInt32
+    ) throws -> MenuBarSpacingConfig {
+        try mapError {
+            try BarwiseCoreBindings.spacingConfigWithCustomValues(
+                spacingPt: spacingPt,
+                linkSelectionPadding: linkSelectionPadding,
+                selectionPaddingPt: selectionPaddingPt
+            )
+        }
+    }
+
+    public func computeSpacingWritePlan(
+        config: MenuBarSpacingConfig
+    ) throws -> SpacingWritePlan {
+        try mapError {
+            try BarwiseCoreBindings.computeSpacingWritePlan(config: config)
+        }
+    }
+
+    public func evaluateSpacingStatus(
+        config: MenuBarSpacingConfig,
+        system: SystemSpacingSnapshot,
+        baseline: SpacingBaseline?
+    ) throws -> SpacingStatusSummary {
+        try mapError {
+            try BarwiseCoreBindings.evaluateSpacingStatus(
+                config: config,
+                system: system,
+                baseline: baseline
+            )
+        }
+    }
+
+    public func loadSpacingBaseline(path: String) throws -> SpacingBaseline? {
+        try mapError {
+            try BarwiseCoreBindings.loadSpacingBaseline(path: path)
+        }
+    }
+
+    public func captureSpacingBaselineIfAbsent(
+        path: String,
+        snapshot: SystemSpacingSnapshot,
+        nowUnixMs: UInt64
+    ) throws -> SpacingBaseline {
+        try mapError {
+            try BarwiseCoreBindings.captureSpacingBaselineIfAbsent(
+                path: path,
+                snapshot: snapshot,
+                nowUnixMs: nowUnixMs
+            )
+        }
+    }
+
+    public func clearSpacingBaseline(path: String) throws {
+        try mapError {
+            try BarwiseCoreBindings.clearSpacingBaseline(path: path)
+        }
+    }
+
+    public func updateMenuBarSpacing(
+        config: LayoutConfig,
+        menuBarSpacing: MenuBarSpacingConfig
+    ) throws -> LayoutConfig {
+        try mapError {
+            try BarwiseCoreBindings.layoutUpdateMenuBarSpacing(
+                config: config,
+                menuBarSpacing: menuBarSpacing
+            )
+        }
+    }
+
+    public func resolveBarwiseBarSpacing(config: LayoutConfig) -> ResolvedBarwiseBarSpacing {
+        BarwiseCoreBindings.resolveBarwiseBarSpacing(
+            menuBarSpacing: config.menuBarSpacing,
+            spacingMode: config.barwiseBar.spacingMode,
+            independentSpacing: config.barwiseBar.independentSpacing
+        )
+    }
+
     // MARK: - Schema-Versioned .barwise.json Export / Import (D5)
 
     public func exportBarwiseBundleJSON(

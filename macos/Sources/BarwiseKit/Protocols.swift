@@ -324,3 +324,42 @@ public protocol PowerSessionObserving: Sendable {
     )
     func stopObserving()
 }
+
+/// Errors thrown by the macOS `ByHost/.GlobalPreferences` menu bar spacing adapter.
+public enum MenuBarSpacingBackendError: Error, LocalizedError, Equatable, Sendable {
+    case syncFailed(detail: String)
+    case verificationMismatch(
+        expectedSpacing: Int64?,
+        actualSpacing: Int64?,
+        expectedPadding: Int64?,
+        actualPadding: Int64?
+    )
+
+    public var errorDescription: String? {
+        switch self {
+        case .syncFailed(let detail):
+            return "Failed to synchronize macOS menu bar spacing preferences: \(detail)"
+        case .verificationMismatch(
+            let expectedSpacing,
+            let actualSpacing,
+            let expectedPadding,
+            let actualPadding
+        ):
+            let expS = expectedSpacing.map { "\($0) pt" } ?? "unset"
+            let actS = actualSpacing.map { "\($0) pt" } ?? "unset"
+            let expP = expectedPadding.map { "\($0) pt" } ?? "unset"
+            let actP = actualPadding.map { "\($0) pt" } ?? "unset"
+            return "macOS did not retain the updated menu bar spacing (expected spacing=\(expS)/padding=\(expP), read back spacing=\(actS)/padding=\(actP)). Check available disk space or preference file permissions."
+        }
+    }
+}
+
+/// Protocol isolating per-host `NSGlobalDomain` (`NSStatusItemSpacing` & `NSStatusItemSelectionPadding`)
+/// reads and writes so host unit tests never touch host macOS preferences (`P0-2`).
+public protocol MenuBarSpacingBackend: Sendable {
+    func readSystemSpacing() -> SystemSpacingSnapshot
+    func applySystemSpacing(
+        spacingPt: Int64?,
+        selectionPaddingPt: Int64?
+    ) throws -> SystemSpacingSnapshot
+}

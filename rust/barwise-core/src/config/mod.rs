@@ -286,6 +286,51 @@ mod tests {
     }
 
     #[test]
+    fn full_config_and_themes_only_handle_menu_bar_spacing_correctly() {
+        let mut layout = default_layout_config();
+        layout.menu_bar_spacing =
+            crate::spacing::spacing_config_with_custom_values(6, false, 10).expect("custom");
+        layout.barwise_bar.spacing_mode = crate::spacing::BarwiseBarSpacingMode::Independent;
+        layout.barwise_bar.independent_spacing =
+            crate::spacing::spacing_config_with_custom_values(4, false, 12).expect("bar custom");
+        let appearance = default_appearance_config();
+
+        let json =
+            export_barwise_bundle_json(layout.clone(), appearance.clone(), 1_765_000_000_123)
+                .expect("export");
+
+        let full = import_barwise_bundle_json(
+            json.clone(),
+            default_layout_config(),
+            default_appearance_config(),
+            ImportMode::FullConfig,
+        )
+        .expect("full import");
+        assert_eq!(full.layout.menu_bar_spacing, layout.menu_bar_spacing);
+        assert_eq!(
+            full.layout.barwise_bar.spacing_mode,
+            crate::spacing::BarwiseBarSpacingMode::Independent
+        );
+        assert_eq!(
+            full.layout.barwise_bar.independent_spacing,
+            layout.barwise_bar.independent_spacing
+        );
+
+        let local_layout = default_layout_config();
+        let themes_only = import_barwise_bundle_json(
+            json,
+            local_layout.clone(),
+            default_appearance_config(),
+            ImportMode::ThemesOnly,
+        )
+        .expect("themes only import");
+        assert_eq!(
+            themes_only.layout.menu_bar_spacing,
+            local_layout.menu_bar_spacing
+        );
+    }
+
+    #[test]
     fn rejects_corrupt_json_and_future_schema_versions() {
         let layout = default_layout_config();
         let appearance = default_appearance_config();

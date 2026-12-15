@@ -6,10 +6,35 @@ public enum BarwiseBarLayoutMetrics {
     /// Width of trailing divider (1pt), HStack inter-item gaps (20pt), and fallback `⋯` button (26pt).
     public static let trailingChromeWidth: Double = 47.0
 
-    public static func tileWidth(for config: BarwiseBarConfig) -> Double {
-        config.showLabels
-            ? max(70.0, Double(config.iconSizePt) + 46.0)
-            : max(42.0, Double(config.iconSizePt) + 20.0)
+    public static func defaultResolvedSpacing(for config: BarwiseBarConfig) -> ResolvedBarwiseBarSpacing {
+        BarwiseCoreBindings.resolveBarwiseBarSpacing(
+            menuBarSpacing: BarwiseCoreBindings.defaultMenuBarSpacingConfig(),
+            spacingMode: config.spacingMode,
+            independentSpacing: config.independentSpacing
+        )
+    }
+
+    public static func tileWidth(
+        for config: BarwiseBarConfig,
+        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil
+    ) -> Double {
+        let spacing = Double((resolvedSpacing ?? defaultResolvedSpacing(for: config)).effectiveSpacingPt)
+        if config.showLabels {
+            return max(62.0, Double(config.iconSizePt) + 36.0) + spacing
+        }
+        return Double(config.iconSizePt) + spacing
+    }
+
+    public static func hoverHighlightWidth(
+        for config: BarwiseBarConfig,
+        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil
+    ) -> Double {
+        let resolved = resolvedSpacing ?? defaultResolvedSpacing(for: config)
+        let hoverPad = Double(resolved.effectiveHoverPaddingPt)
+        if config.showLabels {
+            return max(62.0, Double(config.iconSizePt) + 36.0) + hoverPad
+        }
+        return Double(config.iconSizePt) + hoverPad
     }
 
     public static func tileContentHeight(for config: BarwiseBarConfig) -> Double {
@@ -20,58 +45,68 @@ public enum BarwiseBarLayoutMetrics {
         Double(config.horizontalPaddingPt) * 2.0 + trailingChromeWidth
     }
 
-    public static func entryWidth(for entry: BarwiseBarEntry, config: BarwiseBarConfig) -> Double {
+    public static func entryWidth(
+        for entry: BarwiseBarEntry,
+        config: BarwiseBarConfig,
+        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil
+    ) -> Double {
         switch entry {
         case .item:
-            return tileWidth(for: config)
+            return tileWidth(for: config, resolvedSpacing: resolvedSpacing)
         case .separator(let separator):
             return Double(BarwiseCoreBindings.separatorTotalWidthPt(separator: separator))
         }
     }
 
-    public static func requiredContentWidth(itemCount: Int, config: BarwiseBarConfig) -> Double {
+    public static func requiredContentWidth(
+        itemCount: Int,
+        config: BarwiseBarConfig,
+        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil
+    ) -> Double {
         let itemsWidth: Double
         if itemCount == 0 {
             itemsWidth = 156.0
         } else {
-            let tileW = tileWidth(for: config)
+            let tileW = tileWidth(for: config, resolvedSpacing: resolvedSpacing)
             itemsWidth = Double(itemCount) * tileW
-                + Double(max(0, itemCount - 1)) * Double(config.itemSpacingPt)
         }
         return itemsWidth + horizontalChromeWidth(for: config)
     }
 
-    public static func requiredContentWidth(entries: [BarwiseBarEntry], config: BarwiseBarConfig) -> Double {
+    public static func requiredContentWidth(
+        entries: [BarwiseBarEntry],
+        config: BarwiseBarConfig,
+        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil
+    ) -> Double {
         let itemsWidth: Double
         if entries.isEmpty {
             itemsWidth = 156.0
         } else {
-            let sum = entries.reduce(0.0) { partial, entry in
-                partial + entryWidth(for: entry, config: config)
+            itemsWidth = entries.reduce(0.0) { partial, entry in
+                partial + entryWidth(for: entry, config: config, resolvedSpacing: resolvedSpacing)
             }
-            itemsWidth = sum + Double(max(0, entries.count - 1)) * Double(config.itemSpacingPt)
         }
         return itemsWidth + horizontalChromeWidth(for: config)
     }
 
     /// Maps a cursor X coordinate inside `barFrame` to an insertion slot index `0...entries.count`
-    /// accounting for mixed tile and passive separator widths.
+    /// accounting for mixed unified-spacing item tiles and passive separator widths.
     public static func inBarDropIndex(
         cursorX: Double,
         barFrame: BarwiseRect,
         entries: [BarwiseBarEntry],
-        config: BarwiseBarConfig
+        config: BarwiseBarConfig,
+        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil
     ) -> Int {
         guard !entries.isEmpty else { return 0 }
-        let spacing = Double(config.itemSpacingPt)
         var cursor = barFrame.x + Double(config.horizontalPaddingPt)
         for (index, entry) in entries.enumerated() {
-            let width = entryWidth(for: entry, config: config)
+            let width = entryWidth(for: entry, config: config, resolvedSpacing: resolvedSpacing)
             let midpoint = cursor + width * 0.5
             if cursorX < midpoint {
                 return index
             }
-            cursor += width + spacing
+            cursor += width
         }
         return entries.count
     }
@@ -107,6 +142,7 @@ public final class SecondaryBarCoordinator {
 
     private var autoHideTask: Task<Void, Never>?
     private var anchorHoverTask: Task<Void, Never>?
+    private var liveSpacingPreviewOverride: ResolvedBarwiseBarSpacing?
 
     public init(
         visibility: VisibilityCoordinator,
@@ -124,6 +160,20 @@ public final class SecondaryBarCoordinator {
 
     public var barConfig: BarwiseBarConfig {
         visibility.config.barwiseBar
+    }
+
+    public var resolvedSpacing: ResolvedBarwiseBarSpacing {
+        liveSpacingPreviewOverride ?? visibility.core.resolveBarwiseBarSpacing(config: visibility.config)
+    }
+
+    /// Applies an in-memory spacing preview while the user drags a Custom slider in Settings so an
+    /// open floating Barwise Bar resizes smoothly in real time without spamming disk writes.
+    public func setLiveSpacingPreview(_ preview: ResolvedBarwiseBarSpacing?) {
+        guard liveSpacingPreviewOverride != preview else { return }
+        liveSpacingPreviewOverride = preview
+        guard isPanelVisible else { return }
+        panelFrame = computePanelFrame(forEntries: entries)
+        onPresentationChanged?()
     }
 
     /// Recomputes panel visibility, filtered items, and clamped screen frame from `VisibilityCoordinator`.
@@ -218,7 +268,11 @@ public final class SecondaryBarCoordinator {
     public func estimatedPanelSize(entries: [BarwiseBarEntry]) -> BarwiseSize {
         let cfg = barConfig
         let displayMaxWidth = max(240.0, screens.activeDisplayGeometry().screenBounds.width - 32.0)
-        let requiredWidth = BarwiseBarLayoutMetrics.requiredContentWidth(entries: entries, config: cfg)
+        let requiredWidth = BarwiseBarLayoutMetrics.requiredContentWidth(
+            entries: entries,
+            config: cfg,
+            resolvedSpacing: resolvedSpacing
+        )
         let totalWidth = min(displayMaxWidth, max(88.0, requiredWidth))
         let totalHeight = BarwiseBarLayoutMetrics.panelHeight(for: cfg)
         return BarwiseSize(width: totalWidth, height: totalHeight)
@@ -228,7 +282,11 @@ public final class SecondaryBarCoordinator {
     public func estimatedPanelSize(itemCount: Int) -> BarwiseSize {
         let cfg = barConfig
         let displayMaxWidth = max(240.0, screens.activeDisplayGeometry().screenBounds.width - 32.0)
-        let requiredWidth = BarwiseBarLayoutMetrics.requiredContentWidth(itemCount: itemCount, config: cfg)
+        let requiredWidth = BarwiseBarLayoutMetrics.requiredContentWidth(
+            itemCount: itemCount,
+            config: cfg,
+            resolvedSpacing: resolvedSpacing
+        )
         let totalWidth = min(displayMaxWidth, max(88.0, requiredWidth))
         let totalHeight = BarwiseBarLayoutMetrics.panelHeight(for: cfg)
         return BarwiseSize(width: totalWidth, height: totalHeight)

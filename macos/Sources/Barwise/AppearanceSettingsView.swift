@@ -73,6 +73,8 @@ struct AppearanceSettingsView: View {
                 }
             }
 
+            MenuBarSpacingSettingsSection(model: model)
+
             SwiftUI.Section("Built-In Presets") {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 155), spacing: 10)], spacing: 10) {
                     ForEach(model.builtinPresets, id: \.id) { preset in
@@ -291,6 +293,10 @@ struct AppearanceSettingsView: View {
                 } else {
                     barwiseBarCustomEditor
                 }
+
+                Divider()
+
+                BarwiseBarSpacingSettingsSection(model: model)
 
                 Divider()
 

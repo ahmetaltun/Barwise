@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::error::BarwiseError;
+use crate::spacing::{BarwiseBarSpacingMode, MenuBarSpacingConfig};
 
 pub use solver::{
     DEFAULT_MOVE_BUDGET, DEFAULT_POSITION_STEP, MIN_POSITION_GAP, PROTECTED_POSITION_KEYS,
@@ -487,6 +488,10 @@ fn default_barwise_bar_vertical_padding_pt() -> u32 {
     DEFAULT_BARWISE_BAR_VERTICAL_PADDING_PT
 }
 
+fn default_barwise_bar_spacing_mode() -> BarwiseBarSpacingMode {
+    BarwiseBarSpacingMode::MatchMenuBar
+}
+
 /// Barwise Bar visual density, padding, positioning, hover, and auto-hide configuration (`2.1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct BarwiseBarConfig {
@@ -502,6 +507,10 @@ pub struct BarwiseBarConfig {
     pub auto_hide_delay_ms: u64,
     pub hover_anchor_to_reveal: bool,
     pub hover_delay_ms: u64,
+    #[serde(default = "default_barwise_bar_spacing_mode")]
+    pub spacing_mode: BarwiseBarSpacingMode,
+    #[serde(default)]
+    pub independent_spacing: MenuBarSpacingConfig,
 }
 
 impl Default for BarwiseBarConfig {
@@ -517,6 +526,8 @@ impl Default for BarwiseBarConfig {
             auto_hide_delay_ms: 400,
             hover_anchor_to_reveal: false,
             hover_delay_ms: 200,
+            spacing_mode: BarwiseBarSpacingMode::MatchMenuBar,
+            independent_spacing: MenuBarSpacingConfig::default(),
         }
     }
 }
@@ -640,6 +651,9 @@ pub struct LayoutConfig {
     /// Passive visual separators rendered on the top menu bar and/or inside the Barwise Bar.
     #[serde(default)]
     pub separators: Vec<MenuBarSeparator>,
+    /// Horizontal (left/right) top menu bar status item spacing configuration.
+    #[serde(default)]
+    pub menu_bar_spacing: MenuBarSpacingConfig,
 }
 
 impl Default for LayoutConfig {
@@ -657,6 +671,7 @@ impl Default for LayoutConfig {
             hotkeys: default_hotkey_bindings(),
             barwise_bar_order: Vec::new(),
             separators: Vec::new(),
+            menu_bar_spacing: MenuBarSpacingConfig::default(),
         }
     }
 }
@@ -810,6 +825,7 @@ impl LayoutConfig {
         validate_barwise_bar_config(&self.barwise_bar)?;
         validate_empty_space_triggers(&self.empty_space_triggers)?;
         validate_separators(&self.separators)?;
+        self.menu_bar_spacing.validate()?;
         Ok(())
     }
 
@@ -830,14 +846,15 @@ fn validate_barwise_bar_config(cfg: &BarwiseBarConfig) -> Result<(), BarwiseErro
             ),
         });
     }
-    if !(2..=24).contains(&cfg.item_spacing_pt) {
+    if cfg.item_spacing_pt > 32 {
         return Err(BarwiseError::InvalidInput {
             message: format!(
-                "Barwise Bar item_spacing_pt ({}) must be between 2 and 24 pt",
+                "Barwise Bar item_spacing_pt ({}) must be between 0 and 32 pt",
                 cfg.item_spacing_pt
             ),
         });
     }
+    cfg.independent_spacing.validate()?;
     if cfg.horizontal_padding_pt > 32 {
         return Err(BarwiseError::InvalidInput {
             message: format!(
@@ -1052,6 +1069,17 @@ pub fn layout_update_barwise_bar(
 ) -> Result<LayoutConfig, BarwiseError> {
     validate_barwise_bar_config(&barwise_bar)?;
     config.barwise_bar = barwise_bar;
+    Ok(config)
+}
+
+/// Returns an updated [`LayoutConfig`] with validated horizontal top menu bar item spacing.
+#[uniffi::export]
+pub fn layout_update_menu_bar_spacing(
+    mut config: LayoutConfig,
+    menu_bar_spacing: MenuBarSpacingConfig,
+) -> Result<LayoutConfig, BarwiseError> {
+    menu_bar_spacing.validate()?;
+    config.menu_bar_spacing = menu_bar_spacing;
     Ok(config)
 }
 

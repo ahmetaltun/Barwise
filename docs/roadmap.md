@@ -40,6 +40,7 @@
 - **C5** Independent Barwise Bar styling (*Match Menu Bar* or *Custom Theme*)
 - **C6** **6 Built-in Curated Presets + Custom Saved Themes** (appearance-only, quick-switchable from right-click menu)
 - **C8** Auto-hide overlays in full-screen apps + multi-display / Spaces awareness
+- **C9** **Horizontal Menu Bar & Floating Barwise Bar Item Spacing** (`Tiny` / `Small` / `Normal` / `Wide` + fully user-customizable `Custom` `0–32 pt` left/right spacing & optional independent selection/hover highlight padding; top bar via `ByHost/.GlobalPreferences` with first-write-wins baseline restore, and floating Barwise Bar with `Match Menu Bar` default or `Independent` real-time unified tile geometry)
 
 ### Focused Power-User Utilities
 - **D1** **Quick Keyboard Search** (standalone compact Liquid Glass palette via global hotkey, Rust `nucleo-matcher` fuzzy search across `Visible` + `Hidden` + `Always Hidden` with section badges, `↑`/`↓` + `Return` invokes real menu/popover)

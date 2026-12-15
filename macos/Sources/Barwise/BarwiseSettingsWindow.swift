@@ -64,17 +64,9 @@ final class BarwiseSettingsModel: ObservableObject {
     @Published var backupNotice: String?
 
     // Phase 2 live settings & trigger controls
-    @Published var barwiseBarConfig: BarwiseBarConfig = BarwiseBarConfig(
-        position: .underIcon,
-        iconSizePt: 22,
-        itemSpacingPt: 8,
-        horizontalPaddingPt: 12,
-        verticalPaddingPt: 6,
-        showLabels: false,
-        autoHide: .outsideClickOrEscape,
-        autoHideDelayMs: 400,
-        hoverAnchorToReveal: false,
-        hoverDelayMs: 200
+    @Published var barwiseBarConfig: BarwiseBarConfig = CoreBridge().defaultBarwiseBarConfig()
+    @Published var resolvedBarwiseBarSpacing: ResolvedBarwiseBarSpacing = BarwiseBarLayoutMetrics.defaultResolvedSpacing(
+        for: CoreBridge().defaultBarwiseBarConfig()
     )
     @Published var emptySpaceTriggers: EmptySpaceTriggerConfig = EmptySpaceTriggerConfig(
         clickEnabled: false,
@@ -91,6 +83,12 @@ final class BarwiseSettingsModel: ObservableObject {
     @Published var activeThemeDisplayName: String = "Off (Native macOS)"
     @Published var activeOverlaySummary: String = "0 active overlays"
 
+    // Top menu bar horizontal item spacing
+    @Published var menuBarSpacingConfig: MenuBarSpacingConfig
+    @Published var menuBarSpacingPlan: SpacingWritePlan
+    @Published var menuBarSpacingStatus: SpacingStatusSummary
+    @Published var hasUnappliedSpacingChanges: Bool = false
+
     var onOpenSetupAssistant: ((OnboardingStep) -> Void)?
     var onExportDiagnosticReport: (() -> Void)?
     var onOpenQuickSearch: (() -> Void)?
@@ -100,10 +98,13 @@ final class BarwiseSettingsModel: ObservableObject {
     var onExportSanitizedPlists: (() -> Void)?
     var onRunUniFFIRoundTrip: (() -> Void)?
     var onCopyLogCommand: (() -> Void)?
+    var onRelaunchBarwise: (() -> Void)?
+    var onPreviewLiveBarwiseBarSpacing: ((ResolvedBarwiseBarSpacing?) -> Void)?
 
     private let visibility: VisibilityCoordinator
     private let presentation: PresentationCoordinator
     private let overlay: OverlayCoordinator
+    private let spacing: MenuBarSpacingCoordinator
     private let permissionHealth: PermissionHealthCoordinator
     private let loginItemManager: any LoginItemManaging
     private let screenProvider: ScreenGeometryProvider
@@ -117,6 +118,7 @@ final class BarwiseSettingsModel: ObservableObject {
         visibility: VisibilityCoordinator,
         presentation: PresentationCoordinator,
         overlay: OverlayCoordinator,
+        spacing: MenuBarSpacingCoordinator,
         permissionHealth: PermissionHealthCoordinator,
         loginItemManager: any LoginItemManaging,
         screenProvider: ScreenGeometryProvider,
@@ -126,6 +128,7 @@ final class BarwiseSettingsModel: ObservableObject {
         self.visibility = visibility
         self.presentation = presentation
         self.overlay = overlay
+        self.spacing = spacing
         self.permissionHealth = permissionHealth
         self.loginItemManager = loginItemManager
         self.screenProvider = screenProvider
@@ -135,6 +138,11 @@ final class BarwiseSettingsModel: ObservableObject {
         self.systemControls = visibility.core.allSystemControls()
         self.appearanceConfig = overlay.config
         self.builtinPresets = overlay.builtinPresets
+        self.menuBarSpacingConfig = spacing.config
+        self.menuBarSpacingPlan = spacing.writePlan
+        self.menuBarSpacingStatus = spacing.statusSummary
+        self.hasUnappliedSpacingChanges = spacing.hasUnappliedSessionChanges
+        self.resolvedBarwiseBarSpacing = visibility.core.resolveBarwiseBarSpacing(config: visibility.config)
         syncFromCoordinators()
     }
 
@@ -177,6 +185,7 @@ final class BarwiseSettingsModel: ObservableObject {
         if refreshSystemHealth {
             assignIfChanged(\.loginItemStatus, loginItemManager.currentStatus())
             assignIfChanged(\.connectedDisplays, screenProvider.connectedDisplayInfos())
+            spacing.refreshSystemState()
         }
         assignIfChanged(\.isPaused, visibility.engineState.isPaused)
         assignIfChanged(\.isPresentationActive, presentation.isPresentationActive)
@@ -194,7 +203,7 @@ final class BarwiseSettingsModel: ObservableObject {
         assignIfChanged(\.barwiseBarOrder, visibility.config.barwiseBarOrder)
         assignIfChanged(\.journalSnapshot, visibility.journalSnapshot)
         assignIfChanged(\.stallDetectedTargets, visibility.stallDetectedTargets)
-        assignIfChanged(\.lastErrorMessage, overlay.lastErrorMessage ?? visibility.lastErrorMessage)
+        assignIfChanged(\.lastErrorMessage, spacing.lastErrorMessage ?? overlay.lastErrorMessage ?? visibility.lastErrorMessage)
         assignIfChanged(\.recoveryNotice, visibility.recoveryNotice)
         if let overlayNotice = overlay.lastBackupNotice {
             assignIfChanged(\.backupNotice, overlayNotice)
@@ -213,6 +222,15 @@ final class BarwiseSettingsModel: ObservableObject {
         let visibleOverlays = overlay.renderPlans.filter(\.isVisible).count
         let nextOverlaySummary = "\(visibleOverlays) / \(overlay.renderPlans.count) display(s) styled — \(nextThemeName)"
         assignIfChanged(\.activeOverlaySummary, nextOverlaySummary)
+
+        assignIfChanged(\.menuBarSpacingConfig, spacing.config)
+        assignIfChanged(\.menuBarSpacingPlan, spacing.writePlan)
+        assignIfChanged(\.menuBarSpacingStatus, spacing.statusSummary)
+        assignIfChanged(\.hasUnappliedSpacingChanges, spacing.hasUnappliedSessionChanges)
+        assignIfChanged(
+            \.resolvedBarwiseBarSpacing,
+            visibility.core.resolveBarwiseBarSpacing(config: visibility.config)
+        )
     }
 
     private func assignIfChanged<Value: Equatable>(
@@ -679,6 +697,145 @@ final class BarwiseSettingsModel: ObservableObject {
         syncFromCoordinators(refreshSystemHealth: false)
     }
 
+    // MARK: - Top Menu Bar Horizontal Item Spacing
+
+    func selectMenuBarSpacingPreset(_ preset: MenuBarSpacingPreset) {
+        do {
+            try spacing.selectPreset(preset)
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    func applyCustomMenuBarSpacing(
+        spacingPt: UInt32,
+        linkSelectionPadding: Bool,
+        selectionPaddingPt: UInt32
+    ) {
+        do {
+            try spacing.applyCustomSpacing(
+                spacingPt: spacingPt,
+                linkSelectionPadding: linkSelectionPadding,
+                selectionPaddingPt: selectionPaddingPt
+            )
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    func applyCurrentMenuBarSpacingToSystem() {
+        do {
+            try spacing.applyCurrentConfigToSystem()
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    func restorePreBarwiseMenuBarSpacing() {
+        do {
+            try spacing.restorePreBarwiseBaseline()
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    func resetMenuBarSpacingToNormal() {
+        do {
+            try spacing.resetToNormalDefault()
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+        }
+        syncFromCoordinators(refreshSystemHealth: false)
+    }
+
+    func relaunchBarwise() {
+        onRelaunchBarwise?()
+    }
+
+    // MARK: - Floating Barwise Bar Horizontal Item Spacing
+
+    var barwiseBarSpacingSummaryLabel: String {
+        let resolved = resolvedBarwiseBarSpacing
+        let pts = resolved.effectiveSpacingPt == resolved.effectiveHoverPaddingPt
+            ? "\(resolved.effectiveSpacingPt) pt"
+            : "\(resolved.effectiveSpacingPt) pt / \(resolved.effectiveHoverPaddingPt) pt"
+        if resolved.matchesMenuBar {
+            return "Match Menu Bar (\(pts))"
+        }
+        switch resolved.activePreset {
+        case .tiny: return "Tiny (\(pts))"
+        case .small: return "Small (\(pts))"
+        case .normal: return "Normal (\(pts))"
+        case .wide: return "Wide (\(pts))"
+        case .custom: return "Custom (\(pts))"
+        }
+    }
+
+    func setBarwiseBarSpacingMode(_ mode: BarwiseBarSpacingMode) {
+        updateBarwiseBar { cfg in
+            if mode == .independent && cfg.spacingMode == .matchMenuBar {
+                // Seed independent spacing from current top menu bar spacing so switching is seamless.
+                cfg.independentSpacing = visibility.config.menuBarSpacing
+            }
+            cfg.spacingMode = mode
+        }
+    }
+
+    func selectBarwiseBarSpacingPreset(_ preset: MenuBarSpacingPreset) {
+        do {
+            let nextSpacing = try visibility.core.spacingConfig(
+                forPreset: preset,
+                current: visibility.config.barwiseBar.independentSpacing
+            )
+            let plan = try visibility.core.computeSpacingWritePlan(config: nextSpacing)
+            updateBarwiseBar { cfg in
+                cfg.spacingMode = .independent
+                cfg.independentSpacing = nextSpacing
+                cfg.itemSpacingPt = plan.effectivePreviewSpacingPt
+            }
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            syncFromCoordinators(refreshSystemHealth: false)
+        }
+    }
+
+    func applyCustomBarwiseBarSpacing(
+        spacingPt: UInt32,
+        linkHoverPadding: Bool,
+        hoverPaddingPt: UInt32
+    ) {
+        do {
+            let nextSpacing = try visibility.core.spacingConfigWithCustomValues(
+                spacingPt: spacingPt,
+                linkSelectionPadding: linkHoverPadding,
+                selectionPaddingPt: hoverPaddingPt
+            )
+            updateBarwiseBar { cfg in
+                cfg.spacingMode = .independent
+                cfg.independentSpacing = nextSpacing
+                cfg.itemSpacingPt = spacingPt
+            }
+            lastErrorMessage = nil
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            syncFromCoordinators(refreshSystemHealth: false)
+        }
+    }
+
+    func previewLiveBarwiseBarSpacing(_ preview: ResolvedBarwiseBarSpacing?) {
+        onPreviewLiveBarwiseBarSpacing?(preview)
+    }
+
     func exportConfigBundleInteractive() {
         do {
             let json = try overlay.exportBundleJSON()
@@ -716,6 +873,7 @@ final class BarwiseSettingsModel: ObservableObject {
             let result = try overlay.importBundleJSON(payload, mode: mode)
             if mode == .fullConfig {
                 onHotkeysChanged?()
+                spacing.refreshSystemState()
             }
             backupNotice = result.summary
             lastErrorMessage = nil
@@ -736,6 +894,7 @@ final class BarwiseSettingsWindowController: NSObject, NSWindowDelegate {
         visibility: VisibilityCoordinator,
         presentation: PresentationCoordinator,
         overlay: OverlayCoordinator,
+        spacing: MenuBarSpacingCoordinator,
         permissionHealth: PermissionHealthCoordinator,
         loginItemManager: any LoginItemManaging,
         screenProvider: ScreenGeometryProvider,
@@ -746,6 +905,7 @@ final class BarwiseSettingsWindowController: NSObject, NSWindowDelegate {
             visibility: visibility,
             presentation: presentation,
             overlay: overlay,
+            spacing: spacing,
             permissionHealth: permissionHealth,
             loginItemManager: loginItemManager,
             screenProvider: screenProvider,
@@ -1148,17 +1308,17 @@ private struct BarwiseSettingsRootView: View {
                 }
 
                 HStack {
-                    Text("Item Spacing: \(model.barwiseBarConfig.itemSpacingPt) pt")
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Item Spacing")
+                        Text(model.barwiseBarSpacingSummaryLabel)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    Slider(
-                        value: Binding(
-                            get: { Double(model.barwiseBarConfig.itemSpacingPt) },
-                            set: { val in model.updateBarwiseBar { $0.itemSpacingPt = UInt32(val.rounded()) } }
-                        ),
-                        in: 2...24,
-                        step: 2
-                    )
-                    .frame(width: 210)
+                    Button("Customize in Appearance →") {
+                        model.selectedTab = .appearance
+                    }
+                    .font(.caption)
                 }
 
                 HStack {

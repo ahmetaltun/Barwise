@@ -17,6 +17,7 @@ pub mod journal;
 pub mod layout;
 pub mod plist_store;
 pub mod search;
+pub mod spacing;
 pub mod state;
 pub mod theme;
 
@@ -56,7 +57,8 @@ pub use layout::{
     layout_add_separator, layout_clear_display_reveal_mode, layout_remove_separator,
     layout_reset_rules_to_default, layout_set_barwise_bar_order, layout_set_display_reveal_mode,
     layout_set_hotkey, layout_set_section, layout_set_show_while_frontmost,
-    layout_update_barwise_bar, layout_update_empty_space_triggers, layout_update_separator,
+    layout_update_barwise_bar, layout_update_empty_space_triggers, layout_update_menu_bar_spacing,
+    layout_update_separator,
     load_layout_config, min_separator_side_space_pt, save_layout_config, separator_autosave_name,
     separator_barwise_bar_item_id, separator_core_width_pt, separator_display_name,
     separator_short_badge, separator_total_width_pt, solve_midpoint_reorder,
@@ -69,6 +71,16 @@ pub use plist_store::{
     patch_tracked_applications_blob,
 };
 pub use search::{SearchMatch, SearchableItem, fuzzy_search_items};
+pub use spacing::{
+    BarwiseBarSpacingMode, DEFAULT_SYSTEM_SPACING_PT, MAX_MENU_BAR_SPACING_PT,
+    MIN_MENU_BAR_SPACING_PT, MenuBarSpacingConfig, MenuBarSpacingPreset,
+    ResolvedBarwiseBarSpacing, SMALL_SPACING_PT, SPACING_BASELINE_SCHEMA_VERSION, SpacingBaseline,
+    SpacingStatusKind, SpacingStatusSummary, SpacingWritePlan, SystemSpacingSnapshot,
+    TIGHT_CLICK_TARGET_WARNING_THRESHOLD_PT, TINY_SPACING_PT, WIDE_SPACING_PT,
+    capture_spacing_baseline_if_absent, clear_spacing_baseline, compute_spacing_write_plan,
+    default_menu_bar_spacing_config, evaluate_spacing_status, load_spacing_baseline,
+    resolve_barwise_bar_spacing, spacing_config_for_preset, spacing_config_with_custom_values,
+};
 pub use state::{
     EngineEvent, EngineState, FRONTMOST_DWELL_MS, PendingFrontmost, RESYNC_COOLDOWN_MS,
     RevealSource, STALL_CHECK_DELAY_MS, TargetVisibilityDecision, VisibilityReason,

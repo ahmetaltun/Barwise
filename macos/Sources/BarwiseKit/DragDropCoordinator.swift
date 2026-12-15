@@ -402,11 +402,13 @@ public final class DragDropCoordinator {
         }
 
         let barConfig = visibility.config.barwiseBar
+        let resolvedSpacing = visibility.core.resolveBarwiseBarSpacing(config: visibility.config)
         return BarwiseBarLayoutMetrics.inBarDropIndex(
             cursorX: point.x,
             barFrame: barFrame,
             entries: entries,
-            config: barConfig
+            config: barConfig,
+            resolvedSpacing: resolvedSpacing
         )
     }
 

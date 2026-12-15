@@ -26,6 +26,8 @@ public struct DiagnosticReportInput: Sendable {
     public var unifiedLogs: String
     public var logSourceDescription: String
     public var homeDirectoryPath: String
+    public var menuBarSpacingSnapshot: SystemSpacingSnapshot?
+    public var menuBarSpacingStatus: SpacingStatusSummary?
 
     public init(
         appVersion: String,
@@ -51,7 +53,9 @@ public struct DiagnosticReportInput: Sendable {
         recoveryNotice: String?,
         unifiedLogs: String,
         logSourceDescription: String,
-        homeDirectoryPath: String
+        homeDirectoryPath: String,
+        menuBarSpacingSnapshot: SystemSpacingSnapshot? = nil,
+        menuBarSpacingStatus: SpacingStatusSummary? = nil
     ) {
         self.appVersion = appVersion
         self.buildNumber = buildNumber
@@ -77,6 +81,8 @@ public struct DiagnosticReportInput: Sendable {
         self.unifiedLogs = unifiedLogs
         self.logSourceDescription = logSourceDescription
         self.homeDirectoryPath = homeDirectoryPath
+        self.menuBarSpacingSnapshot = menuBarSpacingSnapshot
+        self.menuBarSpacingStatus = menuBarSpacingStatus
     }
 }
 
@@ -159,6 +165,21 @@ public enum DiagnosticReportBuilder {
         lines.append("Menu Bar Styling:     \(input.appearanceConfig.menuBarStylingEnabled ? "Enabled" : "Off") (Theme: \(input.appearanceConfig.activeThemeId), Override: \(input.appearanceConfig.activeStyleOverride != nil ? "Yes" : "No"))")
         lines.append("Custom Themes Saved:  \(input.appearanceConfig.customThemes.count)")
         lines.append("Barwise Bar Theme:    \(input.appearanceConfig.barwiseBarThemeMode == .custom ? "Custom" : "Match Menu Bar")")
+        let spacingCfg = input.layoutConfig.menuBarSpacing
+        lines.append("Menu Bar Spacing:     preset=\(spacingCfg.preset), customSpacing=\(spacingCfg.customSpacingPt)pt, linked=\(spacingCfg.linkSelectionPadding), customPadding=\(spacingCfg.customSelectionPaddingPt)pt")
+        let barSpacing = CoreBridge().resolveBarwiseBarSpacing(config: input.layoutConfig)
+        let barSpacingMode = barSpacing.matchesMenuBar ? "Match Menu Bar" : "Independent (\(barSpacing.activePreset))"
+        lines.append("Barwise Bar Spacing:  \(barSpacingMode), effectiveSpacing=\(barSpacing.effectiveSpacingPt)pt, hoverPadding=\(barSpacing.effectiveHoverPaddingPt)pt")
+        if let spacingSnap = input.menuBarSpacingSnapshot {
+            let chS = spacingSnap.currentHostSpacing.map(String.init) ?? "unset"
+            let chP = spacingSnap.currentHostSelectionPadding.map(String.init) ?? "unset"
+            let ahS = spacingSnap.anyHostSpacing.map(String.init) ?? "unset"
+            let ahP = spacingSnap.anyHostSelectionPadding.map(String.init) ?? "unset"
+            lines.append("Live OS Spacing:      currentHost(spacing=\(chS), padding=\(chP)), anyHost(spacing=\(ahS), padding=\(ahP))")
+        }
+        if let spacingStatus = input.menuBarSpacingStatus {
+            lines.append("Spacing Status:       \(spacingStatus.headline) (matches=\(spacingStatus.matchesDesired), baselineSaved=\(spacingStatus.hasSavedBaseline))")
+        }
         if !input.layoutConfig.rules.isEmpty {
             lines.append("Configured Targets:")
             for rule in input.layoutConfig.rules {
