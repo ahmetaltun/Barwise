@@ -120,9 +120,10 @@ if [[ "$CAPTURE_VISUAL" -eq 1 ]]; then
 fi
 python3 "$SKILL_SCRIPTS/verify_dmg.py" "${VERIFY_ARGS[@]}"
 
-SHA_FILE="$(dirname "$OUTPUT_DMG")/SHA256SUMS.txt"
+OUTPUT_DIR="$(cd "$(dirname "$OUTPUT_DMG")" && pwd)"
+SHA_FILE="$OUTPUT_DIR/SHA256SUMS.txt"
 (
-  cd "$(dirname "$OUTPUT_DMG")"
+  cd "$OUTPUT_DIR"
   shasum -a 256 "$(basename "$OUTPUT_DMG")" > "$SHA_FILE"
 )
 

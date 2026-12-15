@@ -566,4 +566,80 @@ struct Phase3OverlayAndConfigTests {
 
         #expect(overlay.renderPlans[0].isVisible == false)
     }
+
+    @Test("Foreground brightness veil, Barwise Bar custom text color, and Settings search work end-to-end")
+    func foregroundContrastAndBarwiseBarTextColor() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let backend = P3MockVisibilityBackend()
+        let ax = P3MockAccessibilityClient()
+        let screens = P3MockScreenProvider(displays: [mainNotchedDisplay()])
+        let appearanceObs = P3MockAppearanceObserver(darkMode: true)
+        let visibility = VisibilityCoordinator(
+            backend: backend,
+            accessibility: ax,
+            clock: MockClock(),
+            configPath: dir.appendingPathComponent("layout-state.json").path,
+            journalPath: dir.appendingPathComponent("recovery-journal.json").path
+        )
+        let overlay = OverlayCoordinator(
+            visibility: visibility,
+            accessibility: ax,
+            screens: screens,
+            appearanceObserver: appearanceObs,
+            appearancePath: dir.appendingPathComponent("appearance-state.json").path
+        )
+
+        visibility.start()
+        overlay.start()
+        try overlay.selectTheme(id: "builtin-notch-stealth-black")
+
+        // Default 100% contrast => 0.0 veil opacity and full 21:1 WCAG AAA contrast.
+        #expect(abs(overlay.activeMenuBarStyle.foregroundContrast - 1.0) < 1e-6)
+        #expect(overlay.core.foregroundVeilOpacity(overlay.activeMenuBarStyle.foregroundContrast) == 0.0)
+        #expect(overlay.activeContrast.contrastRatio > 20.5)
+
+        // Live preview dimming to 70% updates both overlay plan and MatchMenuBar floating bar immediately.
+        var dimmed = overlay.activeMenuBarStyle
+        dimmed.foregroundContrast = 0.70
+        overlay.setLiveMenuBarStylePreview(darkMode: true, style: dimmed)
+        #expect(abs(overlay.activeMenuBarStyle.foregroundContrast - 0.70) < 1e-6)
+        #expect(abs(overlay.core.foregroundVeilOpacity(overlay.activeMenuBarStyle.foregroundContrast) - 0.30) < 1e-6)
+        #expect(overlay.activeContrast.rating == .aaa)
+        #expect(overlay.activeContrast.contrastRatio < 12.0)
+        #expect(abs(overlay.resolvedBarwiseBarStyle.style.foregroundContrast - 0.70) < 1e-6)
+        #expect(abs(overlay.resolvedBarwiseBarStyle.style.iconOpacity - 0.70) < 1e-6)
+
+        // Commit dimmed style and verify persistence across coordinator restart.
+        try overlay.updateActiveStyle(forDarkMode: true, style: dimmed)
+        var customBar = overlay.config.customBarwiseBarTheme
+        customBar.dark.fill = .solidColor(color: RgbaColor(r: 0.0, g: 0.0, b: 0.0, a: 1.0))
+        customBar.dark.textColor = RgbaColor(r: 0.76, g: 0.78, b: 0.82, a: 1.0)
+        customBar.dark.foregroundContrast = 0.85
+        customBar.dark.iconOpacity = 0.75
+        try overlay.updateBarwiseBarTheme(mode: .custom, customTheme: customBar)
+
+        let eval = overlay.core.evaluateBarwiseBarContrast(style: customBar.dark, isDarkMode: true)
+        #expect(eval.rating == .aaa)
+        #expect(abs(overlay.resolvedBarwiseBarStyle.style.iconOpacity - 0.75) < 1e-6)
+        #expect(abs(overlay.resolvedBarwiseBarStyle.resolvedForegroundColor.r - 0.76) < 1e-6)
+        #expect(abs(overlay.resolvedBarwiseBarStyle.resolvedForegroundColor.a - 0.85) < 1e-6)
+
+        let reloaded = OverlayCoordinator(
+            visibility: visibility,
+            accessibility: ax,
+            screens: screens,
+            appearanceObserver: appearanceObs,
+            appearancePath: dir.appendingPathComponent("appearance-state.json").path
+        )
+        reloaded.start()
+        #expect(abs(reloaded.activeMenuBarStyle.foregroundContrast - 0.70) < 1e-6)
+        #expect(reloaded.resolvedBarwiseBarStyle.style.textColor == customBar.dark.textColor)
+        #expect(abs(reloaded.resolvedBarwiseBarStyle.style.iconOpacity - 0.75) < 1e-6)
+
+        // Settings search discovers both controls cleanly.
+        #expect(SettingsSearchCatalog.search("text color").contains { $0.id == "bar.theme" })
+        #expect(SettingsSearchCatalog.search("brightness").contains { $0.id == "appearance.editor" })
+    }
 }

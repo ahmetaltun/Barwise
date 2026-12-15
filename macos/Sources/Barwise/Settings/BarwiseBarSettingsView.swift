@@ -207,7 +207,7 @@ struct BarwiseBarSettingsView: View {
                 .pickerStyle(.segmented)
 
                 if model.appearanceConfig.barwiseBarThemeMode == .matchMenuBar {
-                    Text("Inherits the active Menu Bar Appearance fill, border, and Light/Dark style while keeping its floating rounded shape. Falls back to native macOS Liquid Glass when Menu Bar Styling is Off.")
+                    Text("Inherits the active Menu Bar Appearance fill, border, foreground brightness, and Light/Dark style while keeping its floating rounded shape. Falls back to native macOS Liquid Glass when Menu Bar Styling is Off.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -247,6 +247,34 @@ struct BarwiseBarSettingsView: View {
         let previewDark = model.appearanceConfig.barwiseBarThemeMode == .custom
             ? editingBarDarkMode
             : model.isSystemDarkMode
+        let previewResolvedBar: ResolvedBarwiseBarStyle = {
+            if model.appearanceConfig.barwiseBarThemeMode == .custom {
+                var cfg = model.appearanceConfig
+                if editingBarDarkMode {
+                    cfg.customBarwiseBarTheme.dark = editedBarStyle
+                } else {
+                    cfg.customBarwiseBarTheme.light = editedBarStyle
+                }
+                return model.coreBridge.resolveActiveBarwiseBarStyle(config: cfg, isDarkMode: editingBarDarkMode)
+            }
+            return model.coreBridge.resolveActiveBarwiseBarStyle(
+                config: model.appearanceConfig,
+                isDarkMode: previewDark
+            )
+        }()
+        let previewFgColor: Color = previewResolvedBar.useNativeLiquidGlass
+            ? (previewDark ? Color.white.opacity(0.92) : Color.black.opacity(0.86))
+            : previewResolvedBar.resolvedForegroundColor.swiftUIColor
+        let previewIconTint: Color = {
+            if previewResolvedBar.useNativeLiquidGlass {
+                return previewFgColor
+            }
+            let fg = previewResolvedBar.resolvedForegroundColor
+            return Color(.sRGB, red: fg.r, green: fg.g, blue: fg.b, opacity: 1.0)
+        }()
+        let previewIconOpacity: Double = previewResolvedBar.useNativeLiquidGlass
+            ? 1.0
+            : previewResolvedBar.style.iconOpacity
 
         let sampleItems: [(symbol: String, name: String)] = [
             ("wifi", "Wi-Fi"),
@@ -270,22 +298,24 @@ struct BarwiseBarSettingsView: View {
                     VStack(spacing: 3) {
                         Image(systemName: sample.symbol)
                             .font(.system(size: max(11, iconSize * 0.62), weight: .medium))
+                            .foregroundStyle(previewIconTint)
+                            .opacity(previewIconOpacity)
                             .frame(width: iconSize, height: iconSize)
                         if showLabels {
                             Text(sample.name)
                                 .font(.system(size: 9))
+                                .foregroundStyle(previewFgColor)
                                 .lineLimit(1)
                         }
                     }
-                    .foregroundStyle(previewDark ? Color.white.opacity(0.92) : Color.black.opacity(0.86))
                     .frame(width: (showLabels ? max(62, iconSize + 36) : iconSize) + spacingPt)
                 }
             }
             .padding(.horizontal, hPad)
             .padding(.vertical, vPad)
             .background {
-                if model.appearanceConfig.barwiseBarThemeMode == .custom {
-                    let s = editedBarStyle
+                if !previewResolvedBar.useNativeLiquidGlass {
+                    let s = previewResolvedBar.style
                     MenuBarPillSurface(
                         fill: s.fill,
                         shape: .rounded,
@@ -394,6 +424,93 @@ struct BarwiseBarSettingsView: View {
                     supportsOpacity: true
                 )
             }
+
+            Divider()
+                .padding(.vertical, 2)
+
+            Toggle(
+                "Custom Text & Symbol Color",
+                isOn: Binding(
+                    get: { style.textColor != nil },
+                    set: { enabled in
+                        let defaultColor = editingBarDarkMode
+                            ? RgbaColor(r: 0.75, g: 0.77, b: 0.80, a: 1.0)
+                            : RgbaColor(r: 0.21, g: 0.23, b: 0.26, a: 1.0)
+                        commitCustomBarStyle { s in
+                            s.textColor = enabled ? (s.textColor ?? defaultColor) : nil
+                        }
+                    }
+                )
+            )
+
+            if let textColor = style.textColor {
+                ColorPicker(
+                    "Text & Symbol Color",
+                    selection: Binding(
+                        get: { textColor.swiftUIColor },
+                        set: { color in
+                            var rgba = RgbaColor(swiftUIColor: color)
+                            rgba.a = 1.0
+                            commitCustomBarStyle { $0.textColor = rgba }
+                        }
+                    ),
+                    supportsOpacity: false
+                )
+            }
+
+            DebouncedSliderRow(
+                title: "Text & Separator Brightness",
+                value: style.foregroundContrast,
+                range: 0.45...1.0,
+                step: 0.05,
+                valueText: { "\(Int(($0 * 100).rounded()))%" },
+                onLiveChange: { v in previewCustomBarStyle { $0.foregroundContrast = v } },
+                onCommit: { v in commitCustomBarStyle { $0.foregroundContrast = v } }
+            )
+
+            DebouncedSliderRow(
+                title: "Icon Brightness",
+                value: style.iconOpacity,
+                range: 0.45...1.0,
+                step: 0.05,
+                valueText: { "\(Int(($0 * 100).rounded()))%" },
+                onLiveChange: { v in previewCustomBarStyle { $0.iconOpacity = v } },
+                onCommit: { v in commitCustomBarStyle { $0.iconOpacity = v } }
+            )
+
+            barContrastBadge(
+                model.coreBridge.evaluateBarwiseBarContrast(style: style, isDarkMode: editingBarDarkMode)
+            )
+        }
+    }
+
+    private func barContrastBadge(_ evaluation: ContrastEvaluation) -> some View {
+        let color: Color
+        let label: String
+        switch evaluation.rating {
+        case .aaa:
+            color = .green
+            label = "WCAG AAA"
+        case .aa:
+            color = .blue
+            label = "WCAG AA"
+        case .lowContrast:
+            color = .orange
+            label = "Low Contrast"
+        }
+
+        return HStack(spacing: 6) {
+            Text(label)
+                .font(.caption2.bold())
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(color.opacity(0.18), in: Capsule())
+                .foregroundStyle(color)
+            Text(evaluation.advisory)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .lineLimit(2)
         }
     }
 

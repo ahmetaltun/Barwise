@@ -175,9 +175,9 @@ public enum SettingsSearchCatalog {
         SettingsSearchItem(
             id: "bar.theme",
             pane: .barwiseBar,
-            title: "Barwise Bar Surface Theme",
-            subtitle: "Match Menu Bar or customize independent Liquid Glass, Solid, or Gradient style",
-            keywords: ["bar theme", "liquid glass", "border", "corner radius", "dark mode", "light mode"]
+            title: "Barwise Bar Surface, Text Color & Brightness",
+            subtitle: "Match Menu Bar or customize fill, custom text/symbol color, and icon brightness",
+            keywords: ["bar theme", "liquid glass", "border", "corner radius", "dark mode", "light mode", "text color", "brightness", "dim", "dimming", "contrast", "icon brightness", "foreground"]
         ),
 
         // Appearance
@@ -192,8 +192,8 @@ public enum SettingsSearchCatalog {
             id: "appearance.editor",
             pane: .appearance,
             title: "Light & Dark Menu Bar Style Studio",
-            subtitle: "Shape, fill material, opacity, tint, border, shadow, and WCAG contrast",
-            keywords: ["light mode", "dark mode", "color", "tint", "opacity", "shadow", "border", "wcag", "contrast", "rounded", "full width"]
+            subtitle: "Shape, fill material, foreground brightness, tint, border, shadow, and WCAG contrast",
+            keywords: ["light mode", "dark mode", "color", "tint", "opacity", "shadow", "border", "wcag", "contrast", "rounded", "full width", "brightness", "dim", "dimming", "glare", "foreground", "text"]
         ),
         SettingsSearchItem(
             id: "appearance.spacing",

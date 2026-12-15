@@ -129,8 +129,13 @@ jobs:
           CERT_PATH="$RUNNER_TEMP/developer-id.p12"
           G2_CA_PATH="$RUNNER_TEMP/DeveloperIDG2CA.cer"
 
+          # Strip accidental CR/LF from spreadsheet/textarea copy-paste
+          CERT_PASS="$(printf '%s' "$APPLE_CERTIFICATE_PASSWORD" | tr -d '\r\n')"
+          SIGN_ID="$(printf '%s' "$APPLE_SIGNING_IDENTITY" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+
           umask 077
           printf '%s' "$APPLE_CERTIFICATE" | tr -d '\r\n ' | base64 --decode > "$CERT_PATH"
+          echo "Decoded certificate size: $(wc -c < "$CERT_PATH" | tr -d ' ') bytes"
 
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
@@ -143,7 +148,7 @@ jobs:
           fi
 
           security import "$CERT_PATH" \
-            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -P "$CERT_PASS" \
             -A -t cert -f pkcs12 \
             -k "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
@@ -153,16 +158,20 @@ jobs:
 
           echo "Available valid codesigning identities:"
           security find-identity -v -p codesigning
-          if ! security find-identity -v -p codesigning | grep -Fq "\"$APPLE_SIGNING_IDENTITY\""; then
-            echo "Error: Expected signing identity '$APPLE_SIGNING_IDENTITY' not found as valid after import." >&2
+          if ! security find-identity -v -p codesigning | grep -Fq "\"$SIGN_ID\""; then
+            echo "Error: Expected signing identity '$SIGN_ID' not found as valid after import." >&2
             echo "Verify APPLE_CERTIFICATE is a base64-encoded .p12 containing BOTH the Developer ID Application cert and private key." >&2
             exit 1
           fi
 
       - name: Build and Developer ID sign Barwise.app
+        shell: bash
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: ./scripts/bundle-app.sh --release --distribution
+        run: |
+          set -euo pipefail
+          export APPLE_SIGNING_IDENTITY="$(printf '%s' "$APPLE_SIGNING_IDENTITY" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          ./scripts/bundle-app.sh --release --distribution
 
       - name: Notarize and staple Barwise.app
         shell: bash
@@ -172,6 +181,9 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          export APPLE_ID="$(printf '%s' "$APPLE_ID" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          export APPLE_PASSWORD="$(printf '%s' "$APPLE_PASSWORD" | tr -d '\r\n')"
+          export APPLE_TEAM_ID="$(printf '%s' "$APPLE_TEAM_ID" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
           APP_ZIP="$RUNNER_TEMP/Barwise-app-notarize.zip"
           ditto -c -k --keepParent build/Barwise.app "$APP_ZIP"
           ./scripts/notarize-and-staple.sh "$APP_ZIP" build/Barwise.app
@@ -188,6 +200,10 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
+          export APPLE_SIGNING_IDENTITY="$(printf '%s' "$APPLE_SIGNING_IDENTITY" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          export APPLE_ID="$(printf '%s' "$APPLE_ID" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          export APPLE_PASSWORD="$(printf '%s' "$APPLE_PASSWORD" | tr -d '\r\n')"
+          export APPLE_TEAM_ID="$(printf '%s' "$APPLE_TEAM_ID" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
           DMG_PATH="dist/Barwise-${VERSION}-arm64.dmg"
           ./scripts/package-dmg.sh \
             --app build/Barwise.app \
@@ -234,7 +250,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --tag "$TAG" \
             --changelog CHANGELOG.md \
-            "${PREV_ARGS[@]}" \
+            ${PREV_ARGS[@]+"${PREV_ARGS[@]}"} \
             --output dist/appcast.xml
 
           rm -f "$PREV_APPCAST"

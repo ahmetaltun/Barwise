@@ -277,6 +277,22 @@ struct AppearanceSettingsView: View {
 
                     fillDetailControls(fill: editedStyle.fill)
 
+                    DebouncedSliderRow(
+                        title: "Foreground Brightness",
+                        value: editedStyle.foregroundContrast,
+                        range: 0.45...1.0,
+                        step: 0.05,
+                        valueText: { "\(Int(($0 * 100).rounded()))%" },
+                        onLiveChange: { v in previewEditedStyle { $0.foregroundContrast = v } },
+                        onCommit: { v in commitEditedStyle { $0.foregroundContrast = v } }
+                    )
+
+                    Text("Softens bright white or dark system menu bar text with a click-through overlay veil (cleanest on Solid and Gradient fills).")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .lineLimit(2)
+
                     if editedStyle.shape != .fullWidth {
                         DebouncedSliderRow(
                             title: "Corner Radius",
@@ -582,7 +598,10 @@ struct AppearanceSettingsView: View {
     }
 
     private func liveMenuBarPreview(style: MenuBarStyle, darkMode: Bool) -> some View {
-        let fg: Color = (darkMode || model.relativeLuminance(style) < 0.35) ? .white : .black
+        let fg: Color = model.coreBridge
+            .evaluateMenuBarContrast(style: style, isDarkMode: darkMode)
+            .assumedForeground
+            .swiftUIColor
         return ZStack {
             LinearGradient(
                 colors: darkMode
