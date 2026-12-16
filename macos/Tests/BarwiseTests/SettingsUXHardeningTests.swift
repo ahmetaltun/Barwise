@@ -454,12 +454,20 @@ struct SettingsUXHardeningTests {
         var emittedRequests: [EmptySpaceContextMenuRequest] = []
         hoverClick.onRequestContextMenu = { emittedRequests.append($0) }
 
-        let rightClickAtPriorAnchor = GlobalPointerEvent(
+        let rightDownAtPriorAnchor = GlobalPointerEvent(
             kind: .rightMouseDown,
             location: BarwisePoint(x: 1190, y: 15)
         )
-        let handled = hoverClick.handlePointerEvent(rightClickAtPriorAnchor)
-        #expect(handled == true)
+        let handledDown = hoverClick.handlePointerEvent(rightDownAtPriorAnchor)
+        #expect(handledDown == true)
+        #expect(emittedRequests.isEmpty)
+
+        let rightUpAtPriorAnchor = GlobalPointerEvent(
+            kind: .rightMouseUp,
+            location: BarwisePoint(x: 1190, y: 15)
+        )
+        let handledUp = hoverClick.handlePointerEvent(rightUpAtPriorAnchor)
+        #expect(handledUp == true)
         #expect(emittedRequests.count == 1)
         #expect(emittedRequests.first?.clickLocation == BarwisePoint(x: 1190, y: 15))
 
@@ -473,5 +481,155 @@ struct SettingsUXHardeningTests {
         let frame = secondaryBar.computePanelFrame(forItemCount: 3)
         #expect(frame.x >= 8.0)
         #expect(frame.x + frame.width <= 1512.0 - 8.0 + 0.01)
+    }
+
+    @Test("LayoutBoardModel merges live AX apps, running MenuBar slots, and Battery system control")
+    func layoutBoardMergesLiveAXAndBatteryControl() {
+        let core = CoreBridge()
+        let config = core.defaultLayoutConfig()
+        let axItems = [
+            AXMenuBarItemInfo(
+                bundleID: "com.tunabellysoftware.tgpro",
+                pid: 3163,
+                title: nil,
+                itemIndex: 0,
+                helpText: "Performance Core 1: 60°C",
+                liveText: "60°C",
+                frame: BarwiseRect(x: 1232, y: 4, width: 43, height: 24),
+                isVisibleOnBar: true
+            ),
+            AXMenuBarItemInfo(
+                bundleID: "com.apple.MenuBarAgent",
+                pid: 58550,
+                frame: BarwiseRect(x: 1290, y: 0, width: 26, height: 33),
+                isVisibleOnBar: true
+            ),
+        ]
+        let positions = [
+            PositionEntry(key: "status:eu.exelban.Stats::Network_speed", position: 320.0),
+            PositionEntry(key: "status:eu.exelban.Stats::Disk_speed", position: 380.0),
+            PositionEntry(key: "module:Battery", position: 210.0),
+            PositionEntry(key: "module:Clock", position: 0.0),
+        ]
+
+        let board = LayoutBoardModel.build(
+            discoveredApps: [],
+            systemControls: core.allSystemControls(),
+            preferredPositions: positions,
+            config: config,
+            core: core,
+            axExtraItems: axItems,
+            runningAppBundleIDs: ["eu.exelban.Stats", "com.tunabellysoftware.tgpro"]
+        )
+
+        #expect(board.visible.contains(where: { $0.bundleID == "com.tunabellysoftware.tgpro" }))
+        #expect(board.visible.contains(where: { $0.bundleID == "eu.exelban.Stats" }))
+        #expect(!board.visible.contains(where: { $0.bundleID == "com.apple.MenuBarAgent" }))
+        #expect(board.visible.contains(where: { $0.target == .systemControl(control: .battery) }))
+        let statsChip = board.visible.first(where: { $0.bundleID == "eu.exelban.Stats" })
+        #expect(statsChip?.slotCount == 2)
+    }
+
+    @Test("BarwiseBarLayoutMetrics widens tiles for captured widgets and live AX metrics")
+    func barwiseBarMetricsSupportsWideWidgetsAndLiveText() {
+        let cfg = CoreBridge().defaultBarwiseBarConfig()
+        let plainItem = BarwiseBarItem(
+            id: "app:com.example.plain::0",
+            target: .app(id: "com.example.plain"),
+            title: "Plain",
+            subtitle: "com.example.plain",
+            section: .hidden
+        )
+        let liveMetricItem = BarwiseBarItem(
+            id: "app:com.tunabellysoftware.tgpro::0",
+            target: .app(id: "com.tunabellysoftware.tgpro"),
+            title: "TG Pro",
+            subtitle: "com.tunabellysoftware.tgpro",
+            section: .hidden,
+            liveText: "60°C"
+        )
+        let plainW = BarwiseBarLayoutMetrics.tileWidth(for: plainItem, config: cfg)
+        let capturedWideW = BarwiseBarLayoutMetrics.tileWidth(
+            for: plainItem,
+            config: cfg,
+            capturedContentWidthPt: 55.0
+        )
+        let liveMetricW = BarwiseBarLayoutMetrics.tileWidth(for: liveMetricItem, config: cfg)
+
+        #expect(capturedWideW > plainW + 20.0)
+        #expect(liveMetricW > plainW + 15.0)
+    }
+
+    @Test("Barwise Bar in At Cursor mode locks initial cursor X while open and resets after close")
+    @MainActor
+    func atCursorLocksInitialPositionWhileOpen() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("barwise-atcursor-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        final class MutableCursorScreenProvider: ScreenProviding, @unchecked Sendable {
+            var mouseLocation: BarwisePoint = BarwisePoint(x: 420, y: 15)
+            func activeDisplayGeometry() -> DisplayMenuBarGeometry {
+                DisplayMenuBarGeometry(
+                    displayId: "main",
+                    screenBounds: BarwiseRect(x: 0, y: 0, width: 1512, height: 982),
+                    menuBarHeight: 33,
+                    notchRect: nil,
+                    isFullscreenHidden: false
+                )
+            }
+            func displayGeometry(containing point: BarwisePoint) -> DisplayMenuBarGeometry {
+                activeDisplayGeometry()
+            }
+            func allDisplayGeometries() -> [DisplayMenuBarGeometry] {
+                [activeDisplayGeometry()]
+            }
+            func anchorStatusItemFrame() -> BarwiseRect? { nil }
+            func currentMouseLocation() -> BarwisePoint { mouseLocation }
+        }
+
+        let visibility = VisibilityCoordinator(
+            backend: SettingsNoopVisibilityBackend(),
+            accessibility: SettingsNoopAccessibility(),
+            clock: MockClock(),
+            configPath: dir.appendingPathComponent("layout.json").path,
+            journalPath: dir.appendingPathComponent("journal.json").path
+        )
+        visibility.start()
+        var barCfg = visibility.config.barwiseBar
+        barCfg.position = BarwiseBarPosition.atCursor
+        try visibility.updateBarwiseBarConfig(barCfg)
+
+        let screens = MutableCursorScreenProvider()
+        let coordinator = SecondaryBarCoordinator(
+            visibility: visibility,
+            accessibility: SettingsNoopAccessibility(),
+            screens: screens,
+            clock: MockClock()
+        )
+
+        // Open at x = 420
+        screens.mouseLocation = BarwisePoint(x: 420, y: 15)
+        visibility.dispatch(.clickReveal(includeAlwaysHidden: false))
+        coordinator.syncFromVisibility()
+        let initialFrame = try #require(coordinator.panelFrame)
+
+        // Move mouse across the screen to x = 1100 and re-sync (simulating 1.5s live refresh).
+        // The floating bar MUST NOT follow/chase the cursor while already open.
+        screens.mouseLocation = BarwisePoint(x: 1100, y: 200)
+        coordinator.syncFromVisibility()
+        let afterMoveFrame = try #require(coordinator.panelFrame)
+        #expect(abs(afterMoveFrame.x - initialFrame.x) < 0.01)
+
+        // Close and reopen at x = 1100 -> NOW it opens cleanly at the new cursor position.
+        visibility.dispatch(.conceal)
+        coordinator.syncFromVisibility()
+        #expect(!coordinator.isPanelVisible)
+
+        visibility.dispatch(.clickReveal(includeAlwaysHidden: false))
+        coordinator.syncFromVisibility()
+        let reopenedFrame = try #require(coordinator.panelFrame)
+        #expect(reopenedFrame.x > initialFrame.x + 300.0)
     }
 }

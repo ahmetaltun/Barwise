@@ -11,8 +11,6 @@ import SwiftUI
 struct VisualLayoutEditorView: View {
     @ObservedObject var model: BarwiseSettingsModel
 
-    @State private var searchQuery: String = ""
-    @State private var filterKind: LayoutBoardFilterKind = .all
     @State private var showFineTuneSlots: Bool = false
     @State private var targetedSection: MenuBarSection?
     @State private var targetedReorderChipID: String?
@@ -20,24 +18,11 @@ struct VisualLayoutEditorView: View {
     @State private var confirmResetLayout: Bool = false
 
     private var isFiltered: Bool {
-        !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || filterKind != .all
-    }
-
-    private var board: LayoutBoardSnapshot {
-        LayoutBoardModel.build(
-            discoveredApps: model.discoveredApps,
-            systemControls: model.systemControls,
-            preferredPositions: model.preferredPositions,
-            config: model.currentLayoutConfig,
-            core: model.coreBridge,
-            searchQuery: searchQuery,
-            filterKind: filterKind,
-            appDisplayNameProvider: { AppMetadataResolver.displayName(forAppID: $0) }
-        )
+        !model.layoutSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.layoutFilterKind != .all
     }
 
     var body: some View {
-        let currentBoard = board
+        let currentBoard = model.layoutBoard
 
         VStack(spacing: 0) {
             topToolbar
@@ -74,8 +59,8 @@ struct VisualLayoutEditorView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Button("Clear Search & Filter") {
-                                searchQuery = ""
-                                filterKind = .all
+                                model.layoutSearchQuery = ""
+                                model.layoutFilterKind = .all
                             }
                             .controlSize(.small)
                         }
@@ -92,8 +77,8 @@ struct VisualLayoutEditorView: View {
                                     .foregroundStyle(.secondary)
                                 Spacer()
                                 Button("Clear Filter") {
-                                    searchQuery = ""
-                                    filterKind = .all
+                                    model.layoutSearchQuery = ""
+                                    model.layoutFilterKind = .all
                                 }
                                 .controlSize(.small)
                             }
@@ -167,11 +152,11 @@ struct VisualLayoutEditorView: View {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                TextField("Filter apps, bundle IDs, or system controls...", text: $searchQuery)
+                TextField("Filter apps, bundle IDs, or system controls...", text: $model.layoutSearchQuery)
                     .textFieldStyle(.plain)
-                if !searchQuery.isEmpty {
+                if !model.layoutSearchQuery.isEmpty {
                     Button {
-                        searchQuery = ""
+                        model.layoutSearchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
@@ -183,7 +168,7 @@ struct VisualLayoutEditorView: View {
             .padding(.vertical, 5)
             .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-            Picker("", selection: $filterKind) {
+            Picker("", selection: $model.layoutFilterKind) {
                 ForEach(LayoutBoardFilterKind.allCases) { kind in
                     Text(kind.title).tag(kind)
                 }

@@ -16,6 +16,8 @@ public final class SearchCoordinator {
     public private(set) var lastErrorMessage: String?
 
     public var onStateChanged: (() -> Void)?
+    /// Optional provider returning currently running app bundle IDs so quit apps are omitted from Quick Search.
+    public var runningBundleIDsProvider: (() -> Set<String>)?
 
     private var catalogByID: [String: BarwiseBarItem] = [:]
     private var searchableItems: [SearchableItem] = []
@@ -117,7 +119,8 @@ public final class SearchCoordinator {
         let allItems = BarwiseItemCatalog.buildAllItems(
             visibility: visibility,
             accessibility: accessibility,
-            appDisplayName: appDisplayNameProvider
+            appDisplayName: appDisplayNameProvider,
+            runningBundleIDs: runningBundleIDsProvider?()
         )
         catalogByID = Dictionary(
             allItems.map { ($0.id, $0) },

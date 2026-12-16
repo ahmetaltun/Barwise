@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let loginItemManager = SystemLoginItemManager()
     private let onboardingStore = UserDefaultsOnboardingStore()
     private let powerSessionObserver = SystemPowerSessionObserver()
+    private let menuBarImageCapture = MenuBarImageCaptureService()
 
     private let plistProbeController = PlistProbeController()
     private let overlayProbeController = OverlayProbeController()
@@ -48,10 +49,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var lastStatusIconKey: String = ""
     private var wasHoveringAnchorIcon = false
+    private var wasSecondaryBarVisible = false
     private var wasSearchPaletteVisible = false
+    private var previousFrontmostBundleID: String?
     private var isPresentingEmptySpaceMenu = false
+    private var emptySpaceMenuAnchorPanel: NSPanel?
+    private var workspaceLifecycleObservers: [NSObjectProtocol] = []
     private var hasPerformedCleanShutdown = false
     private var wakeRecoveryTask: Task<Void, Never>?
+    private var startupCaptureTask: Task<Void, Never>?
+    private var liveVisualRefreshTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installStandardMainMenu()
@@ -153,7 +160,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             coordinator: secondaryBar,
             invocation: invocation,
             visibility: visibility,
-            dragDrop: dragDrop
+            dragDrop: dragDrop,
+            imageCapture: menuBarImageCapture
         )
         let dragOverlay = DragDropOverlayController(
             coordinator: dragDrop,
@@ -218,20 +226,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Wire reactive bridges cleanly
+        secondaryBar.itemContentWidthProvider = { [weak self] item in
+            guard let self, let iconSize = self.visibilityCoordinator?.config.barwiseBar.iconSizePt else {
+                return nil
+            }
+            return self.menuBarImageCapture.displayWidthPt(for: item, iconSizePt: iconSize)
+        }
+        secondaryBar.runningBundleIDsProvider = {
+            Self.currentRunningBundleIDs()
+        }
+        search.runningBundleIDsProvider = {
+            Self.currentRunningBundleIDs()
+        }
+        menuBarImageCapture.onVisualsUpdated = { [weak self] in
+            guard let self else { return }
+            if self.secondaryBarCoordinator?.isPanelVisible == true {
+                self.secondaryBarCoordinator?.syncFromVisibility()
+            }
+        }
+        settingsWindow.onVisibilityChanged = { [weak self] isOpening in
+            if isOpening {
+                self?.syncActivationPolicy(expectingVisibleWindow: true)
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncActivationPolicy(expectingVisibleWindow: false)
+                }
+            }
+        }
+        onboardingWindow.onVisibilityChanged = { [weak self] isOpening in
+            if isOpening {
+                self?.syncActivationPolicy(expectingVisibleWindow: true)
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.syncActivationPolicy(expectingVisibleWindow: false)
+                }
+            }
+        }
         secondaryBar.onPresentationChanged = { [weak self] in
-            self?.secondaryBarPanelController?.syncPanel()
-            self?.syncGlobalEventTapDemand()
-            self?.syncEscapeDismissHotkey()
+            guard let self else { return }
+            let nowVisible = self.secondaryBarCoordinator?.isPanelVisible == true
+            if nowVisible {
+                self.cancelStartupCaptureIfActive()
+            }
+            self.secondaryBarPanelController?.syncPanel()
+            self.syncGlobalEventTapDemand()
+            self.syncEscapeDismissHotkey()
+            if nowVisible && !self.wasSecondaryBarVisible {
+                self.startOpenBarFreshnessRefreshLoop()
+            } else if !nowVisible && self.wasSecondaryBarVisible {
+                self.cancelLiveVisualRefreshIfActive()
+            }
+            self.wasSecondaryBarVisible = nowVisible
         }
         secondaryBar.onSettingsPreviewPinnedChanged = { [weak self] pinned in
             self?.settingsWindowController?.model.syncBarwiseBarPreviewPinned(pinned)
         }
-        invocation.onPresentMirroredMenu = { [weak barPanel] barItem, entries, anchorPoint in
+        invocation.onPresentMirroredMenu = { [weak self, weak barPanel] barItem, entries, anchorPoint in
+            self?.cancelLiveVisualRefreshIfActive()
             barPanel?.presentMirroredMenu(for: barItem, entries: entries, at: anchorPoint)
         }
         let invocationLogger = Logger(subsystem: "com.barwise.app", category: "invocation")
         invocation.onDiagnosticLog = { message in
             invocationLogger.info("\(message, privacy: .public)")
+        }
+        invocation.onBeforeTransientClick = { [weak self] barItem, axItem in
+            guard let self else { return }
+            self.cancelLiveVisualRefreshIfActive()
+            await self.captureAuthoritativeMenuBarAgentItem(barItem: barItem, axItem: axItem)
+        }
+        invocation.onBeforeTransientRehide = { [weak self] barItem, axItem in
+            guard let self else { return }
+            await self.captureAuthoritativeMenuBarAgentItem(barItem: barItem, axItem: axItem)
+        }
+        invocation.onAfterMirroredMenuAction = { [weak self] barItem in
+            guard let self, case .app = barItem.target else { return }
+            self.scheduleTargetedHiddenAppRefresh(for: barItem.target, delayMs: 280)
         }
         hoverClick.isPointerOverBarwiseBar = { [weak barPanel, weak screens] in
             guard let barPanel, let screens else { return false }
@@ -239,6 +308,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         hoverClick.onRequestContextMenu = { [weak self] request in
             self?.presentManagementMenuAtEmptySpace(request)
+        }
+        hoverClick.onCancelActiveTransientReveal = { [weak self] in
+            self?.itemInvocationCoordinator?.cancelActiveTransientReveal()
         }
         dragDrop.barwiseBarFrameProvider = { [weak barPanel] in
             barPanel?.currentTopLeftFrame
@@ -299,6 +371,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         settingsWindow.model.onSetBarwiseBarPreviewPinned = { [weak self] pinned in
             self?.secondaryBarCoordinator?.setSettingsPreviewPinned(pinned)
+        }
+        settingsWindow.model.onRequestScreenRecording = { [weak self] in
+            guard let self else { return false }
+            let granted = self.menuBarImageCapture.requestScreenRecordingAccess()
+            if granted {
+                self.captureVisibleMenuBarItems(force: true)
+            } else {
+                SystemSettingsOpener.openScreenRecordingSettings()
+            }
+            return granted
+        }
+        settingsWindow.model.onCaptureVisibleWidgetsNow = { [weak self] onResult in
+            guard let self else {
+                onResult(0)
+                return
+            }
+            self.menuBarImageCapture.clearEmptyProbeCooldowns()
+            self.captureVisibleMenuBarItems(force: true) { visibleCount in
+                onResult(visibleCount)
+                self.refreshAllHiddenAppVisualsInBackground(staleThresholdSeconds: 0)
+            }
+        }
+        settingsWindow.model.onCaptureBeforeHide = { [weak self] proceed in
+            guard let self else {
+                proceed()
+                return
+            }
+            self.captureVisibleMenuBarItems(force: true) { _ in
+                proceed()
+            }
         }
         hotkeyManager.setOnRegistrationStatusChanged { [weak self] statuses in
             Task { @MainActor [weak self] in
@@ -390,8 +492,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         spacing.onStateChanged = { [weak self] in
             self?.settingsWindowController?.scheduleSyncFromCoordinators(refreshSystemHealth: false)
         }
-        frontmost.onFrontmostAppChanged = { [weak self] _ in
+        frontmost.onFrontmostAppChanged = { [weak self] newBundleID in
             guard let self else { return }
+            let departedBundleID = self.previousFrontmostBundleID
+            self.previousFrontmostBundleID = newBundleID
+            if let departed = departedBundleID,
+               departed != newBundleID,
+               departed != "com.barwise.app",
+               let visibility = self.visibilityCoordinator,
+               visibility.effectiveSection(for: .app(id: departed)) != .visible
+            {
+                // User just switched away from a hidden app's main/settings window (e.g., Windscribe,
+                // AlDente, Stats, Amphetamine) — silently refresh its menu bar icon/widget!
+                self.scheduleTargetedHiddenAppRefresh(for: .app(id: departed), delayMs: 260)
+            }
             var needsAXRefresh = false
             if self.overlayCoordinator?.config.menuBarStylingEnabled == true {
                 // Re-evaluate full-screen space state and refresh AX menu frames for Split Pills.
@@ -418,11 +532,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.hoverClickController?.rebuildBoundsCache()
                 self.dragDropCoordinator?.rebuildVisibleItemCache()
+                self.captureVisibleMenuBarItems(force: false)
                 if self.secondaryBarCoordinator?.isPanelVisible == true {
                     self.secondaryBarCoordinator?.syncFromVisibility()
                 }
                 if self.searchCoordinator?.isVisible == true {
                     self.searchCoordinator?.rebuildIndexAndSearch()
+                }
+                if self.settingsWindowController?.isVisible == true {
+                    self.settingsWindowController?.scheduleSyncFromCoordinators(refreshSystemHealth: false)
                 }
                 if self.overlayCoordinator?.config.menuBarStylingEnabled == true,
                    self.overlayCoordinator?.activeMenuBarStyle.shape == .split
@@ -476,7 +594,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.refreshStatusIcon()
         }
 
-        visibility.start()
+        let isScreenRecordingGrantedAtLaunch = menuBarImageCapture.isScreenRecordingGranted
+        let isAXTrustedAtLaunch = accessibilityBridge.isTrusted(prompt: false)
+        let shouldPreCaptureBeforeInitialHide = isScreenRecordingGrantedAtLaunch && isAXTrustedAtLaunch
+        logger.info(
+            "Launch widget pre-capture check: screenRecording=\(isScreenRecordingGrantedAtLaunch, privacy: .public), axTrusted=\(isAXTrustedAtLaunch, privacy: .public), bundle=\(Bundle.main.bundleURL.path, privacy: .public)"
+        )
+
+        visibility.start(deferInitialReconcile: shouldPreCaptureBeforeInitialHide)
         syncStatusItemVisibility()
         frontmost.start()
         presentation.start()
@@ -485,9 +610,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         barPanel.applyResolvedTheme(overlay.resolvedBarwiseBarStyle)
         syncTopMenuBarSeparators()
         syncPriorityBundleIDs()
-        accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+
+        if shouldPreCaptureBeforeInitialHide {
+            startStartupWidgetPreCaptureSequence()
+        } else {
+            accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+        }
         registerConfiguredHotkeys()
         startGlobalPointerMonitoring()
+        startObservingAppLaunchAndTerminate()
         syncGlobalEventTapDemand()
         syncEscapeDismissHotkey()
 
@@ -512,6 +643,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func performCleanShutdown() {
         guard !hasPerformedCleanShutdown else { return }
         hasPerformedCleanShutdown = true
+        stopObservingAppLaunchAndTerminate()
+        emptySpaceMenuAnchorPanel?.orderOut(nil)
+        emptySpaceMenuAnchorPanel = nil
+        startupCaptureTask?.cancel()
+        startupCaptureTask = nil
+        liveVisualRefreshTask?.cancel()
+        liveVisualRefreshTask = nil
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
         onboardingWindowController?.close(markCompleted: false)
@@ -572,6 +710,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleWillSleepOrLock() {
+        cancelStartupCaptureIfActive()
+        cancelLiveVisualRefreshIfActive()
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
         dragDropCoordinator?.cancelAllDrags()
@@ -607,6 +747,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleHotkeyAction(_ action: HotkeyAction) {
+        cancelStartupCaptureIfActive()
+        cancelLiveVisualRefreshIfActive()
+        itemInvocationCoordinator?.cancelActiveTransientReveal()
         switch action {
         case .toggleReveal:
             visibilityCoordinator?.dispatch(.hotkeyReveal(includeAlwaysHidden: false))
@@ -632,6 +775,428 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func cancelLiveVisualRefreshIfActive() {
+        guard liveVisualRefreshTask != nil else { return }
+        liveVisualRefreshTask?.cancel()
+        liveVisualRefreshTask = nil
+        if let visibility = visibilityCoordinator, !visibility.startupCaptureRevealTargets.isEmpty {
+            visibility.setStartupCaptureRevealTargets([])
+        }
+    }
+
+    private func captureAuthoritativeMenuBarAgentItem(barItem: BarwiseBarItem, axItem: AXMenuBarItemInfo) async {
+        guard menuBarImageCapture.isScreenRecordingGranted else { return }
+        let drawn = accessibilityBridge.liveMenuBarAgentDrawnItems()
+        let authoritative: AXMenuBarItemInfo? = drawn
+            .filter { $0.bundleID == axItem.bundleID }
+            .min { a, b in
+                guard let targetFrame = axItem.frame, let fa = a.frame, let fb = b.frame else {
+                    return a.itemIndex < b.itemIndex
+                }
+                return abs(fa.x - targetFrame.x) < abs(fb.x - targetFrame.x)
+            }
+        guard let itemToCapture = authoritative else { return }
+        _ = await menuBarImageCapture.captureSingleItemNow(
+            axItem: itemToCapture,
+            positionKey: barItem.positionKey
+        )
+    }
+
+    /// Silently refreshes a single hidden app's live menu bar icon/widget (e.g., right after toggling
+    /// Amphetamine via mirrored menu, switching away from Windscribe's window, or launching an app).
+    private func scheduleTargetedHiddenAppRefresh(for target: VisibilityTarget, delayMs: UInt64) {
+        guard menuBarImageCapture.isScreenRecordingGranted,
+              accessibilityBridge.isTrusted(prompt: false),
+              case .app(let appID) = target,
+              !coreBridge.isProtectedAppID(appID),
+              startupCaptureTask == nil
+        else {
+            return
+        }
+        cancelLiveVisualRefreshIfActive()
+        liveVisualRefreshTask = Task { @MainActor [weak self] in
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(Int64(delayMs)))
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  let visibility = self.visibilityCoordinator,
+                  !visibility.engineState.isPaused,
+                  self.presentationCoordinator?.isPresentationActive != true,
+                  visibility.transientRevealTarget == nil,
+                  visibility.effectiveSection(for: target) != .visible
+            else {
+                return
+            }
+            let running = Self.currentRunningBundleIDs()
+            let bundleIDs = self.bundleIDs(forAppTargetID: appID, in: visibility.discoveredApps)
+            guard bundleIDs.contains(where: { running.contains($0) }) else {
+                self.liveVisualRefreshTask = nil
+                return
+            }
+            defer {
+                self.liveVisualRefreshTask = nil
+                if !visibility.startupCaptureRevealTargets.isEmpty {
+                    visibility.setStartupCaptureRevealTargets([])
+                }
+            }
+            visibility.setStartupCaptureRevealTargets([target])
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled else { return }
+            let bundleSet = Set(bundleIDs)
+            let liveDrawn = self.accessibilityBridge
+                .liveMenuBarAgentDrawnItems()
+                .filter { bundleSet.contains($0.bundleID) }
+            if liveDrawn.isEmpty {
+                self.menuBarImageCapture.recordEmptyProbe(forBundleIDs: bundleIDs)
+            } else {
+                _ = await self.menuBarImageCapture.captureBatchItemsNow(
+                    axItems: liveDrawn,
+                    preferredPositions: visibility.preferredPositions
+                )
+            }
+        }
+    }
+
+    /// Keeps open Barwise Bar visuals fresh in near real time (wide live-metric widgets prioritized
+    /// first, adaptive notch-safe batches, 15s refresh cadence ONLY while Barwise Bar is open;
+    /// zero background work or top-bar activity while Barwise Bar is closed).
+    private func startOpenBarFreshnessRefreshLoop() {
+        guard menuBarImageCapture.isScreenRecordingGranted,
+              accessibilityBridge.isTrusted(prompt: false)
+        else {
+            return
+        }
+        cancelLiveVisualRefreshIfActive()
+        liveVisualRefreshTask = Task { @MainActor [weak self] in
+            // Let Barwise Bar finish opening instantaneously (<1ms) before any background refresh.
+            try? await Task.sleep(for: .milliseconds(120))
+            while !Task.isCancelled {
+                guard let self,
+                      self.secondaryBarCoordinator?.isPanelVisible == true
+                else {
+                    break
+                }
+                await self.runHiddenVisualFreshnessPass(staleThresholdSeconds: 15.0, onlyWhileBarOpen: true)
+                guard !Task.isCancelled, self.secondaryBarCoordinator?.isPanelVisible == true else {
+                    break
+                }
+                try? await Task.sleep(for: .seconds(15))
+            }
+            self?.liveVisualRefreshTask = nil
+        }
+    }
+
+    private func refreshAllHiddenAppVisualsInBackground(staleThresholdSeconds: TimeInterval) {
+        guard menuBarImageCapture.isScreenRecordingGranted,
+              accessibilityBridge.isTrusted(prompt: false)
+        else {
+            return
+        }
+        cancelLiveVisualRefreshIfActive()
+        liveVisualRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.runHiddenVisualFreshnessPass(
+                staleThresholdSeconds: staleThresholdSeconds,
+                onlyWhileBarOpen: false
+            )
+            self.liveVisualRefreshTask = nil
+        }
+    }
+
+    private func runHiddenVisualFreshnessPass(
+        staleThresholdSeconds: TimeInterval,
+        onlyWhileBarOpen: Bool
+    ) async {
+        guard let visibility = visibilityCoordinator,
+              !visibility.engineState.isPaused,
+              presentationCoordinator?.isPresentationActive != true,
+              visibility.transientRevealTarget == nil,
+              !visibility.isInitialReconcileDeferred
+        else {
+            return
+        }
+        defer {
+            if !visibility.startupCaptureRevealTargets.isEmpty {
+                visibility.setStartupCaptureRevealTargets([])
+            }
+        }
+
+        let runningBundleIDs = Self.currentRunningBundleIDs()
+        let now = Date()
+        struct RefreshCandidate {
+            let targetID: String
+            let bundleIDs: [String]
+            let isWideMetric: Bool
+            let ageSeconds: TimeInterval
+        }
+
+        var candidates: [RefreshCandidate] = []
+        let includeAlwaysHidden = visibility.engineState.includeAlwaysHidden
+        for entry in visibility.discoveredApps {
+            guard let canonicalID = entry.key.canonicalID,
+                  !coreBridge.isProtectedAppID(canonicalID)
+            else {
+                continue
+            }
+            let section = visibility.effectiveSection(for: .app(id: canonicalID))
+            guard section == .hidden || (section == .alwaysHidden && (!onlyWhileBarOpen || includeAlwaysHidden)) else {
+                continue
+            }
+            let allIDs = bundleIDs(forAppTargetID: canonicalID, in: [entry])
+            guard allIDs.contains(where: { runningBundleIDs.contains($0) }) else { continue }
+            if staleThresholdSeconds > 0, menuBarImageCapture.shouldSkipEmptyProbe(forBundleIDs: allIDs, now: now) {
+                continue
+            }
+            let age = menuBarImageCapture.visualAgeSeconds(forBundleIDs: allIDs, now: now) ?? .infinity
+            guard age >= staleThresholdSeconds else { continue }
+            candidates.append(
+                RefreshCandidate(
+                    targetID: canonicalID,
+                    bundleIDs: allIDs,
+                    isWideMetric: menuBarImageCapture.isWideMetricVisual(forBundleIDs: allIDs),
+                    ageSeconds: age
+                )
+            )
+        }
+
+        guard !candidates.isEmpty else { return }
+
+        // Prioritize wide live-metric widgets (AlDente, Stats, TG Pro) first, then stalest items.
+        candidates.sort { lhs, rhs in
+            if lhs.isWideMetric != rhs.isWideMetric {
+                return lhs.isWideMetric
+            }
+            return lhs.ageSeconds > rhs.ageSeconds
+        }
+
+        let currentDrawn = accessibilityBridge.liveMenuBarAgentDrawnItems()
+        let leftmostDrawnX = currentDrawn.compactMap(\.frame?.x).min() ?? 1200.0
+        let notchRightX: Double = {
+            if let auxRight = NSScreen.main?.auxiliaryTopRightArea {
+                return Double(auxRight.minX)
+            }
+            return 0.0
+        }()
+        let freeWidthPt = max(0.0, leftmostDrawnX - notchRightX)
+        let batchSize: Int = freeWidthPt >= 190.0 ? 4 : (freeWidthPt >= 115.0 ? 2 : 1)
+
+        var idx = 0
+        while idx < candidates.count {
+            guard !Task.isCancelled,
+                  !visibility.engineState.isPaused,
+                  presentationCoordinator?.isPresentationActive != true,
+                  visibility.transientRevealTarget == nil,
+                  (!onlyWhileBarOpen || secondaryBarCoordinator?.isPanelVisible == true)
+            else {
+                break
+            }
+            let end = min(idx + batchSize, candidates.count)
+            let slice = candidates[idx..<end]
+            idx = end
+
+            let targets = Set(slice.map { VisibilityTarget.app(id: $0.targetID) })
+            let batchBundles = Set(slice.flatMap(\.bundleIDs))
+
+            visibility.setStartupCaptureRevealTargets(targets)
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled else { break }
+
+            let liveDrawn = accessibilityBridge
+                .liveMenuBarAgentDrawnItems()
+                .filter { batchBundles.contains($0.bundleID) }
+            let drawnBundleSet = Set(liveDrawn.map(\.bundleID))
+            for item in slice where !item.bundleIDs.contains(where: { drawnBundleSet.contains($0) }) {
+                menuBarImageCapture.recordEmptyProbe(forBundleIDs: item.bundleIDs)
+            }
+            if !liveDrawn.isEmpty {
+                _ = await menuBarImageCapture.captureBatchItemsNow(
+                    axItems: liveDrawn,
+                    preferredPositions: visibility.preferredPositions
+                )
+            }
+        }
+        visibility.setStartupCaptureRevealTargets([])
+    }
+
+    private func bundleIDs(forAppTargetID appID: String, in apps: [TrackedAppEntry]) -> [String] {
+        var result: [String] = [appID]
+        if let entry = apps.first(where: { $0.key.canonicalID == appID }) {
+            if let locID = entry.location?.canonicalID, !result.contains(locID) {
+                result.append(locID)
+            }
+            for loc in entry.menuItemLocations {
+                if let helper = loc.canonicalID, !result.contains(helper) {
+                    result.append(helper)
+                }
+            }
+        }
+        return result
+    }
+
+    private func cancelStartupCaptureIfActive() {
+        guard startupCaptureTask != nil else { return }
+        startupCaptureTask?.cancel()
+        startupCaptureTask = nil
+        if let visibility = visibilityCoordinator {
+            if visibility.isInitialReconcileDeferred {
+                visibility.completeDeferredInitialReconcile()
+            } else if !visibility.startupCaptureRevealTargets.isEmpty {
+                visibility.setStartupCaptureRevealTargets([])
+            }
+        }
+    }
+
+    /// Runs a fast, bounded two-pass startup capture (strictly when Screen Recording + AX are already granted):
+    /// 1. Pass 1 (before initial hide): captures all items already visible beside the notch (e.g., AlDente,
+    ///    Amphetamine, WireGuard, Balance Lock, Stats, TG Pro) using a targeted high-priority AX scan.
+    /// 2. Completes initial hiding so empty space opens beside the notch.
+    /// 3. Pass 2 (only for running hidden apps that overflowed behind the notch in Pass 1): briefly reveals
+    ///    tiny batches of up to 4 apps (~180ms each), captures their clean unselected widgets, and re-hides.
+    private func startStartupWidgetPreCaptureSequence() {
+        startupCaptureTask?.cancel()
+        startupCaptureTask = Task { @MainActor [weak self] in
+            guard let self, let visibility = self.visibilityCoordinator else { return }
+            defer {
+                self.startupCaptureTask = nil
+                if visibility.isInitialReconcileDeferred {
+                    visibility.completeDeferredInitialReconcile()
+                } else if !visibility.startupCaptureRevealTargets.isEmpty {
+                    visibility.setStartupCaptureRevealTargets([])
+                }
+            }
+
+            // Pass 1: Read authoritative MenuBarAgent AXWindows drawn items (< 3ms, zero stale frames!)
+            // BEFORE hiding configured hidden apps.
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+
+            let pass1Items = self.accessibilityBridge.liveMenuBarAgentDrawnItems()
+            let pass1Captured = await self.menuBarImageCapture.captureBatchItemsNow(
+                axItems: pass1Items,
+                preferredPositions: visibility.preferredPositions
+            )
+            self.logger.info("Startup Pass 1 captured \(pass1Captured)/\(pass1Items.count) MenuBarAgent-drawn widgets before initial hide")
+
+            // Apply initial hiding now — freeing up empty menu bar space beside the notch.
+            visibility.completeDeferredInitialReconcile()
+            guard !Task.isCancelled,
+                  !visibility.engineState.isPaused,
+                  self.presentationCoordinator?.isPresentationActive != true,
+                  self.secondaryBarCoordinator?.isPanelVisible != true
+            else {
+                return
+            }
+
+            // Pass 2: Identify running hidden apps that still have no cached widget (because they
+            // overflowed behind the notch during Pass 1) AND have a known menu bar slot.
+            let runningBundleIDs = Set(
+                NSWorkspace.shared.runningApplications.compactMap { app -> String? in
+                    guard !app.isTerminated else { return nil }
+                    return app.bundleIdentifier
+                }
+            )
+            let positionBundleIDs = Set(
+                visibility.preferredPositions.compactMap {
+                    VisibilityCoordinator.extractBundleID(fromPositionKey: $0.key)
+                }
+            )
+
+            struct OverflowCandidate {
+                let targetID: String
+                let bundleIDs: [String]
+            }
+            var overflowCandidates: [OverflowCandidate] = []
+            for entry in visibility.discoveredApps {
+                guard let canonicalID = entry.key.canonicalID,
+                      !self.coreBridge.isProtectedAppID(canonicalID),
+                      visibility.effectiveSection(for: .app(id: canonicalID)) != .visible
+                else {
+                    continue
+                }
+                var allIDs: [String] = [canonicalID]
+                for loc in entry.menuItemLocations {
+                    if let helper = loc.canonicalID, !allIDs.contains(helper) {
+                        allIDs.append(helper)
+                    }
+                }
+                guard !self.menuBarImageCapture.hasCachedVisual(forBundleIDs: allIDs) else {
+                    continue
+                }
+                let isRunning = allIDs.contains(where: { runningBundleIDs.contains($0) })
+                let hasMenuBarSlot = allIDs.contains(where: { positionBundleIDs.contains($0) })
+                guard isRunning && hasMenuBarSlot else { continue }
+                overflowCandidates.append(OverflowCandidate(targetID: canonicalID, bundleIDs: allIDs))
+            }
+
+            guard !overflowCandidates.isEmpty else {
+                self.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+                return
+            }
+
+            // Wait briefly for MenuBarAgent to finish hiding Pass 1 items so notch space is clear.
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+
+            // Measure actual free width right of the camera notch (from MenuBarAgent's live drawn items)
+            // so we choose a batch size that NEVER overflows the notch!
+            let postHideDrawn = self.accessibilityBridge.liveMenuBarAgentDrawnItems()
+            let leftmostDrawnX = postHideDrawn.compactMap(\.frame?.x).min() ?? 1200.0
+            let notchRightX: Double = {
+                if let auxRight = NSScreen.main?.auxiliaryTopRightArea {
+                    return Double(auxRight.minX)
+                }
+                return 0.0
+            }()
+            let freeWidthPt = max(0.0, leftmostDrawnX - notchRightX)
+            let batchSize: Int = freeWidthPt >= 190.0 ? 4 : (freeWidthPt >= 115.0 ? 2 : 1)
+            let cappedCandidates = Array(overflowCandidates.prefix(12))
+
+            self.logger.info(
+                "Startup Pass 2 starting: candidates=\(cappedCandidates.count), freeWidth=\(Int(freeWidthPt))pt, batchSize=\(batchSize)"
+            )
+
+            var totalPass2Captured = 0
+            var index = 0
+            while index < cappedCandidates.count {
+                guard !Task.isCancelled,
+                      !visibility.engineState.isPaused,
+                      self.presentationCoordinator?.isPresentationActive != true,
+                      self.secondaryBarCoordinator?.isPanelVisible != true,
+                      visibility.transientRevealTarget == nil
+                else {
+                    break
+                }
+                let end = min(index + batchSize, cappedCandidates.count)
+                let slice = cappedCandidates[index..<end]
+                index = end
+
+                let targets = Set(slice.map { VisibilityTarget.app(id: $0.targetID) })
+                let batchBundleSet = Set(slice.flatMap(\.bundleIDs))
+
+                visibility.setStartupCaptureRevealTargets(targets)
+                try? await Task.sleep(for: .milliseconds(240))
+                guard !Task.isCancelled else { break }
+
+                // Read ONLY authoritative MenuBarAgent-drawn items belonging to this batch!
+                let liveDrawn = self.accessibilityBridge
+                    .liveMenuBarAgentDrawnItems()
+                    .filter { batchBundleSet.contains($0.bundleID) }
+                let count = await self.menuBarImageCapture.captureBatchItemsNow(
+                    axItems: liveDrawn,
+                    preferredPositions: visibility.preferredPositions
+                )
+                totalPass2Captured += count
+            }
+
+            visibility.setStartupCaptureRevealTargets([])
+            self.logger.info(
+                "Startup Pass 2 finished: captured \(totalPass2Captured) overflowed widgets across \(cappedCandidates.count) candidates"
+            )
+            self.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+        }
+    }
+
     private func syncPriorityBundleIDs() {
         guard let visibility = visibilityCoordinator else { return }
         var ids = Set<String>()
@@ -645,7 +1210,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        for pos in visibility.preferredPositions {
+            if let bundleID = VisibilityCoordinator.extractBundleID(fromPositionKey: pos.key) {
+                ids.insert(bundleID)
+            }
+        }
         accessibilityBridge.updatePriorityBundleIDs(ids)
+    }
+
+    private func captureVisibleMenuBarItems(
+        force: Bool,
+        onComplete: (@MainActor (Int) -> Void)? = nil
+    ) {
+        guard let visibility = visibilityCoordinator else {
+            onComplete?(0)
+            return
+        }
+        // Never capture while a transient reveal or startup capture batch is active —
+        // transient reveals render selection highlight boxes and startup batches manage their own capture.
+        if visibility.transientRevealTarget != nil || !visibility.startupCaptureRevealTargets.isEmpty {
+            onComplete?(0)
+            return
+        }
+        var hiddenAppIDs = Set<String>()
+        for entry in visibility.discoveredApps where !entry.isAllowed {
+            if let canonical = entry.key.canonicalID {
+                hiddenAppIDs.insert(canonical)
+            }
+            for loc in entry.menuItemLocations {
+                if let helper = loc.canonicalID {
+                    hiddenAppIDs.insert(helper)
+                }
+            }
+        }
+        menuBarImageCapture.captureVisibleItemsIfPermitted(
+            axItems: accessibilityBridge.liveMenuBarAgentDrawnItems(),
+            hiddenAppIDs: hiddenAppIDs,
+            preferredPositions: visibility.preferredPositions,
+            force: force,
+            onComplete: onComplete
+        )
+    }
+
+    /// Shows Barwise in Command+Tab & Dock whenever Settings or Setup Assistant is open,
+    /// and returns cleanly to `.accessory` once all standard windows close.
+    private func syncActivationPolicy(expectingVisibleWindow: Bool = false) {
+        let hasStandardWindow = expectingVisibleWindow
+            || (settingsWindowController?.isVisible == true)
+            || (onboardingWindowController?.isVisible == true)
+        let targetPolicy: NSApplication.ActivationPolicy = hasStandardWindow ? .regular : .accessory
+        if NSApp.activationPolicy() != targetPolicy {
+            NSApp.setActivationPolicy(targetPolicy)
+        }
+        if hasStandardWindow {
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 
     private func syncGlobalEventTapDemand() {
@@ -748,6 +1367,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
 
+        case .rightMouseUp:
+            break
+
         case .escapePressed:
             secondaryBarCoordinator?.handleEscape()
             searchCoordinator?.dismiss()
@@ -848,6 +1470,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        cancelStartupCaptureIfActive()
+        cancelLiveVisualRefreshIfActive()
+        itemInvocationCoordinator?.cancelActiveTransientReveal()
         let currentEvent = NSApp.currentEvent
         let modifiers = NSEvent.modifierFlags
         let isSecondaryClick =
@@ -872,6 +1497,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 2), in: button)
     }
 
+    private static func currentRunningBundleIDs() -> Set<String> {
+        Set(
+            NSWorkspace.shared.runningApplications.compactMap { app -> String? in
+                guard !app.isTerminated else { return nil }
+                return app.bundleIdentifier
+            }
+        )
+    }
+
+    private func startObservingAppLaunchAndTerminate() {
+        stopObservingAppLaunchAndTerminate()
+        let center = NSWorkspace.shared.notificationCenter
+        let launchObserver = center.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let launchedBundleID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            // Allow newly launched menu bar apps ~450ms to register their status item before syncing.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                guard let self else { return }
+                self.visibilityCoordinator?.refreshAndReconcile()
+                self.secondaryBarCoordinator?.syncFromVisibility()
+                self.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+                if self.settingsWindowController?.isVisible == true {
+                    self.settingsWindowController?.scheduleSyncFromCoordinators(refreshSystemHealth: false)
+                }
+                if let bid = launchedBundleID,
+                   let visibility = self.visibilityCoordinator,
+                   visibility.effectiveSection(for: .app(id: bid)) != .visible
+                {
+                    self.scheduleTargetedHiddenAppRefresh(for: .app(id: bid), delayMs: 250)
+                }
+            }
+        }
+        let terminateObserver = center.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.secondaryBarCoordinator?.syncFromVisibility()
+                self.accessibilityBridge.scheduleBackgroundSnapshotRefresh()
+                if self.searchCoordinator?.isVisible == true {
+                    self.searchCoordinator?.rebuildIndexAndSearch()
+                }
+                if self.settingsWindowController?.isVisible == true {
+                    self.settingsWindowController?.scheduleSyncFromCoordinators(refreshSystemHealth: false)
+                }
+            }
+        }
+        workspaceLifecycleObservers = [launchObserver, terminateObserver]
+    }
+
+    private func stopObservingAppLaunchAndTerminate() {
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceLifecycleObservers {
+            center.removeObserver(observer)
+        }
+        workspaceLifecycleObservers.removeAll()
+    }
+
+    private func ensureEmptySpaceMenuAnchorPanel() -> NSPanel {
+        if let existing = emptySpaceMenuAnchorPanel {
+            return existing
+        }
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .popUpMenu
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.ignoresMouseEvents = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        emptySpaceMenuAnchorPanel = panel
+        return panel
+    }
+
     private func presentManagementMenuAtEmptySpace(_ request: EmptySpaceContextMenuRequest) {
         guard !isPresentingEmptySpaceMenu else { return }
         isPresentingEmptySpaceMenu = true
@@ -885,21 +1594,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "Empty menu bar space secondary click at (\(Int(request.clickLocation.x.rounded()), privacy: .public),\(Int(request.clickLocation.y.rounded()), privacy: .public)) -> presenting Barwise menu"
         )
 
-        // Defer one main-queue turn so the passive mouse-down event finishes propagating
-        // before NSMenu enters its modal tracking loop.
-        DispatchQueue.main.async { [weak self] in
+        // Wait 40ms so WindowServer finishes propagating the triggering rightMouseUp event
+        // before NSMenu starts its modal tracking loop, then activate this .accessory app and
+        // anchor the menu to a 1x1 transparent .popUpMenu panel so macOS 27 keeps the menu open.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
             guard let self else { return }
-            defer { self.isPresentingEmptySpaceMenu = false }
-            let menu = self.buildMenu()
+            let anchorPanel = self.ensureEmptySpaceMenuAnchorPanel()
+            defer {
+                anchorPanel.orderOut(nil)
+                self.isPresentingEmptySpaceMenu = false
+            }
+            let menu = self.buildMenu(refreshHealthSynchronously: false)
             let cocoaPoint = ScreenGeometryProvider.topLeftToCocoa(request.menuAnchorPoint)
-            menu.popUp(positioning: nil, at: cocoaPoint, in: nil)
+            anchorPanel.setFrame(
+                NSRect(x: cocoaPoint.x, y: cocoaPoint.y - 1.0, width: 1.0, height: 1.0),
+                display: false
+            )
+            anchorPanel.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: 0), in: anchorPanel.contentView)
+            // Refresh permission health asynchronously after menu closes so menu open stays instant.
+            self.accessibilityBridge.recheckTrustAndAttachIfNeeded()
         }
     }
 
-    private func buildMenu() -> NSMenu {
-        // Re-check live permission health on menu open so revocation/recovery is reflected immediately.
-        accessibilityBridge.recheckTrustAndAttachIfNeeded()
-        let permSnapshot = permissionHealthCoordinator?.refresh()
+    private func buildMenu(refreshHealthSynchronously: Bool = true) -> NSMenu {
+        let permSnapshot: PermissionHealthSnapshot?
+        if refreshHealthSynchronously {
+            accessibilityBridge.recheckTrustAndAttachIfNeeded()
+            permSnapshot = permissionHealthCoordinator?.refresh()
+        } else {
+            permSnapshot = permissionHealthCoordinator?.snapshot
+        }
 
         let menu = NSMenu(title: "Barwise")
 
@@ -1048,6 +1774,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         revealAlways.isEnabled = !isSuppressedByMode
         revealAlways.target = self
         menu.addItem(revealAlways)
+
+        if menuBarImageCapture.isScreenRecordingGranted {
+            let refreshVisuals = NSMenuItem(
+                title: "Refresh Live Visuals",
+                action: isSuppressedByMode ? nil : #selector(refreshLiveVisualsAction(_:)),
+                keyEquivalent: ""
+            )
+            refreshVisuals.isEnabled = !isSuppressedByMode
+            refreshVisuals.target = self
+            menu.addItem(refreshVisuals)
+        }
 
         menu.addItem(.separator())
 
@@ -1351,6 +2088,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleRevealAlwaysHiddenAction(_ sender: Any?) {
         visibilityCoordinator?.dispatch(.clickReveal(includeAlwaysHidden: true))
+    }
+
+    @objc private func refreshLiveVisualsAction(_ sender: Any?) {
+        menuBarImageCapture.clearEmptyProbeCooldowns()
+        captureVisibleMenuBarItems(force: true) { [weak self] _ in
+            self?.refreshAllHiddenAppVisualsInBackground(staleThresholdSeconds: 0)
+        }
     }
 
     @objc private func togglePresentationMode(_ sender: Any?) {

@@ -28,6 +28,9 @@ final class SecondaryBarViewModel: ObservableObject {
     @Published var draggingItemID: String?
     @Published var needsHorizontalScroll: Bool = false
     @Published var resolvedTheme: ResolvedBarwiseBarStyle?
+    @Published var capturedVisualsRevision: UInt64 = 0
+
+    weak var imageCapture: MenuBarImageCaptureService?
 
     var onInvokeItem: ((BarwiseBarItem, BarwisePoint, Bool) -> Void)?
     var onMoveSection: ((BarwiseBarItem, MenuBarSection) -> Void)?
@@ -46,6 +49,7 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
     private let invocation: ItemInvocationCoordinator
     private let visibility: VisibilityCoordinator
     private let dragDrop: DragDropCoordinator
+    private let imageCapture: MenuBarImageCaptureService
     private let viewModel = SecondaryBarViewModel()
 
     private var panel: BarwiseFloatingPanel?
@@ -55,13 +59,16 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
         coordinator: SecondaryBarCoordinator,
         invocation: ItemInvocationCoordinator,
         visibility: VisibilityCoordinator,
-        dragDrop: DragDropCoordinator
+        dragDrop: DragDropCoordinator,
+        imageCapture: MenuBarImageCaptureService
     ) {
         self.coordinator = coordinator
         self.invocation = invocation
         self.visibility = visibility
         self.dragDrop = dragDrop
+        self.imageCapture = imageCapture
         super.init()
+        self.viewModel.imageCapture = imageCapture
 
         viewModel.onInvokeItem = { [weak self] item, anchorPoint, forceTransient in
             self?.invocation.invoke(
@@ -140,6 +147,10 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
         if viewModel.includeAlwaysHidden != nextIncludeAlways {
             viewModel.includeAlwaysHidden = nextIncludeAlways
         }
+        let nextCaptureRev = imageCapture.revision
+        if viewModel.capturedVisualsRevision != nextCaptureRev {
+            viewModel.capturedVisualsRevision = nextCaptureRev
+        }
 
         guard coordinator.isPanelVisible, let targetRect = coordinator.panelFrame else {
             if panel?.isVisible == true {
@@ -153,7 +164,8 @@ final class SecondaryBarPanelController: NSObject, NSMenuDelegate {
         let neededW = BarwiseBarLayoutMetrics.requiredContentWidth(
             entries: coordinator.entries,
             config: cfg,
-            resolvedSpacing: nextResolvedSpacing
+            resolvedSpacing: nextResolvedSpacing,
+            itemContentWidthProvider: coordinator.itemContentWidthProvider
         )
         let nextScroll = neededW > targetRect.width + 2.0
         if viewModel.needsHorizontalScroll != nextScroll {
@@ -298,9 +310,17 @@ private struct BarwiseBarView: View {
     var body: some View {
         let cfg = model.barConfig
         let resolvedSpacing = model.resolvedSpacing
-        let tileWidth = CGFloat(BarwiseBarLayoutMetrics.tileWidth(for: cfg, resolvedSpacing: resolvedSpacing))
-        let hoverHighlightWidth = CGFloat(BarwiseBarLayoutMetrics.hoverHighlightWidth(for: cfg, resolvedSpacing: resolvedSpacing))
+        let _ = model.capturedVisualsRevision
         let useCustomForeground = model.resolvedTheme.map { !$0.useNativeLiquidGlass } ?? false
+        let barIsDarkSurface: Bool = {
+            if useCustomForeground, let resolved = model.resolvedTheme {
+                // Dark background uses high-luminance foreground text; light background uses dark text.
+                let fg = resolved.resolvedForegroundColor
+                let fgLum = 0.2126 * fg.r + 0.7152 * fg.g + 0.0722 * fg.b
+                return fgLum >= 0.5
+            }
+            return NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }()
         let foregroundColor: Color = {
             if useCustomForeground, let resolved = model.resolvedTheme {
                 return resolved.resolvedForegroundColor.swiftUIColor
@@ -332,8 +352,8 @@ private struct BarwiseBarView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     tileRow(
                         cfg: cfg,
-                        tileWidth: tileWidth,
-                        hoverHighlightWidth: hoverHighlightWidth,
+                        resolvedSpacing: resolvedSpacing,
+                        barIsDarkSurface: barIsDarkSurface,
                         foregroundColor: foregroundColor,
                         templateIconTint: templateIconTint,
                         iconOpacity: iconOpacity,
@@ -343,8 +363,8 @@ private struct BarwiseBarView: View {
             } else {
                 tileRow(
                     cfg: cfg,
-                    tileWidth: tileWidth,
-                    hoverHighlightWidth: hoverHighlightWidth,
+                    resolvedSpacing: resolvedSpacing,
+                    barIsDarkSurface: barIsDarkSurface,
                     foregroundColor: foregroundColor,
                     templateIconTint: templateIconTint,
                     iconOpacity: iconOpacity,
@@ -383,8 +403,8 @@ private struct BarwiseBarView: View {
 
     private func tileRow(
         cfg: BarwiseBarConfig,
-        tileWidth: CGFloat,
-        hoverHighlightWidth: CGFloat,
+        resolvedSpacing: ResolvedBarwiseBarSpacing,
+        barIsDarkSurface: Bool,
         foregroundColor: Color,
         templateIconTint: Color,
         iconOpacity: Double,
@@ -397,11 +417,31 @@ private struct BarwiseBarView: View {
                 }
                 switch entry {
                 case .item(let item):
+                    let capturedVisual = model.imageCapture?.cachedVisual(for: item)
+                    let capturedDisplayWidth = capturedVisual?.displaySize(forIconSizePt: cfg.iconSizePt).width
+                    let itemTileWidth = CGFloat(
+                        BarwiseBarLayoutMetrics.tileWidth(
+                            for: item,
+                            config: cfg,
+                            resolvedSpacing: resolvedSpacing,
+                            capturedContentWidthPt: capturedDisplayWidth
+                        )
+                    )
+                    let itemHoverWidth = CGFloat(
+                        BarwiseBarLayoutMetrics.hoverHighlightWidth(
+                            for: item,
+                            config: cfg,
+                            resolvedSpacing: resolvedSpacing,
+                            capturedContentWidthPt: capturedDisplayWidth
+                        )
+                    )
                     BarwiseTileView(
                         item: item,
+                        capturedVisual: capturedVisual,
+                        barIsDarkSurface: barIsDarkSurface,
                         iconSize: CGFloat(cfg.iconSizePt),
-                        tileWidth: tileWidth,
-                        hoverHighlightWidth: hoverHighlightWidth,
+                        tileWidth: itemTileWidth,
+                        hoverHighlightWidth: itemHoverWidth,
                         showLabel: cfg.showLabels,
                         foregroundColor: foregroundColor,
                         templateIconTint: templateIconTint,
@@ -446,6 +486,8 @@ private struct BarwiseBarView: View {
 
 private struct BarwiseTileView: View {
     let item: BarwiseBarItem
+    let capturedVisual: CapturedMenuBarItemVisual?
+    let barIsDarkSurface: Bool
     let iconSize: CGFloat
     let tileWidth: CGFloat
     let hoverHighlightWidth: CGFloat
@@ -465,31 +507,27 @@ private struct BarwiseTileView: View {
     @State private var isHovered = false
     @State private var isDragging = false
 
-    var body: some View {
-        let iconImage = AppMetadataResolver.icon(forItem: item, size: iconSize)
-        let isTemplateIcon = (item.sfSymbolName != nil) || iconImage.isTemplate
+    private var tooltipText: String {
+        var base = item.fullDisplayName
+        if let help = item.helpText?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !help.isEmpty,
+           help.lowercased() != base.lowercased()
+        {
+            base += "\n\(help)"
+        }
+        if item.section == .alwaysHidden {
+            base += " (Always Hidden)"
+        }
+        return base
+    }
 
+    var body: some View {
         VStack(spacing: 2) {
             ZStack(alignment: .bottomTrailing) {
-                Group {
-                    if isTemplateIcon && useCustomForeground {
-                        Image(nsImage: iconImage)
-                            .renderingMode(.template)
-                            .resizable()
-                            .interpolation(.high)
-                            .aspectRatio(contentMode: .fit)
-                            .foregroundStyle(templateIconTint)
-                    } else {
-                        Image(nsImage: iconImage)
-                            .resizable()
-                            .interpolation(.high)
-                            .aspectRatio(contentMode: .fit)
-                    }
-                }
-                .frame(width: iconSize, height: iconSize)
-                .opacity(iconOpacity)
+                tilePrimaryGraphic
+                    .opacity(iconOpacity)
 
-                if let badge = item.multiItemBadge {
+                if capturedVisual == nil, item.liveText == nil, let badge = item.multiItemBadge {
                     Text(badge)
                         .font(.system(size: 8, weight: .semibold))
                         .foregroundStyle(foregroundColor)
@@ -520,7 +558,7 @@ private struct BarwiseTileView: View {
         }
         .opacity(isBeingDragged ? 0.35 : (item.section == .alwaysHidden ? 0.72 : 1.0))
         .contentShape(Rectangle())
-        .help(item.fullDisplayName + (item.section == .alwaysHidden ? " (Always Hidden)" : ""))
+        .help(tooltipText)
         .onHover { hovering in
             isHovered = hovering
         }
@@ -571,6 +609,70 @@ private struct BarwiseTileView: View {
                 Button(item.isShowWhileFrontmost ? "Disable Show While Frontmost" : "Enable Show While Frontmost") {
                     onToggleFrontmost()
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var tilePrimaryGraphic: some View {
+        if let captured = capturedVisual {
+            let scaled = captured.displaySize(forIconSizePt: UInt32(iconSize.rounded()))
+            let targetHeight = CGFloat(scaled.height)
+            let targetWidth = CGFloat(scaled.width)
+            // Adapt monochrome glyphs ONLY when the crop has a genuinely transparent background
+            // AND its luminance clashes with the Barwise Bar surface tone. Never apply `.template`
+            // to opaque-background crops (which would render as a solid monochrome box).
+            let shouldRetintMonochrome = captured.hasTransparentBackground
+                && captured.isMonochrome
+                && (captured.isMostlyLight != barIsDarkSurface)
+
+            if shouldRetintMonochrome {
+                Image(nsImage: captured.image)
+                    .renderingMode(.template)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .foregroundStyle(templateIconTint)
+                    .frame(width: targetWidth, height: targetHeight)
+                    .id(captured.capturedAt)
+            } else {
+                Image(nsImage: captured.image)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: targetWidth, height: targetHeight)
+                    .id(captured.capturedAt)
+            }
+        } else {
+            let iconImage = AppMetadataResolver.icon(forItem: item, size: iconSize)
+            let isTemplateIcon = (item.sfSymbolName != nil) || iconImage.isTemplate
+            let iconView = Group {
+                if isTemplateIcon && useCustomForeground {
+                    Image(nsImage: iconImage)
+                        .renderingMode(.template)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                        .foregroundStyle(templateIconTint)
+                } else {
+                    Image(nsImage: iconImage)
+                        .resizable()
+                        .interpolation(.high)
+                        .aspectRatio(contentMode: .fit)
+                }
+            }
+            .frame(width: iconSize, height: iconSize)
+
+            if let liveText = item.liveText, !liveText.isEmpty {
+                HStack(spacing: 4) {
+                    iconView
+                    Text(liveText)
+                        .font(.system(size: max(10, min(12, iconSize * 0.55)), weight: .medium, design: .rounded).monospacedDigit())
+                        .foregroundStyle(foregroundColor)
+                        .lineLimit(1)
+                }
+            } else {
+                iconView
             }
         }
     }

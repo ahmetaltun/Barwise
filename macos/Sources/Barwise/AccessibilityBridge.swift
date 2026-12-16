@@ -23,11 +23,22 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
     /// Known non-regular system processes that own menu bar extras.
     private static let knownSystemMenuBarBundles: Set<String> = [
         "com.apple.controlcenter",
+        "com.apple.MenuBarAgent",
         "com.apple.Spotlight",
         "com.apple.campo",
         "com.apple.TextInputMenuAgent",
         "com.apple.systemuiserver",
         "com.apple.accessibility.AXVisualSupportAgent",
+    ]
+
+    /// High-churn non-UI system XPC helper prefixes that never own status bar items.
+    private static let skippedXPCBundlePrefixes: [String] = [
+        "com.apple.WebKit.",
+        "com.apple.Safari.",
+        "com.apple.CoreServices.",
+        "com.apple.dock.extra",
+        "com.apple.dock.external.extra",
+        "com.apple.TextInputUI.xpc.",
     ]
 
     private var axObserver: AXObserver?
@@ -151,6 +162,37 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         }
     }
 
+    /// Runs a fast, high-priority off-main AX scan targeting known menu bar bundles (so it is
+    /// never queued behind a slower full-process background scan on `scanQueue`) and invokes
+    /// `completion` on `@MainActor` once cached items are updated.
+    func runOneShotSnapshotScan(
+        targetBundleIDs: Set<String> = [],
+        completion: @escaping @MainActor () -> Void
+    ) {
+        lock.lock()
+        let priorities = priorityBundleIDs.union(targetBundleIDs)
+        lock.unlock()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else {
+                Task { @MainActor in completion() }
+                return
+            }
+            let (allItems, appMenuFrames) = self.scanExtraMenuBarItemsOffMain(
+                priorityBundles: priorities,
+                targetedBundlesOnly: !priorities.isEmpty
+            )
+            self.lock.lock()
+            self.hasCompletedInitialScan = true
+            self.cachedAllExtraItems = allItems
+            self.cachedFrontmostMenuFrames = appMenuFrames
+            self.lock.unlock()
+            Task { @MainActor in
+                completion()
+            }
+        }
+    }
+
     private func performBackgroundScan(priorityBundles: Set<String>) {
         let (allItems, appMenuFrames) = scanExtraMenuBarItemsOffMain(priorityBundles: priorityBundles)
 
@@ -269,6 +311,205 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         scheduleBackgroundSnapshotRefresh()
     }
 
+    /// Authoritative macOS 27 live drawn menu bar items read directly from `com.apple.MenuBarAgent`'s
+    /// own `AXWindows` accessibility tree (< 3ms).
+    ///
+    /// Unlike per-app `AXExtrasMenuBar` queries—which return stale pre-reflow frames on macOS 27 when
+    /// items hide or move into system overflow—`MenuBarAgent`'s `AXWindows` tree contains ONLY items
+    /// currently drawn on screen, with each item's exact live container & inner button frame and its
+    /// owning app's PID/bundle ID. Items overlapping the system overflow indicator or another item's
+    /// frame are automatically excluded so screenshot crops can never grab the wrong app's pixels.
+    func liveMenuBarAgentDrawnItems() -> [AXMenuBarItemInfo] {
+        guard AXIsProcessTrusted(),
+              let agentApp = NSWorkspace.shared.runningApplications.first(where: {
+                  !$0.isTerminated && $0.bundleIdentifier == "com.apple.MenuBarAgent"
+              })
+        else {
+            return []
+        }
+
+        let axAgent = AXUIElementCreateApplication(agentApp.processIdentifier)
+        AXUIElementSetMessagingTimeout(axAgent, Self.scanMessagingTimeoutSeconds)
+
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(axAgent, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement],
+              !windows.isEmpty
+        else {
+            return []
+        }
+
+        struct RawDrawnItem {
+            let bundleID: String
+            let pid: pid_t
+            let title: String?
+            let description: String?
+            let help: String?
+            let identifier: String?
+            let liveText: String?
+            let containerFrame: BarwiseRect
+            let leafFrame: BarwiseRect
+        }
+
+        var acceptedAcrossDisplays: [RawDrawnItem] = []
+
+        for window in windows {
+            AXUIElementSetMessagingTimeout(window, Self.scanMessagingTimeoutSeconds)
+            var childrenRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(window, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                  let groups = childrenRef as? [AXUIElement]
+            else {
+                continue
+            }
+
+            var overflowFrames: [BarwiseRect] = []
+            var displayCandidates: [RawDrawnItem] = []
+
+            for group in groups {
+                AXUIElementSetMessagingTimeout(group, Self.scanMessagingTimeoutSeconds)
+                guard let containerFrame = readAXFrame(of: group),
+                      containerFrame.width >= 4.0,
+                      containerFrame.height >= 12.0,
+                      containerFrame.height <= 64.0
+                else {
+                    continue
+                }
+
+                let leaf = unwrapMenuBarAgentHostedLeaf(from: group) ?? group
+                AXUIElementSetMessagingTimeout(leaf, Self.scanMessagingTimeoutSeconds)
+
+                let identifier = readAXString(leaf, attribute: kAXIdentifierAttribute as CFString)
+                    ?? readAXString(group, attribute: kAXIdentifierAttribute as CFString)
+                let desc = readAXString(leaf, attribute: kAXDescriptionAttribute as CFString)
+                    ?? readAXString(group, attribute: kAXDescriptionAttribute as CFString)
+
+                // Detect & exclude macOS 27's native overflow chevron (`menu-bar-overflow-indicator`).
+                let lowerID = (identifier ?? "").lowercased()
+                let lowerDesc = (desc ?? "").lowercased()
+                if lowerID.contains("overflow") || lowerDesc.contains("overflow") {
+                    overflowFrames.append(containerFrame)
+                    continue
+                }
+
+                var pid: pid_t = 0
+                guard AXUIElementGetPid(leaf, &pid) == .success, pid > 0,
+                      let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
+                      bundleID != "com.barwise.app"
+                else {
+                    continue
+                }
+
+                let rawLeafFrame = readAXFrame(of: leaf) ?? containerFrame
+                guard rawLeafFrame.width >= 8.0,
+                      rawLeafFrame.width <= 260.0,
+                      rawLeafFrame.height >= 8.0,
+                      rawLeafFrame.height <= 44.0,
+                      rawLeafFrame.y >= -2.0,
+                      rawLeafFrame.y <= 64.0
+                else {
+                    continue
+                }
+
+                let title = readAXString(leaf, attribute: kAXTitleAttribute as CFString)
+                    ?? readAXString(leaf, attribute: kAXValueAttribute as CFString)
+                let help = readAXString(leaf, attribute: kAXHelpAttribute as CFString)
+                let liveText = extractCompactLiveText(element: leaf, title: title, help: help)
+
+                displayCandidates.append(
+                    RawDrawnItem(
+                        bundleID: bundleID,
+                        pid: pid,
+                        title: title,
+                        description: desc ?? help,
+                        help: help,
+                        identifier: identifier,
+                        liveText: liveText,
+                        containerFrame: containerFrame,
+                        leafFrame: rawLeafFrame
+                    )
+                )
+            }
+
+            // Exclude items overlapping the overflow indicator (> 2pt) or overlapping another item (> 4pt).
+            let nonOverflow = displayCandidates.filter { cand in
+                !overflowFrames.contains { ov in
+                    horizontalOverlap(cand.containerFrame, ov) > 2.0
+                        || horizontalOverlap(cand.leafFrame, ov) > 2.0
+                }
+            }
+
+            for (idx, cand) in nonOverflow.enumerated() {
+                var overlapsSibling = false
+                for (otherIdx, other) in nonOverflow.enumerated() where otherIdx != idx {
+                    if horizontalOverlap(cand.leafFrame, other.leafFrame) > 4.0 {
+                        overlapsSibling = true
+                        break
+                    }
+                }
+                if !overlapsSibling {
+                    acceptedAcrossDisplays.append(cand)
+                }
+            }
+        }
+
+        // Assign deterministic left-to-right per-bundle indices (matching TrailingItemPreferredPositions
+        // sorted by descending position) so multi-item apps like Stats align cleanly.
+        var groupedByBundle: [String: [RawDrawnItem]] = [:]
+        for item in acceptedAcrossDisplays {
+            groupedByBundle[item.bundleID, default: []].append(item)
+        }
+
+        var results: [AXMenuBarItemInfo] = []
+        for (bundleID, items) in groupedByBundle {
+            let sorted = items.sorted { $0.leafFrame.x < $1.leafFrame.x }
+            for (index, item) in sorted.enumerated() {
+                results.append(
+                    AXMenuBarItemInfo(
+                        bundleID: bundleID,
+                        pid: item.pid,
+                        title: item.title,
+                        itemIndex: index,
+                        autosaveName: item.identifier,
+                        accessibilityDescription: item.description,
+                        helpText: item.help,
+                        liveText: item.liveText,
+                        frame: item.leafFrame,
+                        isVisibleOnBar: true
+                    )
+                )
+            }
+        }
+        return results
+    }
+
+    /// Walks down from a `MenuBarAgent` `AXGroup` container (skipping `AXHostingView` wrappers)
+    /// to locate the hosted `AXButton` or `AXMenuBarItem` owned by the target application.
+    private func unwrapMenuBarAgentHostedLeaf(from container: AXUIElement) -> AXUIElement? {
+        var current = container
+        for _ in 0..<3 {
+            var childrenRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                  let children = childrenRef as? [AXUIElement],
+                  let first = children.first
+            else {
+                return nil
+            }
+            AXUIElementSetMessagingTimeout(first, Self.scanMessagingTimeoutSeconds)
+            let role = readAXString(first, attribute: kAXRoleAttribute as CFString) ?? ""
+            if role == (kAXButtonRole as String) || role == (kAXMenuBarItemRole as String) {
+                return first
+            }
+            current = first
+        }
+        return nil
+    }
+
+    private func horizontalOverlap(_ a: BarwiseRect, _ b: BarwiseRect) -> Double {
+        let minMaxX = min(a.x + a.width, b.x + b.width)
+        let maxMinX = max(a.x, b.x)
+        return max(0.0, minMaxX - maxMinX)
+    }
+
     /// Fast, targeted live `AXExtrasMenuBar` query for ONLY the specified bundle IDs / PID
     /// (never reads the stale pre-hide background snapshot cache, and avoids scanning unrelated apps).
     func liveExtraMenuBarItems(forBundleIDs bundleIDs: [String], preferredPID: Int32?) -> [AXMenuBarItemInfo] {
@@ -319,8 +560,13 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
                 let title = readAXString(child, attribute: kAXTitleAttribute as CFString)
                     ?? readAXString(child, attribute: kAXValueAttribute as CFString)
                 let desc = readAXString(child, attribute: kAXDescriptionAttribute as CFString)
-                    ?? readAXString(child, attribute: kAXHelpAttribute as CFString)
+                let help = readAXString(child, attribute: kAXHelpAttribute as CFString)
                 let identifier = readAXString(child, attribute: kAXIdentifierAttribute as CFString)
+                let liveText = extractCompactLiveText(
+                    element: child,
+                    title: title,
+                    help: help
+                )
 
                 results.append(
                     AXMenuBarItemInfo(
@@ -329,7 +575,9 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
                         title: title,
                         itemIndex: index,
                         autosaveName: identifier,
-                        accessibilityDescription: desc,
+                        accessibilityDescription: desc ?? help,
+                        helpText: help,
+                        liveText: liveText,
                         frame: isVisible ? frame : nil,
                         isVisibleOnBar: isVisible
                     )
@@ -351,6 +599,7 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
         else {
             return false
         }
+        AXUIElementSetMessagingTimeout(itemElement, Self.scanMessagingTimeoutSeconds)
         if readAXBool(itemElement, attribute: kAXSelectedAttribute as CFString) == true {
             return true
         }
@@ -414,6 +663,65 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
             frame: frame,
             isVisibleOnBar: true
         )
+    }
+
+    /// Fast (< 1ms) live AX hit-test at `point` to determine whether a deliberate menu bar click
+    /// landed on genuinely empty menu bar space vs. an app menu or status item.
+    /// Returns `nil` if AX is untrusted or unable to answer, so callers fall back to cached geometry.
+    func liveEmptySpaceCheck(at point: BarwisePoint) -> EmptySpaceHitResult? {
+        guard AXIsProcessTrusted() else { return nil }
+
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.10)
+
+        var elementRef: AXUIElement?
+        let err = AXUIElementCopyElementAtPosition(
+            systemWide,
+            Float(point.x),
+            Float(point.y),
+            &elementRef
+        )
+        guard err == .success, let element = elementRef else {
+            return nil
+        }
+
+        AXUIElementSetMessagingTimeout(element, 0.10)
+        let role = readAXString(element, attribute: kAXRoleAttribute as CFString) ?? ""
+        let subrole = readAXString(element, attribute: kAXSubroleAttribute as CFString) ?? ""
+
+        // Clicking directly on the full-width `AXMenuBar` container itself (not an item child)
+        // confirms empty space on macOS 27.
+        if role == (kAXMenuBarRole as String) {
+            return .emptySpace
+        }
+
+        var pid: pid_t = 0
+        let hasPID = (AXUIElementGetPid(element, &pid) == .success && pid > 0)
+        let menuBarOwnerPID = NSWorkspace.shared.menuBarOwningApplication?.processIdentifier
+            ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+
+        if subrole == "AXMenuExtra"
+            || subrole == "AXHostingView"
+            || subrole == "AXHostedViewSceneWindow"
+        {
+            return .overStatusItem
+        }
+
+        if role == (kAXMenuBarItemRole as String) {
+            if hasPID, let ownerPID = menuBarOwnerPID, pid == ownerPID {
+                // Distinguish frontmost app's own left-side app menus from any status extra it also owns.
+                if let frame = readAXFrame(of: element), frame.x < 720.0 {
+                    return .overAppMenu
+                }
+            }
+            return .overStatusItem
+        }
+
+        if role == (kAXButtonRole as String) {
+            return .overStatusItem
+        }
+
+        return nil
     }
 
     /// Instantaneous (< 0.05ms) read from the background-maintained AX snapshot cache.
@@ -569,7 +877,8 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
     // MARK: - Background AX Scan (Off-Main, Bounded Timeout, Smart Process Filter)
 
     private func scanExtraMenuBarItemsOffMain(
-        priorityBundles: Set<String>
+        priorityBundles: Set<String>,
+        targetedBundlesOnly: Bool = false
     ) -> ([AXMenuBarItemInfo], [BarwiseRect]) {
         guard AXIsProcessTrusted() else {
             return ([], [])
@@ -579,15 +888,27 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
             guard !app.isTerminated, let bundleID = app.bundleIdentifier else {
                 return nil
             }
-            // Skip Barwise itself and non-UI prohibited background daemons unless explicitly tracked
-            // in trackedApplications / menuItemLocations or known system menu bar agents.
+            // Skip Barwise itself and high-churn non-UI WebKit/XPC services.
             if bundleID == "com.barwise.app" {
                 return nil
             }
+            if Self.skippedXPCBundlePrefixes.contains(where: { bundleID.hasPrefix($0) }) {
+                return nil
+            }
+            if targetedBundlesOnly {
+                guard priorityBundles.contains(bundleID) || Self.knownSystemMenuBarBundles.contains(bundleID) else {
+                    return nil
+                }
+                return (bundleID, app.processIdentifier)
+            }
+            // Include all regular/accessory apps, tracked apps/helpers, known system menu bar agents,
+            // AND third-party `.prohibited` background helpers (non-`com.apple.*`) so menu bar LoginItem
+            // agents are never missing from Layout discovery even before trackedApplications updates.
             let isCandidate =
                 app.activationPolicy != .prohibited
                 || priorityBundles.contains(bundleID)
                 || Self.knownSystemMenuBarBundles.contains(bundleID)
+                || !bundleID.hasPrefix("com.apple.")
             guard isCandidate else { return nil }
             return (bundleID, app.processIdentifier)
         }
@@ -619,8 +940,13 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
                 let title = readAXString(child, attribute: kAXTitleAttribute as CFString)
                     ?? readAXString(child, attribute: kAXValueAttribute as CFString)
                 let desc = readAXString(child, attribute: kAXDescriptionAttribute as CFString)
-                    ?? readAXString(child, attribute: kAXHelpAttribute as CFString)
+                let help = readAXString(child, attribute: kAXHelpAttribute as CFString)
                 let identifier = readAXString(child, attribute: kAXIdentifierAttribute as CFString)
+                let liveText = extractCompactLiveText(
+                    element: child,
+                    title: title,
+                    help: help
+                )
 
                 results.append(
                     AXMenuBarItemInfo(
@@ -629,7 +955,9 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
                         title: title,
                         itemIndex: index,
                         autosaveName: identifier,
-                        accessibilityDescription: desc,
+                        accessibilityDescription: desc ?? help,
+                        helpText: help,
+                        liveText: liveText,
                         frame: isVisible ? frame : nil,
                         isVisibleOnBar: isVisible
                     )
@@ -667,6 +995,63 @@ final class AccessibilityBridge: AccessibilityClient, @unchecked Sendable {
             }
             return frame
         }
+    }
+
+    /// Extracts a concise live status readout (e.g., `"60°C"`, `"80%"`, `"12:34"`, `"1.4 MB/s"`)
+    /// from an `AXMenuBarItem`'s title, child static text, or structured `AXHelp` tooltip.
+    private func extractCompactLiveText(
+        element: AXUIElement,
+        title: String?,
+        help: String?
+    ) -> String? {
+        // Only treat compact text as a live status metric when it carries a numeric readout
+        // (e.g., "60°C", "80%", "12 KB/s", "04:59"), ignoring generic AX button titles like "Show".
+        if let rawTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTitle.isEmpty,
+           rawTitle.count <= 24,
+           rawTitle.rangeOfCharacter(from: .decimalDigits) != nil
+        {
+            return rawTitle
+        }
+
+        // Check direct AXStaticText children (used by some SwiftUI/AppKit custom status views).
+        var childrenRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+           let children = childrenRef as? [AXUIElement]
+        {
+            var snippets: [String] = []
+            for child in children.prefix(4) {
+                let role = readAXString(child, attribute: kAXRoleAttribute as CFString) ?? ""
+                guard role == (kAXStaticTextRole as String) else { continue }
+                let text = (readAXString(child, attribute: kAXValueAttribute as CFString)
+                    ?? readAXString(child, attribute: kAXTitleAttribute as CFString))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let text, !text.isEmpty {
+                    snippets.append(text)
+                }
+            }
+            if !snippets.isEmpty {
+                let joined = snippets.joined(separator: " ")
+                if joined.count <= 24, joined.rangeOfCharacter(from: .decimalDigits) != nil {
+                    return joined
+                }
+            }
+        }
+
+        // Parse structured metric value from AXHelp (e.g., TG Pro: "Performance Core 1 (Highest CPU): 60°C\n...").
+        if let help = help?.trimmingCharacters(in: .whitespacesAndNewlines), !help.isEmpty {
+            let firstLine = help.split(whereSeparator: \.isNewline).first.map(String.init) ?? help
+            if let colonRange = firstLine.range(of: ":", options: .backwards) {
+                let trailing = firstLine[colonRange.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trailing.isEmpty,
+                   trailing.count <= 14,
+                   trailing.rangeOfCharacter(from: .decimalDigits) != nil
+                {
+                    return trailing
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - AX Mirroring & Geometry Helpers

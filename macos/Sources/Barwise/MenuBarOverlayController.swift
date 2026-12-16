@@ -439,6 +439,20 @@ struct MenuBarPillSurface: View {
                     Color.clear
                         .glassEffect(.regular, in: clipShape)
                         .opacity(opacity)
+                } else if preferLightweightGlass {
+                    // Zero-blur lightweight frosted glass simulation for miniature Settings swatches
+                    // so scrolling Appearance Forms never spawns dozens of live CABackdropLayers.
+                    clipShape
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(0.32 * opacity),
+                                    Color.white.opacity(0.14 * opacity),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
                 } else {
                     clipShape
                         .fill(.ultraThinMaterial)

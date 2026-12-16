@@ -43,6 +43,18 @@ public final class ItemInvocationCoordinator {
     /// Optional structured diagnostic log callback wired to AppKit `os.Logger`.
     public var onDiagnosticLog: ((String) -> Void)?
 
+    /// Optional async hook invoked right after a transiently revealed item's frame is verified
+    /// and strictly BEFORE the HID click is dispatched (so an unselected widget graphic can be captured).
+    public var onBeforeTransientClick: ((BarwiseBarItem, AXMenuBarItemInfo) async -> Void)?
+
+    /// Optional async hook invoked right AFTER a transiently revealed popover/menu closes (and after
+    /// the selection highlight clears) strictly BEFORE re-hiding, so updated icons/metrics are captured.
+    public var onBeforeTransientRehide: ((BarwiseBarItem, AXMenuBarItemInfo) async -> Void)?
+
+    /// Optional callback invoked after a zero-flicker mirrored menu action succeeds, so the app can
+    /// refresh that hidden item's live icon/widget after toggles (e.g., Amphetamine, Balance Lock).
+    public var onAfterMirroredMenuAction: ((BarwiseBarItem) -> Void)?
+
     private var transientTask: Task<Void, Never>?
 
     public init(
@@ -197,6 +209,9 @@ public final class ItemInvocationCoordinator {
         if visibility.engineState.isRevealed {
             visibility.dispatch(.conceal)
         }
+        if ok {
+            onAfterMirroredMenuAction?(item)
+        }
         return ok
     }
 
@@ -246,6 +261,7 @@ public final class ItemInvocationCoordinator {
         // 2. Poll targeted single-app live AX coordinates and verify live pixel ownership via
         //    AXUIElementCopyElementAtPosition before posting any HID click.
         var verifiedFrame: BarwiseRect?
+        var verifiedAXItem: AXMenuBarItemInfo?
         var resolvedPID: Int32 = item.pid ?? 0
         var resolvedBundleID: String = item.bundleID ?? candidateBundleIDs.first ?? ""
         var resolvedItemIndex: Int = item.axItemIndex
@@ -275,6 +291,7 @@ public final class ItemInvocationCoordinator {
                 switch verification {
                 case .verifiedTarget:
                     verifiedFrame = frame
+                    verifiedAXItem = matched
                     resolvedPID = matched.pid
                     resolvedBundleID = matched.bundleID
                     resolvedItemIndex = matched.itemIndex
@@ -298,6 +315,7 @@ public final class ItemInvocationCoordinator {
                         excludingPID: matched.pid
                     ) {
                         verifiedFrame = frame
+                        verifiedAXItem = matched
                         resolvedPID = matched.pid
                         resolvedBundleID = matched.bundleID
                         resolvedItemIndex = matched.itemIndex
@@ -335,11 +353,36 @@ public final class ItemInvocationCoordinator {
             return
         }
 
-        // 3. Dispatch tagged HID-sourced click at the verified revealed item's center.
+        // Capture the crisp, unselected status item graphic right before clicking it
+        // (covers items that overflowed behind the notch during startup capture).
+        if let verifiedAXItem {
+            await onBeforeTransientClick?(item, verifiedAXItem)
+        }
+
+        // 3. Snapshot any pre-existing windows owned by the target BEFORE dispatching the click
+        //    so permanent background windows (e.g. Qt/Electron tray apps with a hidden/normal window
+        //    at layer=0 near y=34 like Windscribe) never falsely look like an open menu bar popover.
         let clickPoint = BarwisePoint(
             x: frame.x + frame.width * 0.5,
             y: frame.y + frame.height * 0.5
         )
+        let display = screens.displayGeometry(containing: clickPoint)
+        let menuBarBottomY = display.screenBounds.y + display.menuBarHeight
+
+        var preClickWindowFrames: [UInt32: BarwiseRect] = [:]
+        if resolvedPID > 0 {
+            let baseline = visibility.core.detectOpenPopoverWindows(
+                ownerPID: resolvedPID,
+                windows: windowList.listWindows(),
+                menuBarBottomY: menuBarBottomY,
+                screenBounds: display.screenBounds
+            )
+            for win in baseline {
+                preClickWindowFrames[win.windowId] = win.effectiveBounds
+            }
+        }
+
+        // Dispatch tagged HID-sourced click at the verified revealed item's center.
         guard accessibility.sendHIDClick(at: clickPoint) else {
             let msg = "Failed to dispatch HID click for \(item.fullDisplayName)."
             lastInvocationError = msg
@@ -349,9 +392,6 @@ public final class ItemInvocationCoordinator {
         accessibility.scheduleSnapshotRefresh()
 
         // 4. Watch for the app's popover / MenuBarExtra(.window) / NSMenu to appear and then close.
-        let display = screens.displayGeometry(containing: clickPoint)
-        let menuBarBottomY = display.screenBounds.y + display.menuBarHeight
-
         var elapsedWaitMs: Int64 = 0
         var sawPopoverOpen = false
 
@@ -363,16 +403,35 @@ public final class ItemInvocationCoordinator {
             }
             elapsedWaitMs += Self.popoverPollIntervalMs
 
-            let openWindows: [ClassifiedPopoverWindow]
+            let activePopoverWindows: [ClassifiedPopoverWindow]
             if resolvedPID > 0 {
-                openWindows = visibility.core.detectOpenPopoverWindows(
+                let rawOpen = visibility.core.detectOpenPopoverWindows(
                     ownerPID: resolvedPID,
                     windows: windowList.listWindows(),
                     menuBarBottomY: menuBarBottomY,
                     screenBounds: display.screenBounds
                 )
+                activePopoverWindows = rawOpen.filter { win in
+                    // Ignore windows that already existed at the exact same bounds before the click.
+                    if let baselineBounds = preClickWindowFrames[win.windowId],
+                       framesNearlyEqual(win.effectiveBounds, baselineBounds)
+                    {
+                        return false
+                    }
+                    // Elevated floating popovers/menus (layer >= 3: NSPopover, NSMenu, MenuBarExtra)
+                    // always count as active menu bar UI.
+                    if win.layer >= 3 {
+                        return true
+                    }
+                    // Standard desktop windows (layer <= 0) only count as a menu-bar popover when
+                    // anchored horizontally near the clicked status item; normal app windows opened
+                    // elsewhere on screen (e.g. x=0) must not hold the menu bar icon hostage.
+                    let horizontalSlack = 240.0
+                    return clickPoint.x >= (win.effectiveBounds.x - horizontalSlack)
+                        && clickPoint.x <= (win.effectiveBounds.x + win.effectiveBounds.width + horizontalSlack)
+                }
             } else {
-                openWindows = []
+                activePopoverWindows = []
             }
 
             let isAXMenuSelected = resolvedPID > 0 && accessibility.isMenuBarItemSelected(
@@ -381,21 +440,35 @@ public final class ItemInvocationCoordinator {
                 itemIndex: resolvedItemIndex
             )
 
-            if !openWindows.isEmpty || isAXMenuSelected {
+            if !activePopoverWindows.isEmpty || isAXMenuSelected {
                 sawPopoverOpen = true
             } else if sawPopoverOpen {
-                // Popover/menu opened and has now closed — re-hide cleanly!
+                // Popover/menu opened and has now closed — capture updated unselected graphic before re-hiding!
+                if let rehideHook = onBeforeTransientRehide, let verifiedAXItem {
+                    try? await clock.sleep(for: .milliseconds(120))
+                    if !Task.isCancelled {
+                        await rehideHook(item, verifiedAXItem)
+                    }
+                }
                 onDiagnosticLog?(
                     "Transient reveal finished for \(item.fullDisplayName) after \(elapsedWaitMs)ms (menu/popover closed)"
                 )
                 return
             } else if elapsedWaitMs >= Self.noWindowSafetyTimeoutMs {
-                // Decision 3: 2s safety timeout when no popover/menu window ever opened.
+                // Decision 3: 2s safety timeout when no popover/menu window ever opened (e.g. one-click toggle).
+                if let rehideHook = onBeforeTransientRehide, let verifiedAXItem {
+                    await rehideHook(item, verifiedAXItem)
+                }
                 onDiagnosticLog?(
                     "Transient reveal safety timeout (\(Self.noWindowSafetyTimeoutMs)ms) reached for \(item.fullDisplayName); re-hiding"
                 )
                 return
             }
+        }
+        if !Task.isCancelled {
+            onDiagnosticLog?(
+                "Transient reveal max watch duration (\(Self.maxPopoverWatchDurationMs)ms) reached for \(item.fullDisplayName); re-hiding"
+            )
         }
     }
 
@@ -427,6 +500,7 @@ public final class ItemInvocationCoordinator {
                 appendUnique("com.apple.TextInputMenuAgent")
             default:
                 appendUnique("com.apple.controlcenter")
+                appendUnique("com.apple.MenuBarAgent")
                 appendUnique("com.apple.systemuiserver")
             }
         }
@@ -493,7 +567,7 @@ public final class ItemInvocationCoordinator {
         guard let hit else {
             return .ambiguous
         }
-        if hit.bundleID.isEmpty || hit.bundleID == "com.apple.MenuBarAgent" {
+        if hit.bundleID.isEmpty {
             return .ambiguous
         }
 
@@ -506,8 +580,15 @@ public final class ItemInvocationCoordinator {
                     ? .verifiedTarget
                     : .differentApp(bundleID: hit.bundleID, pid: hit.pid)
             }
+            if hit.bundleID == "com.apple.MenuBarAgent" {
+                return .ambiguous
+            }
             // Control Center returned Clock/BentoBox or another unmanageable module.
             return .differentApp(bundleID: hit.bundleID, pid: hit.pid)
+        }
+
+        if hit.bundleID == "com.apple.MenuBarAgent" {
+            return .ambiguous
         }
 
         if (matched.pid > 0 && hit.pid == matched.pid) || candidateBundleIDs.contains(hit.bundleID) {

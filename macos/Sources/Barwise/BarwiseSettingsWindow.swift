@@ -7,6 +7,7 @@ import SwiftUI
 final class BarwiseSettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     let model: BarwiseSettingsModel
+    var onVisibilityChanged: ((Bool) -> Void)?
 
     init(
         visibility: VisibilityCoordinator,
@@ -47,21 +48,31 @@ final class BarwiseSettingsWindowController: NSObject, NSWindowDelegate {
     func close() {
         cleanupLivePreviewState()
         window?.orderOut(nil)
+        onVisibilityChanged?(false)
     }
 
     func windowWillClose(_ notification: Notification) {
         cleanupLivePreviewState()
+        onVisibilityChanged?(false)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        model.scheduleSyncFromCoordinators(refreshSystemHealth: true)
     }
 
     func showOrFocus(pane: BarwiseSettingsPane? = nil) {
         if let pane {
             model.selectedPane = pane
         }
-        model.syncFromCoordinators(refreshSystemHealth: true)
+
+        // Notify AppDelegate first so NSApp transitions to .regular (Cmd+Tab + Dock visible)
+        // before bringing the Settings window to the front.
+        onVisibilityChanged?(true)
 
         if let existing = window {
-            NSApp.activate()
+            NSApp.activate(ignoringOtherApps: true)
             existing.makeKeyAndOrderFront(nil)
+            model.scheduleSyncFromCoordinators(refreshSystemHealth: true)
             return
         }
 
@@ -101,8 +112,10 @@ final class BarwiseSettingsWindowController: NSObject, NSWindowDelegate {
         win.setFrameAutosaveName("BarwiseSettingsWindow")
         window = win
 
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
+        // Sync fresh system health asynchronously on the next runloop turn so the window opens instantaneously.
+        model.scheduleSyncFromCoordinators(refreshSystemHealth: true)
     }
 
     private func cleanupLivePreviewState() {

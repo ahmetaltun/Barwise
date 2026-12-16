@@ -372,30 +372,50 @@ enum AppMetadataResolver {
         }
 
         if let bundleID {
-            if let cached = iconCache[bundleID] {
+            let bucketPt: CGFloat = size <= 24 ? 24 : 40
+            let cacheKey = "\(bundleID)@\(Int(bucketPt))"
+            if let cached = iconCache[cacheKey] {
                 return cached
             }
+            var rawIcon: NSImage?
             if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }),
                let appIcon = running.icon
             {
-                iconCache[bundleID] = appIcon
-                return appIcon
-            }
-            if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                let appIcon = NSWorkspace.shared.icon(forFile: appURL.path)
-                iconCache[bundleID] = appIcon
-                return appIcon
-            }
-            if bundleID.hasPrefix("file://"), let url = URL(string: bundleID) {
+                rawIcon = appIcon
+            } else if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                rawIcon = NSWorkspace.shared.icon(forFile: appURL.path)
+            } else if bundleID.hasPrefix("file://"), let url = URL(string: bundleID) {
                 let appBundleURL = url.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-                let appIcon = NSWorkspace.shared.icon(forFile: appBundleURL.path)
-                iconCache[bundleID] = appIcon
-                return appIcon
+                rawIcon = NSWorkspace.shared.icon(forFile: appBundleURL.path)
             }
-            iconCache[bundleID] = fallbackIcon
+
+            if let rawIcon {
+                let thumb = rasterizedThumbnail(rawIcon, sizePt: bucketPt)
+                iconCache[cacheKey] = thumb
+                return thumb
+            }
+            iconCache[cacheKey] = fallbackIcon
             return fallbackIcon
         }
 
         return fallbackIcon
+    }
+
+    /// Downsamples multi-resolution `.icns` app icons (often 1024×1024) into a crisp `@2x` thumbnail
+    /// so SwiftUI grids and floating bars stay 120fps smooth with minimal GPU texture memory.
+    private static func rasterizedThumbnail(_ source: NSImage, sizePt: CGFloat) -> NSImage {
+        let targetSize = NSSize(width: sizePt, height: sizePt)
+        let image = NSImage(size: targetSize, flipped: false) { rect in
+            NSGraphicsContext.current?.imageInterpolation = .high
+            source.draw(
+                in: rect,
+                from: NSRect(origin: .zero, size: source.size),
+                operation: .sourceOver,
+                fraction: 1.0
+            )
+            return true
+        }
+        image.isTemplate = source.isTemplate
+        return image
     }
 }

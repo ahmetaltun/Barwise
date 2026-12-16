@@ -546,28 +546,66 @@ fn encode_binary_plist(value: &Value, context: &str) -> Result<Vec<u8>, BarwiseE
 }
 
 fn decode_app_key_kind(dict: &Dictionary) -> AppKeyKind {
-    if let Some(bundle_id) = dict
-        .get("bundle")
-        .and_then(Value::as_dictionary)
-        .and_then(|inner| inner.get("_0"))
-        .and_then(Value::as_string)
-    {
-        return AppKeyKind::Bundle {
-            bundle_id: bundle_id.to_string(),
-        };
+    if let Some(bundle_val) = dict.get("bundle") {
+        if let Some(bundle_id) = bundle_val
+            .as_dictionary()
+            .and_then(|inner| inner.get("_0"))
+            .and_then(Value::as_string)
+            .or_else(|| bundle_val.as_string())
+        {
+            return AppKeyKind::Bundle {
+                bundle_id: bundle_id.to_string(),
+            };
+        }
     }
 
-    if let Some(relative_url) = dict
-        .get("adhocBinary")
-        .and_then(Value::as_dictionary)
-        .and_then(|inner| inner.get("_0"))
-        .and_then(Value::as_dictionary)
-        .and_then(|inner| inner.get("relative"))
-        .and_then(Value::as_string)
-    {
-        return AppKeyKind::AdhocBinary {
-            relative_url: relative_url.to_string(),
-        };
+    if let Some(adhoc_val) = dict.get("adhocBinary") {
+        if let Some(relative_url) = adhoc_val
+            .as_dictionary()
+            .and_then(|inner| inner.get("_0"))
+            .and_then(|v| {
+                v.as_dictionary()
+                    .and_then(|d| d.get("relative"))
+                    .and_then(Value::as_string)
+                    .or_else(|| v.as_string())
+            })
+            .or_else(|| adhoc_val.as_string())
+        {
+            return AppKeyKind::AdhocBinary {
+                relative_url: relative_url.to_string(),
+            };
+        }
+    }
+
+    // Forward-compatibility fallback for alternative Apple key wrapper names (e.g. macOS 27.3+
+    // signedBinary / bundleIdentifier / identifier / url nested under `_0` or directly).
+    for candidate_key in ["bundleIdentifier", "identifier", "signedBinary", "url"] {
+        if let Some(val) = dict.get(candidate_key) {
+            if let Some(extracted) = val
+                .as_string()
+                .or_else(|| {
+                    val.as_dictionary()
+                        .and_then(|inner| inner.get("_0"))
+                        .and_then(|v| {
+                            v.as_string().or_else(|| {
+                                v.as_dictionary()
+                                    .and_then(|d| d.get("relative"))
+                                    .and_then(Value::as_string)
+                            })
+                        })
+                })
+                .filter(|s| !s.trim().is_empty())
+            {
+                if extracted.starts_with("file://") || extracted.contains('/') {
+                    return AppKeyKind::AdhocBinary {
+                        relative_url: extracted.to_string(),
+                    };
+                }
+                return AppKeyKind::Bundle {
+                    bundle_id: extracted.to_string(),
+                };
+            }
+        }
     }
 
     let keys: Vec<&str> = dict.keys().map(String::as_str).collect();

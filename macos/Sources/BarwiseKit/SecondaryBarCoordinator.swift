@@ -42,14 +42,76 @@ public enum BarwiseBarLayoutMetrics {
         Double(config.horizontalPaddingPt) * 2.0
     }
 
+    public static func contentWidth(
+        for item: BarwiseBarItem,
+        config: BarwiseBarConfig,
+        capturedContentWidthPt: Double? = nil
+    ) -> Double {
+        let baseIconWidth = Double(config.iconSizePt)
+        // Whenever a captured menu bar graphic is available, BarwiseTileView renders ONLY the
+        // graphic (never icon + liveText), so never fall through to liveText width estimation.
+        if let captured = capturedContentWidthPt, captured.isFinite, captured > 0.0 {
+            return min(180.0, max(baseIconWidth, captured))
+        }
+        if let liveText = item.liveText, !liveText.isEmpty {
+            // Compact live readout pill (icon + live metric text, e.g., "60°C", "80%").
+            let estimatedTextW = min(110.0, max(24.0, Double(liveText.count) * 6.8 + 8.0))
+            return min(180.0, baseIconWidth + 4.0 + estimatedTextW)
+        }
+        return baseIconWidth
+    }
+
+    public static func tileWidth(
+        for item: BarwiseBarItem,
+        config: BarwiseBarConfig,
+        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil,
+        capturedContentWidthPt: Double? = nil
+    ) -> Double {
+        let spacing = Double((resolvedSpacing ?? defaultResolvedSpacing(for: config)).effectiveSpacingPt)
+        let contentW = contentWidth(
+            for: item,
+            config: config,
+            capturedContentWidthPt: capturedContentWidthPt
+        )
+        if config.showLabels {
+            return max(62.0, max(contentW, Double(config.iconSizePt) + 36.0)) + spacing
+        }
+        return contentW + spacing
+    }
+
+    public static func hoverHighlightWidth(
+        for item: BarwiseBarItem,
+        config: BarwiseBarConfig,
+        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil,
+        capturedContentWidthPt: Double? = nil
+    ) -> Double {
+        let resolved = resolvedSpacing ?? defaultResolvedSpacing(for: config)
+        let hoverPad = Double(resolved.effectiveHoverPaddingPt)
+        let contentW = contentWidth(
+            for: item,
+            config: config,
+            capturedContentWidthPt: capturedContentWidthPt
+        )
+        if config.showLabels {
+            return max(62.0, max(contentW, Double(config.iconSizePt) + 36.0)) + hoverPad
+        }
+        return contentW + hoverPad
+    }
+
     public static func entryWidth(
         for entry: BarwiseBarEntry,
         config: BarwiseBarConfig,
-        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil
+        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil,
+        itemContentWidthProvider: ((BarwiseBarItem) -> Double?)? = nil
     ) -> Double {
         switch entry {
-        case .item:
-            return tileWidth(for: config, resolvedSpacing: resolvedSpacing)
+        case .item(let item):
+            return tileWidth(
+                for: item,
+                config: config,
+                resolvedSpacing: resolvedSpacing,
+                capturedContentWidthPt: itemContentWidthProvider?(item)
+            )
         case .separator(let separator):
             return Double(BarwiseCoreBindings.separatorTotalWidthPt(separator: separator))
         }
@@ -73,14 +135,20 @@ public enum BarwiseBarLayoutMetrics {
     public static func requiredContentWidth(
         entries: [BarwiseBarEntry],
         config: BarwiseBarConfig,
-        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil
+        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil,
+        itemContentWidthProvider: ((BarwiseBarItem) -> Double?)? = nil
     ) -> Double {
         let itemsWidth: Double
         if entries.isEmpty {
             itemsWidth = 156.0
         } else {
             itemsWidth = entries.reduce(0.0) { partial, entry in
-                partial + entryWidth(for: entry, config: config, resolvedSpacing: resolvedSpacing)
+                partial + entryWidth(
+                    for: entry,
+                    config: config,
+                    resolvedSpacing: resolvedSpacing,
+                    itemContentWidthProvider: itemContentWidthProvider
+                )
             }
         }
         return itemsWidth + horizontalChromeWidth(for: config)
@@ -93,12 +161,18 @@ public enum BarwiseBarLayoutMetrics {
         barFrame: BarwiseRect,
         entries: [BarwiseBarEntry],
         config: BarwiseBarConfig,
-        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil
+        resolvedSpacing: ResolvedBarwiseBarSpacing? = nil,
+        itemContentWidthProvider: ((BarwiseBarItem) -> Double?)? = nil
     ) -> Int {
         guard !entries.isEmpty else { return 0 }
         var cursor = barFrame.x + Double(config.horizontalPaddingPt)
         for (index, entry) in entries.enumerated() {
-            let width = entryWidth(for: entry, config: config, resolvedSpacing: resolvedSpacing)
+            let width = entryWidth(
+                for: entry,
+                config: config,
+                resolvedSpacing: resolvedSpacing,
+                itemContentWidthProvider: itemContentWidthProvider
+            )
             let midpoint = cursor + width * 0.5
             if cursorX < midpoint {
                 return index
@@ -139,10 +213,18 @@ public final class SecondaryBarCoordinator {
     public var onPresentationChanged: (() -> Void)?
     /// Called whenever `isSettingsPreviewPinned` changes (including auto-unpin on Pause, Presentation Mode, or Esc).
     public var onSettingsPreviewPinnedChanged: ((Bool) -> Void)?
+    /// Optional provider returning the natural display width (in points) of a live-captured menu bar graphic.
+    public var itemContentWidthProvider: ((BarwiseBarItem) -> Double?)?
+    /// Optional provider returning currently running app bundle IDs so quit apps are omitted from Barwise Bar.
+    public var runningBundleIDsProvider: (() -> Set<String>)?
 
     private var autoHideTask: Task<Void, Never>?
     private var anchorHoverTask: Task<Void, Never>?
+    private var liveRefreshTask: Task<Void, Never>?
     private var liveSpacingPreviewOverride: ResolvedBarwiseBarSpacing?
+    /// Locks the cursor location at the moment the Barwise Bar opens in `.atCursor` mode
+    /// so subsequent live AX / visual refreshes never make the floating bar chase the pointer.
+    private var lockedCursorPoint: BarwisePoint?
 
     public init(
         visibility: VisibilityCoordinator,
@@ -212,7 +294,8 @@ public final class SecondaryBarCoordinator {
             let all = BarwiseItemCatalog.buildAllItems(
                 visibility: visibility,
                 accessibility: accessibility,
-                appDisplayName: appDisplayNameProvider
+                appDisplayName: appDisplayNameProvider,
+                runningBundleIDs: runningBundleIDsProvider?()
             )
             items = all.filter { item in
                 switch item.section {
@@ -229,14 +312,17 @@ public final class SecondaryBarCoordinator {
                 separators: visibility.config.separators,
                 customOrder: visibility.config.barwiseBarOrder
             )
+            if !wasVisible {
+                lockedCursorPoint = screens.currentMouseLocation()
+                scheduleDelayedAutoHideIfNeeded()
+                startLiveRefreshLoopIfNeeded()
+            }
             isPanelVisible = true
             panelFrame = computePanelFrame(forEntries: entries)
-
-            if !wasVisible {
-                scheduleDelayedAutoHideIfNeeded()
-            }
         } else {
             cancelTimers()
+            stopLiveRefreshLoop()
+            lockedCursorPoint = nil
             if (state.isPaused || presentationActive) && isSettingsPreviewPinned {
                 isSettingsPreviewPinned = false
                 onSettingsPreviewPinnedChanged?(false)
@@ -260,11 +346,12 @@ public final class SecondaryBarCoordinator {
     ) -> BarwiseRect {
         let size = explicitSize ?? estimatedPanelSize(entries: entries)
         let display = screens.activeDisplayGeometry()
+        let anchorCursor = lockedCursorPoint ?? screens.currentMouseLocation()
         return visibility.core.computeBarwiseBarFrame(
             position: barConfig.position,
             panelSize: size,
             anchorFrame: screens.anchorStatusItemFrame(),
-            cursorPoint: screens.currentMouseLocation(),
+            cursorPoint: anchorCursor,
             display: display
         )
     }
@@ -276,11 +363,12 @@ public final class SecondaryBarCoordinator {
     ) -> BarwiseRect {
         let size = explicitSize ?? estimatedPanelSize(itemCount: count)
         let display = screens.activeDisplayGeometry()
+        let anchorCursor = lockedCursorPoint ?? screens.currentMouseLocation()
         return visibility.core.computeBarwiseBarFrame(
             position: barConfig.position,
             panelSize: size,
             anchorFrame: screens.anchorStatusItemFrame(),
-            cursorPoint: screens.currentMouseLocation(),
+            cursorPoint: anchorCursor,
             display: display
         )
     }
@@ -292,7 +380,8 @@ public final class SecondaryBarCoordinator {
         let requiredWidth = BarwiseBarLayoutMetrics.requiredContentWidth(
             entries: entries,
             config: cfg,
-            resolvedSpacing: resolvedSpacing
+            resolvedSpacing: resolvedSpacing,
+            itemContentWidthProvider: itemContentWidthProvider
         )
         let totalWidth = min(displayMaxWidth, max(44.0, requiredWidth))
         let totalHeight = BarwiseBarLayoutMetrics.panelHeight(for: cfg)
@@ -388,9 +477,32 @@ public final class SecondaryBarCoordinator {
 
     public func stop() {
         cancelTimers()
+        stopLiveRefreshLoop()
     }
 
     // MARK: - Helpers
+
+    /// Lightweight background AX refresh strictly while the floating Barwise Bar is open so live
+    /// status readouts (e.g., temperatures, percentages, timers) stay fresh with zero idle CPU when closed.
+    private func startLiveRefreshLoopIfNeeded() {
+        guard liveRefreshTask == nil else { return }
+        liveRefreshTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled, self.isPanelVisible {
+                do {
+                    try await self.clock.sleep(for: .milliseconds(1_500))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, self.isPanelVisible else { return }
+                self.accessibility.scheduleSnapshotRefresh()
+            }
+        }
+    }
+
+    private func stopLiveRefreshLoop() {
+        liveRefreshTask?.cancel()
+        liveRefreshTask = nil
+    }
 
     private func scheduleDelayedAutoHideIfNeeded() {
         guard !isSettingsPreviewPinned, barConfig.autoHide == .delayedTimer else { return }

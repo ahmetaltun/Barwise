@@ -28,6 +28,8 @@ public final class VisibilityCoordinator {
     public private(set) var lastErrorMessage: String?
     public private(set) var recoveryNotice: String?
     public private(set) var transientRevealTarget: VisibilityTarget?
+    public private(set) var startupCaptureRevealTargets: Set<VisibilityTarget> = []
+    public private(set) var isInitialReconcileDeferred: Bool = false
     public var activeDisplayID: String = "main"
     /// Disabled by default on macOS 27.2.1 (`L-017` / `M-018`): hidden apps retain stale on-screen
     /// `AXExtrasMenuBar` frames even after `MenuBarAgent` hides them visually.
@@ -76,7 +78,7 @@ public final class VisibilityCoordinator {
 
     // MARK: - Lifecycle & Crash Recovery
 
-    public func start() {
+    public func start(deferInitialReconcile: Bool = false) {
         guard !isStarted else { return }
         isStarted = true
 
@@ -106,11 +108,42 @@ public final class VisibilityCoordinator {
             }
         )
 
-        // 4. Reconcile initial layout unless paused (e.g., crash-loop breaker engaged)
+        // 4. Populate initial tracked apps & positions; defer mutating isAllowed when the app
+        //    is running a fast pre-hide menu bar visual capture pass on launch.
+        if deferInitialReconcile {
+            isInitialReconcileDeferred = true
+            if let tracked = try? backend.readTrackedApplications() {
+                discoveredApps = tracked
+            }
+            if let positions = try? backend.readPreferredPositions() {
+                preferredPositions = positions
+            }
+            notifyChanged()
+        } else {
+            isInitialReconcileDeferred = false
+            refreshAndReconcile()
+        }
+    }
+
+    /// Completes a deferred initial launch reconcile (after startup pre-hide widget capture finishes).
+    public func completeDeferredInitialReconcile() {
+        guard isInitialReconcileDeferred else { return }
+        isInitialReconcileDeferred = false
+        refreshAndReconcile()
+    }
+
+    /// Temporarily reveals a small batch of hidden targets at startup solely to capture their
+    /// native menu bar graphics (when they overflowed behind the notch during initial launch).
+    /// Passing an empty set immediately restores normal reconciled hiding.
+    public func setStartupCaptureRevealTargets(_ targets: Set<VisibilityTarget>) {
+        guard startupCaptureRevealTargets != targets else { return }
+        startupCaptureRevealTargets = targets
         refreshAndReconcile()
     }
 
     public func handleCleanQuit() {
+        isInitialReconcileDeferred = false
+        startupCaptureRevealTargets.removeAll()
         stallVerificationTask?.cancel()
         stallVerificationTask = nil
         layoutDebounceTask?.cancel()
@@ -120,6 +153,7 @@ public final class VisibilityCoordinator {
     }
 
     private func scheduleCoalescedLayoutRefresh() {
+        guard !isInitialReconcileDeferred else { return }
         layoutDebounceTask?.cancel()
         layoutDebounceTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -128,7 +162,7 @@ public final class VisibilityCoordinator {
             } catch {
                 return
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !self.isInitialReconcileDeferred else { return }
             self.onExternalLayoutChanged?()
             self.refreshAndReconcile()
         }
@@ -392,6 +426,7 @@ public final class VisibilityCoordinator {
         placeAtLeftEdge: Bool = false
     ) {
         restoreTransientPositionBackupIfNeeded()
+        startupCaptureRevealTargets.removeAll()
         if placeAtLeftEdge {
             applyTemporaryLeftEdgePosition(for: target, preferredPositionKey: preferredPositionKey)
         }
@@ -408,6 +443,8 @@ public final class VisibilityCoordinator {
             }
             return
         }
+        isInitialReconcileDeferred = false
+        startupCaptureRevealTargets.removeAll()
         transientRevealTarget = nil
         refreshAndReconcile()
         restoreTransientPositionBackupIfNeeded()
@@ -472,9 +509,8 @@ public final class VisibilityCoordinator {
             activeDisplayMode: activeDisplayRevealMode()
         )
         let decisions = rawDecisions.map { decision -> TargetVisibilityDecision in
-            if let transient = transientRevealTarget,
-               decision.target == transient,
-               !engineState.isPaused
+            if !engineState.isPaused,
+               (decision.target == transientRevealTarget || startupCaptureRevealTargets.contains(decision.target))
             {
                 return TargetVisibilityDecision(
                     target: decision.target,
@@ -668,6 +704,8 @@ public final class VisibilityCoordinator {
         stallVerificationTask?.cancel()
         stallVerificationTask = nil
         stallDetectedTargets = []
+        isInitialReconcileDeferred = false
+        startupCaptureRevealTargets.removeAll()
         transientRevealTarget = nil
         restoreTransientPositionBackupIfNeeded()
 
@@ -790,7 +828,7 @@ public final class VisibilityCoordinator {
         }
     }
 
-    public static func extractBundleID(fromPositionKey key: String) -> String? {
+    nonisolated public static func extractBundleID(fromPositionKey key: String) -> String? {
         guard key.hasPrefix("status:") else { return nil }
         let remainder = key.dropFirst("status:".count)
         guard let separatorRange = remainder.range(of: "::") else { return nil }

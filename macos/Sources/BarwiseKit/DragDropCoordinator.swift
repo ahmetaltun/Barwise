@@ -146,7 +146,7 @@ public final class DragDropCoordinator {
             else { return }
             tryBeginDragIn(at: event.location)
 
-        case .rightMouseDown:
+        case .rightMouseDown, .rightMouseUp:
             break
 
         case .leftMouseDragged:

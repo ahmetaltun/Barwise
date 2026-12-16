@@ -6,13 +6,12 @@ Hard technical, operational, and quality boundaries for all work in this reposit
 
 ## P0 — Execution & Host Safety
 
-1. **Never execute `Barwise.app` on the host machine.**
-   - Do **not** run `open Barwise.app`, `swift run Barwise`, or launch the compiled macOS binary on the host (`macOS 15.8.3`).
-   - Allowed on host: `cargo build`, `cargo test`, `cargo clippy`, `swift build`, `swift test` (pure non-UI/unit test targets only), `uniffi-bindgen`, packaging scripts (`scripts/bundle-app.sh`, `scripts/bundle-fake-items.sh`), static checks, and remote VM controllers (`scripts/deploy-vm.sh`, `scripts/vm-run.sh`, `scripts/vm-verify.sh`) whose runtime actions execute strictly inside the macOS 27 UTM VM over SSH.
-2. **Never touch host macOS menu bar files or daemons.**
-   - Never read, write, or synchronize the host's `~/Library/Group Containers/group.com.apple.controlcenter/...` or `com.apple.MenuBar.plist`.
-   - Never kill/restart `MenuBarAgent` or send synthetic HID/Accessibility events on the host.
-   - All plist tests on the host MUST run against synthetic fixture files in temporary directories.
+1. **Safe local macOS 27 testing (no VM required on macOS 27+ hosts).**
+   - This workstation runs **macOS 27.3 (`arm64`)**, so `build/Barwise.app` may be launched directly for live development verification when the user requests it.
+   - All automated unit tests (`cargo test`, `swift test`, `./scripts/test-all.sh`) MUST still run strictly against synthetic fixture files in temporary directories and injected mock backends—never mutating live macOS preferences during unit tests.
+2. **Respect live user macOS menu bar files & daemons during automated tests.**
+   - Never touch `~/Library/Group Containers/group.com.apple.controlcenter/...` or `com.apple.MenuBar.plist` from unit tests or scripts.
+   - Never overwrite the user's installed `/Applications/Barwise.app` unless explicitly asked.
 3. **No destructive or unapproved git/system actions.**
    - Never force-push, rewrite shared history, or modify global user configs (`~/.gemini/config/`, global skills, global rules). All Barwise rules and skills stay inside this repository (`.agents/`).
 
@@ -23,9 +22,9 @@ Hard technical, operational, and quality boundaries for all work in this reposit
 4. **Apple Silicon (`arm64`) + macOS 27 (Golden Gate) only.**
    - Target `aarch64-apple-darwin` for Rust and `arm64` for Swift.
    - Do not add `x86_64` build matrices or legacy macOS 13–26 per-window (`CGWindowList` / 10,000-pt divider) code paths.
-5. **Zero Screen Recording permission in v1.**
-   - Do not import `ScreenCaptureKit`, call `CGWindowListCreateImage` / `CGRequestScreenCaptureAccess`, or add screen-capture entitlements in v1.
-   - Barwise Bar icons in v1 come strictly from app bundle icons (`NSRunningApplication` / `NSWorkspace`) and SF Symbols.
+5. **Optional, opt-in Screen Recording only (zero forced prompts).**
+   - Barwise must work out of the box without Screen Recording using crisp app icons, SF Symbols, and live Accessibility (`AXTitle` / `AXValue` / `AXHelp`) status readouts.
+   - `ScreenCaptureKit` (`SCScreenshotManager`) may be used strictly in `MenuBarImageCaptureService` to capture transparent-background native menu bar widget graphics (e.g., `Stats`, `AlDente`, `TG Pro`) ONLY when `CGPreflightScreenCaptureAccess()` is already `true` or the user explicitly clicks "Enable Live Visuals…" in Settings—never prompting automatically on launch and never storing captured images on disk.
 6. **Least-privilege permissions.**
    - Do not require Full Disk Access (FDA). Request only:
      - **Accessibility** (`AXIsProcessTrustedWithOptions`), and

@@ -74,6 +74,7 @@ final class GuidedOnboardingWindowController: NSObject, NSWindowDelegate {
     private var pollTimer: Timer?
     private var didNotifyCloseForCurrentShow = false
     let model: GuidedOnboardingModel
+    var onVisibilityChanged: ((Bool) -> Void)?
 
     init(
         permissionHealth: PermissionHealthCoordinator,
@@ -99,9 +100,10 @@ final class GuidedOnboardingWindowController: NSObject, NSWindowDelegate {
         didNotifyCloseForCurrentShow = false
         model.currentStep = initialStep
         model.refreshLiveChecks()
+        onVisibilityChanged?(true)
 
         if let existing = window {
-            NSApp.activate()
+            NSApp.activate(ignoringOtherApps: true)
             existing.makeKeyAndOrderFront(nil)
             startLivePolling()
             return
@@ -128,7 +130,7 @@ final class GuidedOnboardingWindowController: NSObject, NSWindowDelegate {
         win.center()
         window = win
 
-        NSApp.activate()
+        NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
         startLivePolling()
     }
@@ -136,11 +138,13 @@ final class GuidedOnboardingWindowController: NSObject, NSWindowDelegate {
     func close(markCompleted: Bool) {
         stopLivePolling()
         window?.orderOut(nil)
+        onVisibilityChanged?(false)
         notifyCloseIfNeeded(markCompleted: markCompleted)
     }
 
     func windowWillClose(_ notification: Notification) {
         stopLivePolling()
+        onVisibilityChanged?(false)
         notifyCloseIfNeeded(markCompleted: true)
     }
 

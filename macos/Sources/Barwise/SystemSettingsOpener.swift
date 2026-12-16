@@ -34,4 +34,15 @@ enum SystemSettingsOpener {
             NSWorkspace.shared.open(url)
         }
     }
+
+    /// Opens Privacy & Security → Screen & System Audio Recording.
+    static func openScreenRecordingSettings() {
+        let primary = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        if let url = URL(string: primary), NSWorkspace.shared.open(url) {
+            return
+        }
+        if let fallback = URL(string: "x-apple.systempreferences:com.apple.preference.security") {
+            NSWorkspace.shared.open(fallback)
+        }
+    }
 }

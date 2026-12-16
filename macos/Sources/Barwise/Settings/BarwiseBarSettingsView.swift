@@ -182,6 +182,64 @@ struct BarwiseBarSettingsView: View {
             }
 
             SwiftUI.Section {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: model.isScreenRecordingGranted ? "sparkles.tv.fill" : "photo.on.rectangle.angled")
+                        .foregroundStyle(model.isScreenRecordingGranted ? .green : .secondary)
+                        .font(.title3)
+                        .frame(width: 22)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("Native Menu Bar Widgets & Live Metrics")
+                                .font(.subheadline.weight(.medium))
+                            Text(model.isScreenRecordingGranted ? "Active" : "Optional")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(
+                                    (model.isScreenRecordingGranted ? Color.green : Color.secondary).opacity(0.15),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(model.isScreenRecordingGranted ? .green : .secondary)
+                        }
+                        Text(
+                            model.isScreenRecordingGranted
+                                ? "Captures crisp native menu bar graphics (e.g. Stats speeds, AlDente battery, TG Pro temps) alongside live AX readouts."
+                                : "Grant optional Screen Recording access to render custom menu bar widgets like Stats & AlDente instead of generic app icons. Live text readouts work automatically without it."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if model.isScreenRecordingGranted {
+                        Button("Refresh Now") {
+                            model.captureVisibleWidgetsNow()
+                        }
+                        .controlSize(.small)
+                    } else {
+                        HStack(spacing: 6) {
+                            Button("Enable Live Visuals…") {
+                                model.requestScreenRecordingAccess()
+                            }
+                            .controlSize(.small)
+
+                            Button("Quit & Reopen") {
+                                model.relaunchBarwise()
+                            }
+                            .controlSize(.small)
+                            .help("Relaunch Barwise after toggling Screen & System Audio Recording ON in System Settings")
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            } header: {
+                Text("Live Menu Bar Visuals")
+            }
+
+            SwiftUI.Section {
                 BarwiseBarSpacingSettingsSection(model: model)
             } header: {
                 Text("Item Spacing")

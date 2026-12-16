@@ -51,6 +51,8 @@ public struct AXMenuBarItemInfo: Equatable, Hashable, Sendable {
     public var itemIndex: Int
     public var autosaveName: String?
     public var accessibilityDescription: String?
+    public var helpText: String?
+    public var liveText: String?
     public var frame: BarwiseRect?
     public var isVisibleOnBar: Bool
 
@@ -61,6 +63,8 @@ public struct AXMenuBarItemInfo: Equatable, Hashable, Sendable {
         itemIndex: Int = 0,
         autosaveName: String? = nil,
         accessibilityDescription: String? = nil,
+        helpText: String? = nil,
+        liveText: String? = nil,
         frame: BarwiseRect? = nil,
         isVisibleOnBar: Bool = true
     ) {
@@ -70,13 +74,15 @@ public struct AXMenuBarItemInfo: Equatable, Hashable, Sendable {
         self.itemIndex = itemIndex
         self.autosaveName = autosaveName
         self.accessibilityDescription = accessibilityDescription
+        self.helpText = helpText
+        self.liveText = liveText
         self.frame = frame
         self.isVisibleOnBar = isVisibleOnBar
     }
 
     /// Best human-readable label for this individual status item (used for multi-item badges & tooltips).
     public var displayLabel: String? {
-        for candidate in [title, accessibilityDescription, autosaveName] {
+        for candidate in [title, accessibilityDescription, helpText, autosaveName] {
             if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
                !trimmed.isEmpty {
                 return trimmed
@@ -245,6 +251,9 @@ public protocol AccessibilityClient: Sendable {
     func liveExtraMenuBarItems(forBundleIDs bundleIDs: [String], preferredPID: Int32?) -> [AXMenuBarItemInfo]
     func isMenuBarItemSelected(bundleID: String, pid: Int32, itemIndex: Int) -> Bool
     func scheduleSnapshotRefresh()
+    /// Live single-point AX hit-test returning `.emptySpace`, `.overAppMenu`, or `.overStatusItem`
+    /// when Accessibility can inspect the exact element under `point`, or `nil` to fall back to cached geometry.
+    func liveEmptySpaceCheck(at point: BarwisePoint) -> EmptySpaceHitResult?
 }
 
 public extension AccessibilityClient {
@@ -299,6 +308,10 @@ public extension AccessibilityClient {
     }
 
     func scheduleSnapshotRefresh() {}
+
+    func liveEmptySpaceCheck(at point: BarwisePoint) -> EmptySpaceHitResult? {
+        nil
+    }
 }
 
 /// Protocol wrapping `CGWindowListCopyWindowInfo` for popover detection (`2.2`) and drag fallback (`2.4`).
@@ -337,6 +350,7 @@ public enum GlobalEventKind: Equatable, Hashable, Sendable {
     case mouseMoved
     case leftMouseDown
     case rightMouseDown
+    case rightMouseUp
     case leftMouseDragged
     case leftMouseUp
     case escapePressed

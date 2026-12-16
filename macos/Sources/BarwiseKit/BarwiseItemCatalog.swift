@@ -18,6 +18,12 @@ public struct BarwiseBarItem: Identifiable, Equatable, Hashable, Sendable {
     public var siblingCount: Int
     public var positionKey: String?
     public var isShowWhileFrontmost: Bool
+    /// Live status readout extracted from AX (e.g., "60°C", "80%", timer) for floating bar display.
+    public var liveText: String?
+    /// Rich hover tooltip text (e.g., AXHelp details from Stats or TG Pro).
+    public var helpText: String?
+    /// Natural menu bar width in points when known from live AX frame (e.g., 50pt for Stats widgets).
+    public var naturalWidthPt: Double?
 
     public init(
         id: String,
@@ -32,7 +38,10 @@ public struct BarwiseBarItem: Identifiable, Equatable, Hashable, Sendable {
         axItemIndex: Int = 0,
         siblingCount: Int = 1,
         positionKey: String? = nil,
-        isShowWhileFrontmost: Bool = false
+        isShowWhileFrontmost: Bool = false,
+        liveText: String? = nil,
+        helpText: String? = nil,
+        naturalWidthPt: Double? = nil
     ) {
         self.id = id
         self.target = target
@@ -47,6 +56,9 @@ public struct BarwiseBarItem: Identifiable, Equatable, Hashable, Sendable {
         self.siblingCount = siblingCount
         self.positionKey = positionKey
         self.isShowWhileFrontmost = isShowWhileFrontmost
+        self.liveText = liveText
+        self.helpText = helpText
+        self.naturalWidthPt = naturalWidthPt
     }
 
     /// Tooltip / primary label combining app name and sub-item label when an app owns multiple icons.
@@ -149,10 +161,16 @@ public enum BarwiseItemCatalog {
         case .display: return "sun.max.fill"
         case .sound: return "speaker.wave.2.fill"
         case .nowPlaying: return "play.circle.fill"
+        case .battery: return "battery.75percent"
         case .userSwitcher: return "person.crop.circle"
         case .timer: return "timer"
         case .timeMachine: return "clock.arrow.circlepath"
         case .vpn: return "network.badge.shield.half.filled"
+        case .accessibilityShortcuts: return "accessibility"
+        case .hearing: return "ear"
+        case .keyboardBrightness: return "light.max"
+        case .voiceControl: return "mic.circle"
+        case .weather: return "cloud.sun.fill"
         case .spotlight: return "magnifyingglass"
         case .textInput: return "globe"
         }
@@ -169,10 +187,16 @@ public enum BarwiseItemCatalog {
         case .display: return ["display", "brightness", "monitor", "screen"]
         case .sound: return ["sound", "volume", "audio", "speaker"]
         case .nowPlaying: return ["music", "media", "now playing", "audio"]
+        case .battery: return ["battery", "power", "charge", "energy"]
         case .userSwitcher: return ["user", "account", "login", "fast user switching"]
         case .timer: return ["timer", "clock", "countdown"]
         case .timeMachine: return ["backup", "time machine"]
         case .vpn: return ["vpn", "tunnel", "network"]
+        case .accessibilityShortcuts: return ["accessibility", "shortcuts", "a11y"]
+        case .hearing: return ["hearing", "headphone", "audio", "sound"]
+        case .keyboardBrightness: return ["keyboard", "backlight", "brightness"]
+        case .voiceControl: return ["voice", "speech", "dictation"]
+        case .weather: return ["weather", "temperature", "forecast"]
         case .spotlight: return ["spotlight", "search", "finder"]
         case .textInput: return ["keyboard", "input", "language", "layout"]
         }
@@ -184,7 +208,8 @@ public enum BarwiseItemCatalog {
     public static func buildAllItems(
         visibility: VisibilityCoordinator,
         accessibility: any AccessibilityClient,
-        appDisplayName: (String) -> String = defaultDisplayName(forBundleID:)
+        appDisplayName: (String) -> String = defaultDisplayName(forBundleID:),
+        runningBundleIDs: Set<String>? = nil
     ) -> [BarwiseBarItem] {
         let allAXItems = accessibility.allExtraMenuBarItems()
         var axByBundleID: [String: [AXMenuBarItemInfo]] = [:]
@@ -205,7 +230,9 @@ public enum BarwiseItemCatalog {
         // 1. Third-party tracked apps (excluding protected Barwise / system anchors)
         var seenAppIDs = Set<String>()
         for entry in visibility.discoveredApps {
-            guard let appID = entry.key.canonicalID,
+            guard let appID = entry.key.canonicalID
+                    ?? entry.location?.canonicalID
+                    ?? entry.menuItemLocations.first?.canonicalID,
                   !visibility.core.isProtectedAppID(appID),
                   seenAppIDs.insert(appID).inserted
             else {
@@ -228,30 +255,82 @@ public enum BarwiseItemCatalog {
                 }
             }
 
-            let candidatePositions = positionsByBundleID[appID] ?? []
+            // Omit apps that are not currently running so quit apps disappear immediately from
+            // the floating Barwise Bar and Quick Search (even before the background AX cache refreshes).
+            // Saved Hidden rules stay intact in config and take effect again automatically on relaunch.
+            if let runningBundleIDs {
+                var candidateBundles: [String] = [appID]
+                if let locID = entry.location?.canonicalID {
+                    candidateBundles.append(locID)
+                }
+                for loc in entry.menuItemLocations {
+                    if let helperID = loc.canonicalID {
+                        candidateBundles.append(helperID)
+                    }
+                }
+                for ax in matchingAX where !ax.bundleID.isEmpty {
+                    candidateBundles.append(ax.bundleID)
+                }
+                let isRunning = candidateBundles.contains { runningBundleIDs.contains($0) }
+                guard isRunning else { continue }
+            }
+
+            var candidatePositions = positionsByBundleID[appID] ?? []
+            if candidatePositions.isEmpty {
+                for loc in entry.menuItemLocations {
+                    if let helperID = loc.canonicalID, let helperPos = positionsByBundleID[helperID] {
+                        candidatePositions.append(contentsOf: helperPos)
+                    }
+                }
+            }
+            let sortedPositions = candidatePositions.sorted { $0.position > $1.position }
 
             if matchingAX.isEmpty {
-                items.append(
-                    BarwiseBarItem(
-                        id: "app:\(appID)::fallback",
-                        target: target,
-                        title: displayTitle,
-                        itemLabel: nil,
-                        subtitle: appID,
-                        section: section,
-                        sfSymbolName: "app.dashed",
-                        bundleID: appID,
-                        pid: nil,
-                        axItemIndex: 0,
-                        siblingCount: 1,
-                        positionKey: candidatePositions.first?.key,
-                        isShowWhileFrontmost: frontmost
+                if sortedPositions.count > 1 {
+                    // Preserve individual sub-items for multi-item apps (e.g., Stats) even when
+                    // macOS 27.2+ SDK tears down AXExtrasMenuBar children while hidden (`L-025`).
+                    let count = sortedPositions.count
+                    for (offset, pos) in sortedPositions.enumerated() {
+                        let resolvedLabel = BarwiseBarItem.labelFromPositionKey(pos.key)
+                        items.append(
+                            BarwiseBarItem(
+                                id: "app:\(appID)::\(offset)",
+                                target: target,
+                                title: displayTitle,
+                                itemLabel: resolvedLabel,
+                                subtitle: appID,
+                                section: section,
+                                sfSymbolName: nil,
+                                bundleID: appID,
+                                pid: nil,
+                                axItemIndex: offset,
+                                siblingCount: count,
+                                positionKey: pos.key,
+                                isShowWhileFrontmost: frontmost
+                            )
+                        )
+                    }
+                } else {
+                    items.append(
+                        BarwiseBarItem(
+                            id: "app:\(appID)::fallback",
+                            target: target,
+                            title: displayTitle,
+                            itemLabel: BarwiseBarItem.labelFromPositionKey(sortedPositions.first?.key),
+                            subtitle: appID,
+                            section: section,
+                            sfSymbolName: nil,
+                            bundleID: appID,
+                            pid: nil,
+                            axItemIndex: 0,
+                            siblingCount: 1,
+                            positionKey: sortedPositions.first?.key,
+                            isShowWhileFrontmost: frontmost
+                        )
                     )
-                )
+                }
             } else {
                 let count = matchingAX.count
-                // Sort candidate positions descending (left-to-right on menu bar) to align with AX item order.
-                let sortedPositions = candidatePositions.sorted { $0.position > $1.position }
                 for (offset, ax) in matchingAX.enumerated() {
                     let matchedPosKey = matchPositionKey(
                         axItem: ax,
@@ -274,7 +353,10 @@ public enum BarwiseItemCatalog {
                             axItemIndex: ax.itemIndex,
                             siblingCount: count,
                             positionKey: matchedPosKey,
-                            isShowWhileFrontmost: frontmost
+                            isShowWhileFrontmost: frontmost,
+                            liveText: ax.liveText,
+                            helpText: ax.helpText,
+                            naturalWidthPt: ax.frame?.width
                         )
                     )
                 }
@@ -452,10 +534,20 @@ public enum BarwiseItemCatalog {
         if hints.contains("display") || hints.contains("brightness") { return .display }
         if hints.contains("sound") || hints.contains("volume") { return .sound }
         if hints.contains("now playing") || hints.contains("nowplaying") { return .nowPlaying }
+        if hints.contains("battery") || hints.contains("com.apple.menuextra.battery") { return .battery }
         if hints.contains("user") || hints.contains("account") { return .userSwitcher }
         if hints.contains("timer") { return .timer }
         if hints.contains("time machine") || hints.contains("timemachine") { return .timeMachine }
         if hints.contains("vpn") { return .vpn }
+        if hints.contains("accessibility shortcut") || hints.contains("accessibilityshortcuts") {
+            return .accessibilityShortcuts
+        }
+        if hints.contains("hearing") { return .hearing }
+        if hints.contains("keyboard brightness") || hints.contains("keyboardbrightness") {
+            return .keyboardBrightness
+        }
+        if hints.contains("voice control") || hints.contains("voicecontrol") { return .voiceControl }
+        if hints.contains("weather") { return .weather }
         return nil
     }
 
@@ -469,10 +561,16 @@ public enum BarwiseItemCatalog {
         case .display: return "Display"
         case .sound: return "Sound"
         case .nowPlaying: return "Now Playing"
+        case .battery: return "Battery"
         case .userSwitcher: return "Fast User Switching"
         case .timer: return "Timer"
         case .timeMachine: return "Time Machine"
         case .vpn: return "VPN"
+        case .accessibilityShortcuts: return "Accessibility Shortcuts"
+        case .hearing: return "Hearing"
+        case .keyboardBrightness: return "Keyboard Brightness"
+        case .voiceControl: return "Voice Control"
+        case .weather: return "Weather"
         case .spotlight: return "Spotlight"
         case .textInput: return "Text Input"
         }

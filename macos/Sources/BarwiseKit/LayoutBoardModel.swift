@@ -147,7 +147,9 @@ public struct LayoutBoardSnapshot: Equatable, Sendable {
 
 /// Pure, host-testable projection & reorder planner for the Unified 3-Zone Visual Layout Editor (`A2`).
 public enum LayoutBoardModel {
-    /// Builds the 3-zone board from current `VisibilityCoordinator` data, applying live search & category filters.
+    /// Builds the 3-zone board from current `VisibilityCoordinator` data plus live `AXExtrasMenuBar`
+    /// items and running menu bar slots, applying live search & category filters so no live menu bar
+    /// app is ever missing from the Layout Editor.
     public static func build(
         discoveredApps: [TrackedAppEntry],
         systemControls: [SystemControlDescriptor],
@@ -156,6 +158,8 @@ public enum LayoutBoardModel {
         core: CoreBridge = CoreBridge(),
         searchQuery: String = "",
         filterKind: LayoutBoardFilterKind = .all,
+        axExtraItems: [AXMenuBarItemInfo] = [],
+        runningAppBundleIDs: Set<String> = [],
         appDisplayNameProvider: (String) -> String = { BarwiseItemCatalog.defaultDisplayName(forBundleID: $0) }
     ) -> LayoutBoardSnapshot {
         // Left-to-right visual order: larger distance from right edge appears further LEFT; Clock (0.0) is rightmost.
@@ -170,9 +174,20 @@ public enum LayoutBoardModel {
 
         if filterKind == .all || filterKind == .apps {
             var seenAppIDs = Set<String>()
+            var coveredHelperIDs = Set<String>()
             for entry in discoveredApps {
-                guard let appID = entry.key.canonicalID, seenAppIDs.insert(appID).inserted else {
+                guard let appID = entry.key.canonicalID
+                        ?? entry.location?.canonicalID
+                        ?? entry.menuItemLocations.first?.canonicalID,
+                      seenAppIDs.insert(appID).inserted
+                else {
                     continue
+                }
+                coveredHelperIDs.insert(appID)
+                for loc in entry.menuItemLocations {
+                    if let helperID = loc.canonicalID {
+                        coveredHelperIDs.insert(helperID)
+                    }
                 }
                 let target = VisibilityTarget.app(id: appID)
                 let protected = core.isProtectedAppID(appID)
@@ -197,6 +212,92 @@ public enum LayoutBoardModel {
                         sortPosition: matchedSlots.first?.position
                     )
                 )
+            }
+
+            // Merge any live third-party apps currently visible in AXExtrasMenuBar that haven't been
+            // flushed into group.com.apple.controlcenter.plist's trackedApplications yet.
+            let systemOwnedBundles: Set<String> = [
+                "com.apple.controlcenter",
+                "com.apple.MenuBarAgent",
+                "com.apple.Spotlight",
+                "com.apple.campo",
+                "com.apple.TextInputMenuAgent",
+                "com.apple.systemuiserver",
+                "com.apple.accessibility.AXVisualSupportAgent",
+                "com.barwise.app",
+            ]
+            for ax in axExtraItems {
+                let appID = ax.bundleID
+                guard !appID.isEmpty,
+                      !systemOwnedBundles.contains(appID),
+                      !coveredHelperIDs.contains(appID),
+                      !core.isProtectedAppID(appID),
+                      seenAppIDs.insert(appID).inserted
+                else {
+                    continue
+                }
+                coveredHelperIDs.insert(appID)
+                let target = VisibilityTarget.app(id: appID)
+                let section = effectiveSection(for: target, protected: false, config: config)
+                let frontmost = config.rules.first(where: { $0.target == target })?.showWhileFrontmost ?? false
+                let displayName = appDisplayNameProvider(appID)
+                let matchedSlots = matchingSlots(forBundleID: appID, displayName: displayName, in: sortedSlots)
+                items.append(
+                    LayoutBoardItem(
+                        id: canonicalBoardID(for: target),
+                        target: target,
+                        displayName: displayName,
+                        subtitle: appID,
+                        section: section,
+                        isProtected: false,
+                        isShowWhileFrontmost: frontmost,
+                        isAllowedInSystemPlist: true,
+                        bundleID: appID,
+                        sfSymbolName: nil,
+                        positionKeys: matchedSlots.map(\.key),
+                        sortPosition: matchedSlots.first?.position
+                    )
+                )
+            }
+
+            // Merge currently running third-party apps present in TrailingItemPreferredPositions
+            // (e.g., hidden macOS 27.2+ SDK apps or freshly launched apps missing from trackedApplications).
+            if !runningAppBundleIDs.isEmpty {
+                for slot in sortedSlots {
+                    guard slot.key.hasPrefix("status:"),
+                          !slot.key.contains("::barwise-sep-"),
+                          let appID = VisibilityCoordinator.extractBundleID(fromPositionKey: slot.key),
+                          runningAppBundleIDs.contains(appID),
+                          !systemOwnedBundles.contains(appID),
+                          !coveredHelperIDs.contains(appID),
+                          !core.isProtectedAppID(appID),
+                          seenAppIDs.insert(appID).inserted
+                    else {
+                        continue
+                    }
+                    coveredHelperIDs.insert(appID)
+                    let target = VisibilityTarget.app(id: appID)
+                    let section = effectiveSection(for: target, protected: false, config: config)
+                    let frontmost = config.rules.first(where: { $0.target == target })?.showWhileFrontmost ?? false
+                    let displayName = appDisplayNameProvider(appID)
+                    let matchedSlots = matchingSlots(forBundleID: appID, displayName: displayName, in: sortedSlots)
+                    items.append(
+                        LayoutBoardItem(
+                            id: canonicalBoardID(for: target),
+                            target: target,
+                            displayName: displayName,
+                            subtitle: appID,
+                            section: section,
+                            isProtected: false,
+                            isShowWhileFrontmost: frontmost,
+                            isAllowedInSystemPlist: nil,
+                            bundleID: appID,
+                            sfSymbolName: nil,
+                            positionKeys: matchedSlots.map(\.key),
+                            sortPosition: matchedSlots.first?.position
+                        )
+                    )
+                }
             }
 
             // Include configured rules for currently uninstalled/untracked apps so users can still inspect or move them.
@@ -622,6 +723,24 @@ public enum LayoutBoardModel {
     }
 
     private static func matchingSlots(
+        forBundleID appID: String,
+        displayName: String,
+        in sortedSlots: [PositionEntry]
+    ) -> [PositionEntry] {
+        var candidateOwners = Set<String>([appID.lowercased(), displayName.lowercased()])
+        if let lastSegment = appID.split(separator: ".").last {
+            candidateOwners.insert(String(lastSegment).lowercased())
+        }
+        return sortedSlots.filter { slot in
+            guard slot.key.hasPrefix("status:") else { return false }
+            if slot.key.contains("::barwise-sep-") { return false }
+            let body = String(slot.key.dropFirst("status:".count))
+            let owner = (body.components(separatedBy: "::").first ?? body).lowercased()
+            return candidateOwners.contains(owner)
+        }
+    }
+
+    private static func matchingSlots(
         forSystemControl control: SystemControlId,
         in sortedSlots: [PositionEntry]
     ) -> [PositionEntry] {
@@ -645,6 +764,8 @@ public enum LayoutBoardModel {
             prefixes = ["module:Display", "status:com.apple.controlcenter::Display"]
         case .nowPlaying:
             prefixes = ["module:NowPlaying", "status:com.apple.controlcenter::NowPlaying"]
+        case .battery:
+            prefixes = ["module:Battery", "status:com.apple.controlcenter::Battery", "status:com.apple.menuextra.battery"]
         case .airDrop:
             prefixes = ["module:AirDrop", "status:com.apple.controlcenter::AirDrop"]
         case .userSwitcher:
@@ -655,6 +776,16 @@ public enum LayoutBoardModel {
             prefixes = ["module:TimeMachine", "status:com.apple.controlcenter::TimeMachine"]
         case .vpn:
             prefixes = ["module:VPN", "status:com.apple.controlcenter::VPN"]
+        case .accessibilityShortcuts:
+            prefixes = ["module:AccessibilityShortcuts", "status:com.apple.controlcenter::AccessibilityShortcuts"]
+        case .hearing:
+            prefixes = ["module:Hearing", "status:com.apple.controlcenter::Hearing"]
+        case .keyboardBrightness:
+            prefixes = ["module:KeyboardBrightness", "status:com.apple.controlcenter::KeyboardBrightness"]
+        case .voiceControl:
+            prefixes = ["module:VoiceControl", "status:com.apple.controlcenter::VoiceControl"]
+        case .weather:
+            prefixes = ["module:Weather", "status:com.apple.controlcenter::Weather"]
         }
 
         return sortedSlots.filter { slot in

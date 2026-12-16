@@ -9,12 +9,19 @@ import os
 /// Installs strictly the narrowest event mask required by active features and tears down
 /// the tap completely (`CFMachPortInvalidate`) whenever demand is `.disabled` (e.g., when
 /// Barwise is Paused, in Presentation Mode, or all pointer triggers are disabled).
+private struct UncheckedTapHandles: @unchecked Sendable {
+    let tap: CFMachPort
+    let source: CFRunLoopSource?
+}
+
 final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
     private let logger = Logger(subsystem: "com.barwise.app", category: "events")
     private let lock = NSLock()
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var tapThread: Thread?
+    private var tapRunLoop: CFRunLoop?
     private var fallbackGlobalMonitor: Any?
     private var localKeyMonitor: Any?
     private var callback: (@Sendable (GlobalPointerEvent) -> Void)?
@@ -146,15 +153,35 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
            )
         {
             let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
             eventTap = tap
             runLoopSource = source
+            // Host the passive CGEventTap on a dedicated high-priority CFRunLoop thread so
+            // main-thread UI work (Settings, NSMenu tracking) never causes .tapDisabledByTimeout.
+            let handles = UncheckedTapHandles(tap: tap, source: source)
+            let readySem = DispatchSemaphore(value: 0)
+            let thread = Thread { [weak self] in
+                let rl = CFRunLoopGetCurrent()
+                if let src = handles.source {
+                    CFRunLoopAddSource(rl, src, .commonModes)
+                }
+                CGEvent.tapEnable(tap: handles.tap, enable: true)
+                self?.lock.lock()
+                self?.tapRunLoop = rl
+                self?.lock.unlock()
+                readySem.signal()
+                CFRunLoopRun()
+            }
+            thread.name = "com.barwise.event-tap"
+            thread.qualityOfService = .userInteractive
+            tapThread = thread
+            thread.start()
+            _ = readySem.wait(timeout: .now() + .milliseconds(250))
+
             installedDemand = demand
             lock.lock()
             installedUsesCGEventTap = true
             lock.unlock()
-            logger.info("Installed passive CGEventTap (demand=\(demand.diagnosticSummary, privacy: .public))")
+            logger.info("Installed passive CGEventTap on dedicated runloop (demand=\(demand.diagnosticSummary, privacy: .public))")
         } else {
             fallbackGlobalMonitor = NSEvent.addGlobalMonitorForEvents(
                 matching: nsEventMask(for: demand)
@@ -171,15 +198,28 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
 
     private func removeGlobalTapOnMain(logTeardown: Bool) {
         let hadTap = (eventTap != nil || fallbackGlobalMonitor != nil)
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-            runLoopSource = nil
-        }
+        lock.lock()
+        let activeTapRunLoop = tapRunLoop
+        tapRunLoop = nil
+        lock.unlock()
+
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
             eventTap = nil
         }
+        if let source = runLoopSource {
+            if let activeTapRunLoop {
+                CFRunLoopRemoveSource(activeTapRunLoop, source, .commonModes)
+                CFRunLoopStop(activeTapRunLoop)
+            } else {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            }
+            runLoopSource = nil
+        } else if let activeTapRunLoop {
+            CFRunLoopStop(activeTapRunLoop)
+        }
+        tapThread = nil
         if let monitor = fallbackGlobalMonitor {
             NSEvent.removeMonitor(monitor)
             fallbackGlobalMonitor = nil
@@ -225,19 +265,20 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
 
     private func cgEventMask(for demand: EventTapDemand) -> CGEventMask {
         let down = CGEventMask(1 << CGEventType.leftMouseDown.rawValue)
-        let rightDown = CGEventMask(1 << CGEventType.rightMouseDown.rawValue)
-        let drag = CGEventMask(1 << CGEventType.leftMouseDragged.rawValue)
         let up = CGEventMask(1 << CGEventType.leftMouseUp.rawValue)
+        let rightDown = CGEventMask(1 << CGEventType.rightMouseDown.rawValue)
+        let rightUp = CGEventMask(1 << CGEventType.rightMouseUp.rawValue)
+        let drag = CGEventMask(1 << CGEventType.leftMouseDragged.rawValue)
         let move = CGEventMask(1 << CGEventType.mouseMoved.rawValue)
         switch demand {
         case .disabled:
             return 0
         case .clickOnly:
-            return down | rightDown
+            return down | up | rightDown | rightUp
         case .clickAndDrag:
-            return down | rightDown | drag | up
+            return down | up | rightDown | rightUp | drag
         case .fullPointer:
-            return down | rightDown | drag | up | move
+            return down | up | rightDown | rightUp | drag | move
         }
     }
 
@@ -246,11 +287,11 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
         case .disabled:
             return []
         case .clickOnly:
-            return [.leftMouseDown, .rightMouseDown]
+            return [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp]
         case .clickAndDrag:
-            return [.leftMouseDown, .rightMouseDown, .leftMouseDragged, .leftMouseUp]
+            return [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .leftMouseDragged]
         case .fullPointer:
-            return [.mouseMoved, .leftMouseDown, .rightMouseDown, .leftMouseDragged, .leftMouseUp]
+            return [.mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .leftMouseDragged]
         }
     }
 
@@ -281,6 +322,8 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
             kind = .leftMouseDown
         case .rightMouseDown:
             kind = .rightMouseDown
+        case .rightMouseUp:
+            kind = .rightMouseUp
         case .leftMouseDragged:
             kind = .leftMouseDragged
         case .leftMouseUp:
@@ -316,6 +359,8 @@ final class GlobalEventTapMonitor: GlobalEventMonitoring, @unchecked Sendable {
             kind = .leftMouseDown
         case .rightMouseDown:
             kind = .rightMouseDown
+        case .rightMouseUp:
+            kind = .rightMouseUp
         case .leftMouseDragged:
             kind = .leftMouseDragged
         case .leftMouseUp:

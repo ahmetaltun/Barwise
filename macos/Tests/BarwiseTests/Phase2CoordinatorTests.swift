@@ -117,6 +117,7 @@ private final class P2MockAccessibilityClient: AccessibilityClient, @unchecked S
     private(set) var pressedMenuPaths: [(String, Int, [Int])] = []
     private(set) var sentHIDClicks: [BarwisePoint] = []
     private(set) var snapshotRefreshRequests: Int = 0
+    private var onLayoutChangedCallback: (@Sendable () -> Void)?
 
     func isTrusted(prompt: Bool) -> Bool { true }
 
@@ -203,9 +204,24 @@ private final class P2MockAccessibilityClient: AccessibilityClient, @unchecked S
     func startObservingMenuBarLayout(
         onLayoutChanged: @escaping @Sendable () -> Void,
         onMenuBarAgentRestarted: @escaping @Sendable () -> Void
-    ) {}
+    ) {
+        lock.lock()
+        onLayoutChangedCallback = onLayoutChanged
+        lock.unlock()
+    }
 
-    func stopObservingMenuBarLayout() {}
+    func emitLayoutChanged() {
+        lock.lock()
+        let cb = onLayoutChangedCallback
+        lock.unlock()
+        cb?()
+    }
+
+    func stopObservingMenuBarLayout() {
+        lock.lock()
+        onLayoutChangedCallback = nil
+        lock.unlock()
+    }
 }
 
 private final class P2MockWindowList: WindowListProviding, @unchecked Sendable {
@@ -741,25 +757,37 @@ func emptyMenuBarRightClickAndControlClickContextMenu() async throws {
     controller.onRequestContextMenu = { requests.append($0) }
     controller.rebuildBoundsCache()
 
-    // 1. Always ON: right-click on empty menu bar space triggers context menu right below menu bar.
-    let handledRight = controller.handlePointerEvent(
+    // 1. Always ON: right-click on empty menu bar space captures down and emits context menu on rightMouseUp
+    //    so mouse-up never cancels NSMenu tracking.
+    let handledRightDown = controller.handlePointerEvent(
         GlobalPointerEvent(kind: .rightMouseDown, location: BarwisePoint(x: 520, y: 15))
     )
-    #expect(handledRight)
+    #expect(handledRightDown)
     #expect(controller.lastContextMenuHit == .emptySpace)
+    #expect(requests.isEmpty)
+    let handledRightUp = controller.handlePointerEvent(
+        GlobalPointerEvent(kind: .rightMouseUp, location: BarwisePoint(x: 520, y: 15))
+    )
+    #expect(handledRightUp)
     #expect(requests.count == 1)
     #expect(requests[0].displayID == "main")
     #expect(requests[0].menuAnchorPoint == BarwisePoint(x: 520, y: 32))
     #expect(!visibility.engineState.isRevealed)
 
-    // 2. Always ON: Control+left-click on empty space also triggers context menu (even when clickEnabled is ON).
+    // 2. Always ON: Control+left-click on empty space also triggers context menu on leftMouseUp
+    //    (even when clickEnabled is ON).
     try visibility.updateEmptySpaceTriggers(
         EmptySpaceTriggerConfig(clickEnabled: true, hoverEnabled: false, hoverDelayMs: 200)
     )
-    let handledCtrlClick = controller.handlePointerEvent(
+    let handledCtrlDown = controller.handlePointerEvent(
         GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 560, y: 12), controlPressed: true)
     )
-    #expect(handledCtrlClick)
+    #expect(handledCtrlDown)
+    #expect(requests.count == 1)
+    let handledCtrlUp = controller.handlePointerEvent(
+        GlobalPointerEvent(kind: .leftMouseUp, location: BarwisePoint(x: 560, y: 12), controlPressed: true)
+    )
+    #expect(handledCtrlUp)
     #expect(requests.count == 2)
     #expect(requests[1].menuAnchorPoint == BarwisePoint(x: 560, y: 32))
     #expect(!visibility.engineState.isRevealed)
@@ -1497,7 +1525,9 @@ func mirroringWithNilPIDAndHoverClickSuppressedDuringTransientReveal() async thr
     #expect(res == .mirroredMenuPresented(entryCount: 1))
     #expect(backend.isAppAllowed("com.knollsoft.Rectangle") == false)
 
-    // 2. While transient reveal is active for a popover app, empty-space clicks are suppressed.
+    // 2. While transient reveal is active for a popover app, passive hover is suppressed so moving the
+    //    cursor never interrupts an open popover, while a deliberate click cancels the lingering reveal
+    //    instead of deadlocking Barwise.
     let popItem = BarwiseBarItem(
         id: "app:com.example.popover::0",
         target: .app(id: "com.example.popover"),
@@ -1508,14 +1538,23 @@ func mirroringWithNilPIDAndHoverClickSuppressedDuringTransientReveal() async thr
         pid: 444,
         axItemIndex: 0
     )
+    hoverClick.onCancelActiveTransientReveal = { invocation.cancelActiveTransientReveal() }
     _ = invocation.invoke(item: popItem, at: BarwisePoint(x: 1200, y: 60))
     #expect(visibility.transientRevealTarget == .app(id: "com.example.popover"))
 
-    let handled = hoverClick.handlePointerEvent(
+    let hoverHandled = hoverClick.handlePointerEvent(
+        GlobalPointerEvent(kind: .mouseMoved, location: BarwisePoint(x: 500, y: 15))
+    )
+    #expect(!hoverHandled)
+    #expect(!visibility.engineState.isRevealed)
+    #expect(visibility.transientRevealTarget == .app(id: "com.example.popover"))
+
+    let clickHandled = hoverClick.handlePointerEvent(
         GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 500, y: 15))
     )
-    #expect(!handled)
-    #expect(!visibility.engineState.isRevealed)
+    #expect(clickHandled)
+    #expect(visibility.transientRevealTarget == nil)
+    #expect(visibility.engineState.isRevealed)
 
     invocation.cancelActiveTransientReveal()
 }
@@ -1640,4 +1679,352 @@ func transientRevealTemporarilyPlacesIconOnLeftAndRestoresOriginalPosition() asy
     #expect(!visibility.hasActiveTransientPositionOverride)
     #expect(backend.position(for: "status:com.knollsoft.Rectangle::Item-0") == 330.0)
     invocation.cancelActiveTransientReveal()
+}
+
+@Test("Transient reveal ignores pre-existing layer-0 background windows (Windscribe) and deliberate empty-space clicks cancel lingering reveals")
+@MainActor
+func transientRevealIgnoresPreExistingBackgroundWindowAndNeverDeadlocksHoverClick() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend(
+        trackedApps: [trackedEntry("com.windscribe.client", allowed: true)],
+        positions: [PositionEntry(key: "status:com.windscribe.client::Item-0", position: 420.0)]
+    )
+    let ax = P2MockAccessibilityClient()
+    let windscribeFrame = BarwiseRect(x: 902, y: 4, width: 24, height: 24)
+    let windscribeItemInfo = AXMenuBarItemInfo(
+        bundleID: "com.windscribe.client",
+        pid: 3028,
+        title: "Windscribe",
+        itemIndex: 0,
+        frame: windscribeFrame,
+        isVisibleOnBar: true
+    )
+    ax.visibleItems = [windscribeItemInfo]
+    ax.liveItemsOverride = [windscribeItemInfo]
+    ax.hitTestHandler = { _ in windscribeItemInfo }
+
+    let windows = P2MockWindowList()
+    // Pre-existing Windscribe permanent layer=0 window at (0, 34, 350x240) present BEFORE the click!
+    windows.setWindows([
+        WindowSnapshot(
+            windowId: 777,
+            ownerPid: 3028,
+            layer: 0,
+            alpha: 1.0,
+            bounds: BarwiseRect(x: 0, y: 34, width: 350, height: 240),
+            isOnscreen: true
+        )
+    ])
+
+    let screens = P2MockScreens()
+    let clock = MockClock()
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+    try visibility.updateSection(target: .app(id: "com.windscribe.client"), section: .hidden)
+    var triggers = visibility.config.emptySpaceTriggers
+    triggers.clickEnabled = true
+    try visibility.updateEmptySpaceTriggers(triggers)
+
+    let invocation = ItemInvocationCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        windowList: windows,
+        screens: screens,
+        clock: clock
+    )
+    let hover = HoverClickController(
+        visibility: visibility,
+        accessibility: ax,
+        screens: screens,
+        clock: clock
+    )
+    hover.onCancelActiveTransientReveal = { invocation.cancelActiveTransientReveal() }
+
+    let windscribeItem = BarwiseBarItem(
+        id: "app:com.windscribe.client::0",
+        target: .app(id: "com.windscribe.client"),
+        title: "Windscribe",
+        subtitle: "com.windscribe.client",
+        section: .hidden,
+        bundleID: "com.windscribe.client",
+        pid: 3028,
+        axItemIndex: 0,
+        positionKey: "status:com.windscribe.client::Item-0"
+    )
+
+    // 1. Invoke Windscribe: permanent pre-existing (0,34,350x240) window must NOT keep reveal stuck for 120s!
+    _ = invocation.invoke(item: windscribeItem, at: BarwisePoint(x: 1100, y: 60))
+    await yieldTasks()
+    clock.advance(by: .milliseconds(50))
+    await yieldTasks()
+    #expect(ax.sentHIDClicks.count == 1)
+
+    // Advance 2000ms (no-window safety timeout) -> Windscribe re-hides cleanly instead of hanging for 120s!
+    for _ in 0..<20 {
+        clock.advance(by: .milliseconds(100))
+        await yieldTasks()
+    }
+    #expect(visibility.transientRevealTarget == nil)
+    #expect(backend.isAppAllowed("com.windscribe.client") == false)
+
+    // 2. If a transient reveal IS active and the user clicks empty menu bar space, HoverClickController
+    //    must cancel the active transient reveal and open Barwise instead of deadlocking.
+    _ = invocation.invoke(item: windscribeItem, at: BarwisePoint(x: 1100, y: 60))
+    #expect(visibility.transientRevealTarget == .app(id: "com.windscribe.client"))
+
+    let handled = hover.handlePointerEvent(
+        GlobalPointerEvent(kind: .leftMouseDown, location: BarwisePoint(x: 1000, y: 12))
+    )
+    #expect(handled)
+    #expect(visibility.transientRevealTarget == nil)
+    #expect(visibility.engineState.isRevealed)
+}
+
+@Test("Deferred initial reconcile suppresses premature AXLayoutChanged hides and supports startup capture batches")
+@MainActor
+func deferredInitialReconcileAndStartupCaptureBatches() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend(trackedApps: [
+        trackedEntry("com.apphousekitchen.aldente-pro", allowed: true),
+        trackedEntry("com.windscribe.client", allowed: true),
+    ])
+    let ax = P2MockAccessibilityClient()
+    let clock = MockClock()
+    let configPath = dir.appendingPathComponent("layout.json").path
+    let journalPath = dir.appendingPathComponent("journal.json").path
+
+    // Seed saved hidden rules first.
+    let setupVis = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: configPath,
+        journalPath: journalPath
+    )
+    setupVis.start()
+    try setupVis.updateSection(target: .app(id: "com.apphousekitchen.aldente-pro"), section: .hidden)
+    try setupVis.updateSection(target: .app(id: "com.windscribe.client"), section: .hidden)
+    setupVis.handleCleanQuit()
+    #expect(backend.isAppAllowed("com.apphousekitchen.aldente-pro") == true)
+    #expect(backend.isAppAllowed("com.windscribe.client") == true)
+
+    // Relaunch with deferInitialReconcile = true: premature AXLayoutChanged must NOT hide items early.
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: configPath,
+        journalPath: journalPath
+    )
+    visibility.start(deferInitialReconcile: true)
+    ax.emitLayoutChanged()
+    clock.advance(by: .milliseconds(300))
+    await yieldTasks()
+    #expect(visibility.isInitialReconcileDeferred)
+    #expect(backend.isAppAllowed("com.apphousekitchen.aldente-pro") == true)
+    #expect(backend.isAppAllowed("com.windscribe.client") == true)
+
+    // Completing deferred reconcile hides both apps.
+    visibility.completeDeferredInitialReconcile()
+    #expect(!visibility.isInitialReconcileDeferred)
+    #expect(backend.isAppAllowed("com.apphousekitchen.aldente-pro") == false)
+    #expect(backend.isAppAllowed("com.windscribe.client") == false)
+
+    // Pass 2 startup batch temporarily reveals only Windscribe, then restores both hidden.
+    visibility.setStartupCaptureRevealTargets([.app(id: "com.windscribe.client")])
+    #expect(backend.isAppAllowed("com.windscribe.client") == true)
+    #expect(backend.isAppAllowed("com.apphousekitchen.aldente-pro") == false)
+
+    visibility.setStartupCaptureRevealTargets([])
+    #expect(backend.isAppAllowed("com.windscribe.client") == false)
+    #expect(backend.isAppAllowed("com.apphousekitchen.aldente-pro") == false)
+}
+
+@Test("SecondaryBarCoordinator immediately omits quit apps from Barwise Bar while preserving saved Hidden rules")
+@MainActor
+func secondaryBarOmitsNonRunningAppsImmediately() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend(trackedApps: [
+        trackedEntry("com.wireguard.macos", allowed: true),
+        trackedEntry("com.if.Amphetamine", allowed: true),
+    ])
+    let ax = P2MockAccessibilityClient()
+    // Simulate stale AX cache still containing WireGuard right after the user quits it.
+    ax.allItems = [
+        AXMenuBarItemInfo(bundleID: "com.wireguard.macos", pid: 4001, title: "WireGuard", itemIndex: 0),
+        AXMenuBarItemInfo(bundleID: "com.if.Amphetamine", pid: 4002, title: "Amphetamine", itemIndex: 0),
+    ]
+    let screens = P2MockScreens()
+    let clock = MockClock()
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+    try visibility.updateSection(target: .app(id: "com.wireguard.macos"), section: .hidden)
+    try visibility.updateSection(target: .app(id: "com.if.Amphetamine"), section: .hidden)
+
+    var runningBundles: Set<String> = ["com.wireguard.macos", "com.if.Amphetamine"]
+    let bar = SecondaryBarCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        screens: screens,
+        clock: clock
+    )
+    bar.runningBundleIDsProvider = { runningBundles }
+
+    visibility.dispatch(.clickReveal(includeAlwaysHidden: false))
+    bar.syncFromVisibility()
+    #expect(bar.items.map(\.bundleID).sorted { ($0 ?? "") < ($1 ?? "") } == ["com.if.Amphetamine", "com.wireguard.macos"])
+
+    // User quits WireGuard -> disappears immediately from Barwise Bar even while AX cache is still stale!
+    runningBundles.remove("com.wireguard.macos")
+    bar.syncFromVisibility()
+    #expect(bar.items.map(\.bundleID) == ["com.if.Amphetamine"])
+    // Saved Hidden rule stays intact so relaunching WireGuard restores it cleanly.
+    #expect(visibility.effectiveSection(for: .app(id: "com.wireguard.macos")) == .hidden)
+}
+
+@Test("Captured narrow icon never inherits phantom liveText width in BarwiseBarLayoutMetrics")
+func capturedNarrowIconDoesNotInheritLiveTextWidth() {
+    let core = CoreBridge()
+    var cfg = core.defaultLayoutConfig().barwiseBar
+    cfg.iconSizePt = 26
+    cfg.showLabels = false
+
+    let vizItem = BarwiseBarItem(
+        id: "app:com.alienator88.Viz::0",
+        target: .app(id: "com.alienator88.Viz"),
+        title: "Viz",
+        subtitle: "com.alienator88.Viz",
+        section: .hidden,
+        bundleID: "com.alienator88.Viz",
+        liveText: "Show"
+    )
+    // Captured width 26pt (<= iconSizePt 26pt) must stay 26pt, NOT fall through to liveText width!
+    let widthWithCapture = BarwiseBarLayoutMetrics.contentWidth(
+        for: vizItem,
+        config: cfg,
+        capturedContentWidthPt: 26.0
+    )
+    #expect(widthWithCapture == 26.0)
+}
+
+@Test("ItemInvocationCoordinator fires post-action refresh hooks after mirrored menu actions and before transient re-hide")
+@MainActor
+func invocationFiresLiveVisualRefreshHooks() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let backend = P2MockVisibilityBackend(
+        trackedApps: [
+            trackedEntry("com.if.Amphetamine", allowed: true),
+            trackedEntry("com.apphousekitchen.aldente-pro", allowed: true),
+        ],
+        positions: [
+            PositionEntry(key: "status:com.if.Amphetamine::Item-0", position: 300.0),
+            PositionEntry(key: "status:com.apphousekitchen.aldente-pro::Item-0", position: 360.0),
+        ]
+    )
+    let ax = P2MockAccessibilityClient()
+    let aldenteInfo = AXMenuBarItemInfo(
+        bundleID: "com.apphousekitchen.aldente-pro",
+        pid: 3160,
+        title: "AlDente",
+        itemIndex: 0,
+        frame: BarwiseRect(x: 903, y: 4, width: 55, height: 24),
+        isVisibleOnBar: true
+    )
+    ax.visibleItems = [aldenteInfo]
+    ax.liveItemsOverride = [aldenteInfo]
+    ax.hitTestHandler = { _ in aldenteInfo }
+    let windows = P2MockWindowList()
+    let screens = P2MockScreens()
+    let clock = MockClock()
+
+    let visibility = VisibilityCoordinator(
+        backend: backend,
+        accessibility: ax,
+        clock: clock,
+        configPath: dir.appendingPathComponent("layout.json").path,
+        journalPath: dir.appendingPathComponent("journal.json").path
+    )
+    visibility.start()
+    try visibility.updateSection(target: .app(id: "com.if.Amphetamine"), section: .hidden)
+    try visibility.updateSection(target: .app(id: "com.apphousekitchen.aldente-pro"), section: .hidden)
+
+    let invocation = ItemInvocationCoordinator(
+        visibility: visibility,
+        accessibility: ax,
+        windowList: windows,
+        screens: screens,
+        clock: clock
+    )
+
+    var mirroredRefreshed: [String] = []
+    var rehideCapturedWhileStillAllowed: [Bool] = []
+    invocation.onAfterMirroredMenuAction = { item in
+        mirroredRefreshed.append(item.bundleID ?? "")
+    }
+    invocation.onBeforeTransientRehide = { _, _ in
+        rehideCapturedWhileStillAllowed.append(backend.isAppAllowed("com.apphousekitchen.aldente-pro") == true)
+    }
+
+    // 1. Mirrored menu action triggers onAfterMirroredMenuAction
+    let ampItem = BarwiseBarItem(
+        id: "app:com.if.Amphetamine::0",
+        target: .app(id: "com.if.Amphetamine"),
+        title: "Amphetamine",
+        subtitle: "com.if.Amphetamine",
+        section: .hidden,
+        bundleID: "com.if.Amphetamine",
+        pid: 555,
+        axItemIndex: 0
+    )
+    let ok = invocation.selectMirroredMenuItem(item: ampItem, axPath: [0])
+    #expect(ok)
+    #expect(mirroredRefreshed == ["com.if.Amphetamine"])
+
+    // 2. Transient reveal popover close triggers onBeforeTransientRehide strictly BEFORE re-hiding
+    let aldenteItem = BarwiseBarItem(
+        id: "app:com.apphousekitchen.aldente-pro::0",
+        target: .app(id: "com.apphousekitchen.aldente-pro"),
+        title: "AlDente",
+        subtitle: "com.apphousekitchen.aldente-pro",
+        section: .hidden,
+        bundleID: "com.apphousekitchen.aldente-pro",
+        pid: 3160,
+        axItemIndex: 0,
+        positionKey: "status:com.apphousekitchen.aldente-pro::Item-0"
+    )
+    _ = invocation.invoke(item: aldenteItem, at: BarwisePoint(x: 1000, y: 60))
+    await yieldTasks()
+    clock.advance(by: .milliseconds(50))
+    await yieldTasks()
+    ax.selectedMenuKeys.insert("com.apphousekitchen.aldente-pro::0")
+    clock.advance(by: .milliseconds(100))
+    await yieldTasks()
+    ax.selectedMenuKeys.removeAll()
+    clock.advance(by: .milliseconds(100))
+    await yieldTasks()
+    clock.advance(by: .milliseconds(120))
+    await yieldTasks()
+
+    #expect(rehideCapturedWhileStillAllowed == [true])
+    #expect(backend.isAppAllowed("com.apphousekitchen.aldente-pro") == false)
 }

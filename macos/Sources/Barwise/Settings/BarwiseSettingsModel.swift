@@ -42,6 +42,23 @@ final class BarwiseSettingsModel: ObservableObject {
     @Published var separators: [MenuBarSeparator] = []
     @Published var barwiseBarOrder: [String] = []
     @Published var systemControls: [SystemControlDescriptor] = []
+    /// Memoized 3-zone Layout Editor board (recomputed ONLY when inputs change, never per-hover/scroll render).
+    @Published private(set) var layoutBoard = LayoutBoardSnapshot(visible: [], hidden: [], alwaysHidden: [], fineTuneSlots: [])
+    @Published var layoutSearchQuery: String = "" {
+        didSet {
+            if oldValue != layoutSearchQuery {
+                rebuildLayoutBoardIfNeeded()
+            }
+        }
+    }
+    @Published var layoutFilterKind: LayoutBoardFilterKind = .all {
+        didSet {
+            if oldValue != layoutFilterKind {
+                rebuildLayoutBoardIfNeeded()
+            }
+        }
+    }
+    @Published var isScreenRecordingGranted: Bool = CGPreflightScreenCaptureAccess()
     @Published var journalSnapshot: JournalSnapshot?
     @Published var stallDetectedTargets: [String] = []
     @Published var recoveryNotice: String?
@@ -92,6 +109,9 @@ final class BarwiseSettingsModel: ObservableObject {
     var onRelaunchBarwise: (() -> Void)?
     var onPreviewLiveBarwiseBarSpacing: ((ResolvedBarwiseBarSpacing?) -> Void)?
     var onSetBarwiseBarPreviewPinned: ((Bool) -> Void)?
+    var onRequestScreenRecording: (() -> Bool)?
+    var onCaptureVisibleWidgetsNow: ((@escaping @MainActor (Int) -> Void) -> Void)?
+    var onCaptureBeforeHide: ((@escaping @MainActor () -> Void) -> Void)?
 
     private let visibility: VisibilityCoordinator
     private let presentation: PresentationCoordinator
@@ -314,6 +334,7 @@ final class BarwiseSettingsModel: ObservableObject {
             assignIfChanged(\.loginItemStatus, loginItemManager.currentStatus())
             assignIfChanged(\.updateSnapshot, updateChecker.snapshot)
             assignIfChanged(\.connectedDisplays, screenProvider.connectedDisplayInfos())
+            assignIfChanged(\.isScreenRecordingGranted, CGPreflightScreenCaptureAccess())
             spacing.refreshSystemState()
         }
         assignIfChanged(\.hideMenuBarIcon, visibility.config.hideMenuBarIcon)
@@ -387,6 +408,74 @@ final class BarwiseSettingsModel: ObservableObject {
             \.resolvedBarwiseBarSpacing,
             visibility.core.resolveBarwiseBarSpacing(config: visibility.config)
         )
+        rebuildLayoutBoardIfNeeded()
+    }
+
+    func rebuildLayoutBoardIfNeeded() {
+        let runningBundleIDs = Set(
+            NSWorkspace.shared.runningApplications.compactMap { app -> String? in
+                guard !app.isTerminated else { return nil }
+                return app.bundleIdentifier
+            }
+        )
+        let nextBoard = LayoutBoardModel.build(
+            discoveredApps: visibility.discoveredApps,
+            systemControls: systemControls,
+            preferredPositions: visibility.preferredPositions,
+            config: visibility.config,
+            core: visibility.core,
+            searchQuery: layoutSearchQuery,
+            filterKind: layoutFilterKind,
+            axExtraItems: accessibility.allExtraMenuBarItems(),
+            runningAppBundleIDs: runningBundleIDs,
+            appDisplayNameProvider: { AppMetadataResolver.displayName(forAppID: $0) }
+        )
+        assignIfChanged(\.layoutBoard, nextBoard)
+    }
+
+    func requestScreenRecordingAccess() {
+        let granted = onRequestScreenRecording?() ?? CGPreflightScreenCaptureAccess()
+        assignIfChanged(\.isScreenRecordingGranted, granted)
+        if granted {
+            postToast(
+                key: "bar.screenrec",
+                severity: .success,
+                title: "Live Menu Bar Visuals enabled",
+                detail: "Capturing native menu bar widgets for the floating Barwise Bar."
+            )
+        } else {
+            postToast(
+                key: "bar.screenrec",
+                severity: .info,
+                title: "Enable Barwise in Screen & System Audio Recording",
+                detail: "Toggle Barwise ON in System Settings → Privacy & Security → Screen & System Audio Recording, then click Quit & Reopen so macOS activates the permission."
+            )
+        }
+    }
+
+    func openScreenRecordingSettings() {
+        SystemSettingsOpener.openScreenRecordingSettings()
+    }
+
+    func captureVisibleWidgetsNow() {
+        onCaptureVisibleWidgetsNow? { [weak self] capturedCount in
+            guard let self else { return }
+            if capturedCount > 0 {
+                self.postToast(
+                    key: "bar.capture",
+                    severity: .success,
+                    title: "Captured \(capturedCount) live menu bar widget\(capturedCount == 1 ? "" : "s")",
+                    detail: "Visible menu bar items were captured for the floating Barwise Bar."
+                )
+            } else {
+                self.postToast(
+                    key: "bar.capture",
+                    severity: .info,
+                    title: "No new visible widgets captured",
+                    detail: "Currently hidden items are captured automatically on launch (before hiding), when moved to Hidden, or the first time you open them from Barwise Bar."
+                )
+            }
+        }
     }
 
     private func assignIfChanged<Value: Equatable>(
@@ -536,13 +625,23 @@ final class BarwiseSettingsModel: ObservableObject {
     }
 
     func setSection(_ section: MenuBarSection, for target: VisibilityTarget) {
-        do {
-            try visibility.updateSection(target: target, section: section)
-            feedbackQueue.dismiss(key: "layout.section")
-        } catch {
-            reportActionError(key: "layout.section", title: "Could not move item", error: error)
+        let applyMove: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            do {
+                try self.visibility.updateSection(target: target, section: section)
+                self.feedbackQueue.dismiss(key: "layout.section")
+            } catch {
+                self.reportActionError(key: "layout.section", title: "Could not move item", error: error)
+            }
+            self.scheduleSyncFromCoordinators(refreshSystemHealth: false)
         }
-        syncFromCoordinators(refreshSystemHealth: false)
+
+        if section != .visible, let captureBeforeHide = onCaptureBeforeHide {
+            // Capture the item's crisp unselected menu bar graphic BEFORE flipping isAllowed = false.
+            captureBeforeHide(applyMove)
+        } else {
+            applyMove()
+        }
     }
 
     func setShowWhileFrontmost(_ enabled: Bool, for target: VisibilityTarget) {
