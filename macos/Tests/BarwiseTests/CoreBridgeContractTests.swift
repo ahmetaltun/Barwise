@@ -3,9 +3,20 @@ import Foundation
 import Testing
 
 @Test
-func coreVersionIsNonEmpty() {
+func coreVersionMatchesAppInfoPlist() throws {
     let bridge = CoreBridge()
-    #expect(bridge.version() == "1.0.0")
+    let infoPlistURL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent() // BarwiseTests
+        .deletingLastPathComponent() // Tests
+        .deletingLastPathComponent() // macos
+        .appendingPathComponent("Resources/Info.plist")
+    let plistData = try Data(contentsOf: infoPlistURL)
+    let plist = try #require(
+        try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any]
+    )
+    let expectedVersion = try #require(plist["CFBundleShortVersionString"] as? String)
+    #expect(!expectedVersion.isEmpty)
+    #expect(bridge.version() == expectedVersion)
 }
 
 @Test

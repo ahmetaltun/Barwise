@@ -10,7 +10,7 @@ A focused, free, open-source **macOS 27 (Golden Gate)** menu bar manager for **A
 Barwise is built around two high-craft pillars:
 
 1. **Menu Bar Customization** — Organize icons across **Visible**, **Hidden**, and **Always Hidden** sections without breaking Clock, Notification Center, Focus, or privacy capsules; reorder menu bar slots without hijacking your mouse cursor; add passive visual separators and custom horizontal spacing; and style your menu bar with Liquid Glass, solid fills, gradients, borders, shadows, and **Full Width / Rounded / Split Pills** shapes (Light & Dark modes).
-2. **Toggleable Secondary Menu Bar ("Barwise Bar")** — A borderless, non-activating Liquid Glass floating panel summoned by click, hover, empty-space trigger, or global hotkey to invoke tucked-away menus and popovers cleanly—with **zero Screen Recording permission** and **zero Full Disk Access**.
+2. **Toggleable Secondary Menu Bar ("Barwise Bar")** — A borderless, non-activating Liquid Glass floating panel summoned by click, hover, empty-space trigger, or global hotkey to invoke tucked-away menus and popovers cleanly—working out of the box with **zero Full Disk Access** and **zero required Screen Recording** (with optional opt-in Live Menu Bar Visuals for native status widgets).
 
 ---
 
@@ -35,14 +35,14 @@ Barwise integrates [Sparkle 2](https://sparkle-project.org/) to check for signed
 ## Feature Highlights
 
 ### Menu Bar Organization & Control
-- **3-Section Unified Model:** Organize third-party apps and supported macOS system controls (`Wi-Fi`, `Bluetooth`, `AirDrop`, `Focus`, `Sound`, `Display`, `Screen Mirroring`, `Spotlight`, `Text Input`, `Time Machine`, `VPN`, etc.) into **Visible**, **Hidden**, and **Always Hidden** (`⌥`-click).
+- **3-Section Unified Model:** Organize third-party apps and supported macOS system controls (`Wi-Fi`, `Bluetooth`, `AirDrop`, `Focus`, `Sound`, `Display`, `Battery`, `Screen Mirroring`, `Spotlight`, `Text Input`, `Time Machine`, `VPN`, `Weather`, `Accessibility Shortcuts`, `Hearing`, `Keyboard Brightness`, `Voice Control`, etc.) into **Visible**, **Hidden**, and **Always Hidden** (`⌥`-click).
 - **Visual Drag-and-Drop Layout Editor:** Stacked horizontal trays with crisp app icons and localized names, drag between sections, drag left/right inside `Visible` to reorder real `TrailingItemPreferredPositions` slots, multi-icon badges with an expandable **Fine-Tune Individual Slots** drawer, passive visual separators, live search filter, and **Per-Display Reveal Modes** (`Barwise Bar` vs. `Inline Expand`).
 - **Two-Way ⌘-Drag Direct-to-Drawer:** `⌘`-drag any item down from the top menu bar onto `Hidden` / `Always Hidden` pills, or drag items out of Barwise Bar onto a chosen menu bar slot via custom pointer tracking (zero Mission Control misfires).
 - **Show While Frontmost & New App Default:** Automatically reveal selected apps while active (500ms Rust dwell debounce to prevent `⌘-Tab` thrashing) and choose whether newly launched apps default to `Visible` or auto-tuck into `Hidden`.
 - **Crash-Safe WAL Recovery Journal:** Every menu bar switch mutation is atomically journaled (`fsync` + rename) *before* being applied and restored cleanly on quit, pause, `SIGTERM`/`SIGINT`, Sparkle relaunch, or recovery after a crash.
 
 ### Barwise Bar, Quick Search & Presentation Mode
-- **Zero-Flicker Invocation:** Mirrors hidden apps' native `AXMenu` directly beneath the clicked Barwise Bar tile or Quick Search row, with transient-reveal fallback for custom popovers and SwiftUI `MenuBarExtra(.window)`.
+- **Zero-Flicker Invocation & Optional Live Visuals:** Mirrors hidden apps' native `AXMenu` directly beneath the clicked Barwise Bar tile or Quick Search row, with transient-reveal fallback for custom popovers and SwiftUI `MenuBarExtra(.window)`. Works out of the box with crisp app icons and live Accessibility status readouts, or enable optional in-memory **Live Menu Bar Visuals** in Settings to display native status widgets in Barwise Bar.
 - **Flexible Summon & Auto-Hide:** Anchor click, anchor hover, optional opt-in empty menu bar space click/hover (guarded by a Rust hover/click permission latch), option to hide Barwise's own menu bar icon, and global Carbon hotkeys (zero Input Monitoring permission).
 - **Quick Keyboard Search:** Compact Liquid Glass palette powered by Rust `nucleo-matcher` fuzzy ranking across `Visible`, `Hidden`, and `Always Hidden`.
 - **Presentation / Clean Mode:** Manual toggle + optional Auto-Presentation on display mirroring or macOS Screen Sharing (also suppresses scheduled Sparkle update popups while presenting).
@@ -71,7 +71,7 @@ All global shortcuts use Carbon `RegisterEventHotKey` (zero Input Monitoring per
 
 ## Permissions & Privacy Model
 
-Barwise runs **100% locally** with **zero telemetry, zero analytics, zero user accounts, zero Screen Recording permission, and zero Full Disk Access**:
+Barwise runs **100% locally** with **zero telemetry, zero analytics, zero user accounts, zero Full Disk Access, and zero forced Screen Recording prompts**:
 
 1. **Accessibility / System & App Protection Override (macOS 27.3+)** — Observes `MenuBarAgent` layout changes, mirrors hidden app menus without flicker, powers enabled pointer triggers (`⌘`-drag, opt-in empty-space clicks/hovers), and hugs Split Pill overlays around live menu bar bounds.
    - **macOS 27.3+ Note:** Apple split Accessibility into assistive-only *Accessibility* and **System & App Protection Override** (`System Settings → Privacy & Security → System & App Protection Override`). For new installations on 27.3+, click **`+` → Recently Requested → Barwise** and choose **Override System Protections** *(not "Choose Apps")* so Barwise can observe `MenuBarAgent` and all menu bar apps.
@@ -79,7 +79,8 @@ Barwise runs **100% locally** with **zero telemetry, zero analytics, zero user a
 2. **Explicit 2-File Access (`NSOpenPanel` + Security-Scoped Bookmarks):**
    - `~/Library/Group Containers/group.com.apple.controlcenter/Library/Preferences/group.com.apple.controlcenter.plist` (app visibility switches)
    - `~/Library/Group Containers/com.apple.MenuBar/Library/Preferences/com.apple.MenuBar.plist` (cursor-free icon ordering)
-3. **Optional Network Access (Sparkle Updates Only):** The only outbound network request Barwise makes is Sparkle's HTTPS check to `github.com/ahmetaltun/Barwise/releases/latest/download/appcast.xml`. Automatic update checks can be disabled anytime in **Barwise Settings → General → Software Updates**.
+3. **Optional Screen Recording (Opt-In Live Menu Bar Visuals Only):** Never required and never prompted on launch. If you explicitly click **Enable Live Visuals…** in **Barwise Settings → Barwise Bar**, Barwise uses `ScreenCaptureKit` strictly in-memory (zero disk persistence, zero idle capture when Barwise Bar is closed) to crop native menu bar widget visuals from Window Server's menu bar layer.
+4. **Optional Network Access (Sparkle Updates Only):** The only outbound network request Barwise makes is Sparkle's HTTPS check to `github.com/ahmetaltun/Barwise/releases/latest/download/appcast.xml`. Automatic update checks can be disabled anytime in **Barwise Settings → General → Software Updates**.
 
 > **macOS 27 Visual Styling Note:** If macOS **Reduce transparency** (`System Settings → Accessibility → Display`) is enabled, macOS's `Window Server` draws an opaque `layer = 24` surface over custom menu bar overlays. Barwise surfaces an actionable reminder with 1-click links to System Settings whenever Reduce Transparency is active.
 

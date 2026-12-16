@@ -127,8 +127,10 @@ DEPLOY_OUT="$("$VM_RUN" exec "
   echo \"REQ=\$REQ\"
 ")"
 
-if [[ "$DEPLOY_OUT" == *"BUNDLE_ID=com.barwise.app"* && "$DEPLOY_OUT" == *"SHORT_VER=1.0.0"* && "$DEPLOY_OUT" == *"MIN_OS=27.0"* && "$DEPLOY_OUT" == *"UI_ELEM=true"* && "$DEPLOY_OUT" == *'identifier "com.barwise.app"'* ]]; then
-  pass "Deployed to ~/Desktop; strict codesign, designated requirement, and v1.0.0 Info.plist valid"
+EXPECTED_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT_DIR/macos/Resources/Info.plist")"
+
+if [[ "$DEPLOY_OUT" == *"BUNDLE_ID=com.barwise.app"* && "$DEPLOY_OUT" == *"SHORT_VER=${EXPECTED_VER}"* && "$DEPLOY_OUT" == *"MIN_OS=27.0"* && "$DEPLOY_OUT" == *"UI_ELEM=true"* && "$DEPLOY_OUT" == *'identifier "com.barwise.app"'* ]]; then
+  pass "Deployed to ~/Desktop; strict codesign, designated requirement, and v${EXPECTED_VER} Info.plist valid"
 else
   fail "Deploy/codesign verification failed: $DEPLOY_OUT"
 fi
@@ -171,7 +173,7 @@ check_log_line() {
   fi
 }
 
-check_log_line "Barwise v1.0.0 launched" "Lifecycle v1.0.0 launch logged"
+check_log_line "Barwise v${EXPECTED_VER} launched" "Lifecycle v${EXPECTED_VER} launch logged"
 check_log_line "Attached AXLayoutChanged observer to MenuBarAgent" "AXLayoutChanged observer attached to MenuBarAgent"
 check_log_line "Registered global hotkey ⌃⌥B" "Hotkey registered: Toggle Barwise Bar (⌃⌥B)"
 check_log_line "Registered global hotkey ⌃⌥⇧B" "Hotkey registered: Reveal + Always Hidden (⌃⌥⇧B)"
